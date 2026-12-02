@@ -14,29 +14,20 @@ type Handler struct {
 	cookieSecure bool
 }
 
-func isEnvCookieSecure() bool {
-	if v := os.Getenv("COOKIE_SECURE"); v != "" {
-		return v == "true" || v == "1"
-	}
-	env := strings.ToLower(os.Getenv("ENV"))
-	if env == "production" || env == "prod" {
+// SessionCookieSecure applies the panel and buyer cookie policy.
+func SessionCookieSecure() bool {
+	switch strings.ToLower(os.Getenv("ENV")) {
+	case "development", "dev", "test":
+		return os.Getenv("COOKIE_SECURE") == "true" || os.Getenv("COOKIE_SECURE") == "1"
+	default:
 		return true
 	}
-	appEnv := strings.ToLower(os.Getenv("APP_ENV"))
-	if appEnv == "production" || appEnv == "prod" {
-		return true
-	}
-	nodeEnv := strings.ToLower(os.Getenv("NODE_ENV"))
-	if nodeEnv == "production" || nodeEnv == "prod" {
-		return true
-	}
-	return false
 }
 
 func NewHandler(s *Service) *Handler {
 	return &Handler{
 		service:      s,
-		cookieSecure: isEnvCookieSecure(),
+		cookieSecure: SessionCookieSecure(),
 	}
 }
 
@@ -50,8 +41,7 @@ type loginRequest struct {
 }
 
 type loginResponse struct {
-	Token string    `json:"token"`
-	User  PanelUser `json:"user"`
+	User PanelUser `json:"user"`
 }
 
 type meResponse struct {
@@ -59,15 +49,29 @@ type meResponse struct {
 	Memberships []Membership `json:"memberships"`
 }
 
-func (h *Handler) MountRoutes(r chi.Router) {
-	r.Post("/admin/auth/login", h.handleLogin)
-
-	// Protected routes
-	r.Group(func(protected chi.Router) {
-		protected.Use(Authenticate(h.service))
-		protected.Post("/admin/auth/logout", h.handleLogout)
-		protected.Get("/admin/auth/me", h.handleMe)
+func privatePanelAuth(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "private, no-store")
+		next.ServeHTTP(w, r)
 	})
+}
+
+func protectCookieLogout(next http.Handler) http.Handler {
+	protected := CSRFProtection()(next)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		credential, _ := r.Context().Value(credentialContextKey{}).(panelCredential)
+		if credential.cookie {
+			protected.ServeHTTP(w, r)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (h *Handler) MountRoutes(r chi.Router) {
+	r.With(privatePanelAuth, CSRFProtection()).Post("/admin/auth/login", h.handleLogin)
+	r.With(privatePanelAuth, Authenticate(h.service), protectCookieLogout).Post("/admin/auth/logout", h.handleLogout)
+	r.With(privatePanelAuth, Authenticate(h.service)).Get("/admin/auth/me", h.handleMe)
 }
 
 func (h *Handler) handleLogin(w http.ResponseWriter, r *http.Request) {
@@ -110,30 +114,27 @@ func (h *Handler) handleLogin(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	_ = json.NewEncoder(w).Encode(loginResponse{
-		Token: sess.Token,
-		User:  sess.User,
+		User: sess.User,
 	})
 }
 
 func (h *Handler) handleLogout(w http.ResponseWriter, r *http.Request) {
-	var token string
-	if cookie, err := r.Cookie("session_token"); err == nil {
-		token = cookie.Value
+	credential, ok := r.Context().Value(credentialContextKey{}).(panelCredential)
+	if !ok {
+		writeJSONError(w, http.StatusUnauthorized, "UNAUTHORIZED", "نشست احراز هویت الزامی است.")
+		return
 	}
-	if token != "" {
-		_ = h.service.Logout(r.Context(), token)
+	if err := h.service.Logout(r.Context(), credential.token); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "LOGOUT_FAILED", "خروج انجام نشد. دوباره تلاش کنید.")
+		return
 	}
 
-	// Clear cookie
-	http.SetCookie(w, &http.Cookie{
-		Name:     "session_token",
-		Value:    "",
-		Path:     "/",
-		MaxAge:   -1,
-		HttpOnly: true,
-		Secure:   h.cookieSecure,
-		SameSite: http.SameSiteLaxMode,
-	})
+	if credential.cookie {
+		http.SetCookie(w, &http.Cookie{
+			Name: "session_token", Path: "/", MaxAge: -1, HttpOnly: true,
+			Secure: h.cookieSecure, SameSite: http.SameSiteLaxMode,
+		})
+	}
 
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(http.StatusOK)

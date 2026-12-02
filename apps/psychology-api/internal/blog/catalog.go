@@ -190,12 +190,11 @@ func invalidatePublishedBlog(ctx context.Context, tx pgx.Tx, tenantID uuid.UUID,
 	if err != nil {
 		return err
 	}
+	hosts := make([]string, 0, len(domains))
 	for _, domain := range domains {
 		if domain.IsVerified {
-			if err := cache.InsertCacheInvalidationEvent(ctx, tx, tenantID, "blog.updated", domain.Host, paths); err != nil {
-				return err
-			}
+			hosts = append(hosts, domain.Host)
 		}
 	}
-	return nil
+	return cache.InsertCacheInvalidationEventsForHosts(ctx, tx, tenantID, "blog.updated", hosts, paths)
 }

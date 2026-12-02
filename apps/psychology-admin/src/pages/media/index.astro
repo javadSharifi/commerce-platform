@@ -1,74 +1,52 @@
 ---
 import AdminLayout from '../../layouts/AdminLayout.astro';
 import type { MediaListResponse } from '@psychology/api-client';
+import {
+  createVerifiedAdminClient,
+  mapAdminUpstreamError,
+  PRIVATE_PAGE_NO_STORE,
+} from '../../lib/admin-context.js';
 
-const apiBase = import.meta.env.INTERNAL_API_URL || import.meta.env.PUBLIC_API_URL || 'http://localhost:8080';
-const tenantId = Astro.cookies.get('tenant_id')?.value || '4f3b7b51-7890-4e12-b345-67890abcdef1';
-const sessionToken = Astro.cookies.get('session_token')?.value || '';
-const host = Astro.request.headers.get('host') || 'localhost:3001';
+Astro.response.headers.set('Cache-Control', PRIVATE_PAGE_NO_STORE);
 
-// Fallback demo media data
-const fallbackMedia: MediaListResponse = {
-  quota_used_bytes: 157286400, // ~150 MiB
-  quota_total_bytes: 10737418240, // 10 GiB
-  items: [
-    {
-      id: 'm1111111-1111-1111-1111-111111111111',
-      storage_key: 'assets/clinic/mindfulness_intro.mp3',
-      original_name: 'mindfulness_intro.mp3',
-      mime_type: 'audio/mpeg',
-      size_bytes: 15728640,
-      access_class: 'public',
-      validation_status: 'verified',
-      created_at: '2026-11-15T09:00:00Z',
-    },
-    {
-      id: 'm2222222-2222-2222-2222-222222222222',
-      storage_key: 'assets/clinic/neurobiology_model.mp4',
-      original_name: 'neurobiology_model.mp4',
-      mime_type: 'video/mp4',
-      size_bytes: 94371840,
-      access_class: 'public',
-      validation_status: 'verified',
-      created_at: '2026-11-17T14:00:00Z',
-    },
-    {
-      id: 'm3333333-3333-3333-3333-333333333333',
-      storage_key: 'assets/clinic/clinic_cover.webp',
-      original_name: 'clinic_cover.webp',
-      mime_type: 'image/webp',
-      size_bytes: 2097152,
-      access_class: 'public',
-      validation_status: 'verified',
-      created_at: '2026-11-18T10:30:00Z',
-    },
-  ],
-};
+const client = createVerifiedAdminClient(Astro.request, Astro.locals);
+let mediaData: MediaListResponse | null = null;
+let loadError: { status: number; message: string } | null = null;
 
-let mediaData = fallbackMedia;
-
-try {
-  const res = await fetch(`${apiBase}/v1/admin/media`, {
-    headers: {
-      Host: host,
-      ...(sessionToken ? { Cookie: `session_token=${sessionToken}` } : {}),
-      'X-Tenant-ID': tenantId,
-      'Authorization': `Bearer ${sessionToken}`,
-    },
-    signal: AbortSignal.timeout(1000),
-  });
-  if (res.ok) {
-    mediaData = await res.json();
+if (!client) {
+  loadError = { status: 401, message: 'نشست کاربری یا مطب فعال معتبر یافت نشد.' };
+} else {
+  try {
+    const data = await client.listAdminMedia();
+    if (!data || !Array.isArray(data.items)) {
+      loadError = { status: 502, message: 'پاسخ فهرست رسانه‌ها نامعتبر است.' };
+    } else {
+      mediaData = data;
+    }
+  } catch (err: unknown) {
+    const mapped = mapAdminUpstreamError(err);
+    loadError = { status: mapped.status, message: mapped.message };
   }
-} catch {
-  // Graceful fallback to demo data
 }
 
-const usedGiB = (mediaData.quota_used_bytes / (1024 * 1024 * 1024)).toFixed(2);
-const totalGiB = (mediaData.quota_total_bytes / (1024 * 1024 * 1024)).toFixed(0);
-const percentUsed = Math.min(100, Math.round((mediaData.quota_used_bytes / mediaData.quota_total_bytes) * 100));
+if (loadError) {
+  Astro.response.status = loadError.status;
+  Astro.response.headers.set('Cache-Control', PRIVATE_PAGE_NO_STORE);
+}
+
+const usedBytes = Number.isFinite(mediaData?.quota_used_bytes) ? Number(mediaData?.quota_used_bytes) : 0;
+const totalBytes =
+  Number.isFinite(mediaData?.quota_total_bytes) && Number(mediaData?.quota_total_bytes) > 0
+    ? Number(mediaData?.quota_total_bytes)
+    : 10737418240;
+const remainingBytes = Math.max(0, totalBytes - usedBytes);
+const usedGiB = (usedBytes / (1024 * 1024 * 1024)).toFixed(2);
+const totalGiB = (totalBytes / (1024 * 1024 * 1024)).toFixed(0);
+const remainingGiB = (remainingBytes / (1024 * 1024 * 1024)).toFixed(2);
+const percentUsed = totalBytes > 0 ? Math.min(100, Math.round((usedBytes / totalBytes) * 100)) : 0;
 
 function formatBytes(bytes: number) {
+  if (!Number.isFinite(bytes) || bytes < 0) return '—';
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
@@ -91,194 +69,325 @@ function formatDatePersian(dateStr?: string | null) {
 
 <AdminLayout title="مدیریت رسانه‌ها و فضای ذخیره‌سازی" currentNav="media">
   <div class="flex flex-col gap-6">
-    <!-- Storage Quota Header Card -->
-    <div class="card bg-base-100 border border-base-200 rounded-box p-6 shadow-xs flex flex-col gap-4">
-      <div class="flex justify-between items-center flex-wrap gap-4">
-        <div>
-          <h2 class="text-xl font-bold text-base-content">سهمیه فضای ابری کلینیک</h2>
-          <p class="text-xs text-base-content/70 mt-1">
-            میزان مصرف باکت اختصاصی پارس‌پک (سقف ۱۰ گیگابایت برای هر کلینیک)
-          </p>
+    {loadError || !mediaData ? (
+      <div id="media-unavailable" role="alert" class="alert alert-error shadow-xs text-sm">
+        <span>{loadError?.message || 'بارگذاری کتابخانه رسانه‌ها از سرویس اصلی ناموفق بود.'}</span>
+      </div>
+    ) : (
+      <>
+        <!-- Storage Quota Header Card -->
+        <div class="card bg-base-100 border border-base-200 rounded-box p-6 shadow-xs flex flex-col gap-4">
+          <div class="flex justify-between items-center flex-wrap gap-4">
+            <div>
+              <h2 class="text-xl font-bold text-base-content">سهمیه فضای ابری کلینیک</h2>
+              <p class="text-xs text-base-content/70 mt-1">
+                میزان مصرف باکت اختصاصی کلینیک (سقف {totalGiB} گیگابایت برای هر کلینیک)
+              </p>
+            </div>
+            <div class="flex items-baseline gap-2">
+              <span class="text-2xl font-bold text-primary">{usedGiB} گیگابایت</span>
+              <span class="text-xs text-base-content/70">از {totalGiB} گیگابایت ({percentUsed}٪ مصرف شده)</span>
+            </div>
+          </div>
+
+          <progress
+            class={`progress w-full ${percentUsed > 85 ? 'progress-error' : 'progress-primary'}`}
+            value={Math.max(1, percentUsed)}
+            max="100"
+          ></progress>
+
+          <div class="flex justify-between text-xs text-base-content/60">
+            <span>تعداد فایل‌های ثبت‌شده: {mediaData.items.length} فایل</span>
+            <span>فضای آزاد: {remainingGiB} گیگابایت</span>
+          </div>
         </div>
-        <div class="flex items-baseline gap-2">
-          <span class="text-2xl font-bold text-primary">{usedGiB} گیگابایت</span>
-          <span class="text-xs text-base-content/70">از {totalGiB} گیگابایت ({percentUsed}٪ مصرف شده)</span>
+
+        <!-- Upload Card -->
+        <div class="card bg-base-200/50 border border-dashed border-base-300 rounded-box p-6 sm:p-8 shadow-xs">
+          <div class="text-center mb-5">
+            <h3 class="text-base font-bold text-base-content mb-1">
+              بارگذاری مستقیم فایل رسانه‌ای جدید
+            </h3>
+            <p class="text-xs text-base-content/70">
+              عمومی: تصویر تا ۵MB (JPEG/PNG/WebP)، صوت تا ۳۲MB (MP3)، ویدئو تا ۱۲۸MB (MP4) · خصوصی درس: صوت تا ۱۲۸MB (MP3)، ویدئو تا ۵۱۲MB (MP4)
+            </p>
+          </div>
+
+          <div class="flex flex-col sm:flex-row justify-center gap-3 items-center flex-wrap">
+            <div class="flex items-center gap-2">
+              <label for="access-class" class="text-xs font-semibold text-base-content/80">کلاس دسترسی:</label>
+              <select id="access-class" name="access_class" class="select select-bordered select-sm text-xs">
+                <option value="public">عمومی (بلاگ و کاور)</option>
+                <option value="course_private">خصوصی درس (course_private)</option>
+              </select>
+            </div>
+
+            <input
+              type="file"
+              id="media-file-input"
+              class="hidden"
+              accept="image/jpeg,image/png,image/webp,audio/mpeg,video/mp4,.jpg,.jpeg,.png,.webp,.mp3,.mp4"
+            />
+            <button type="button" id="btn-upload-direct" class="btn btn-primary btn-sm font-medium">
+              انتخاب و بارگذاری فایل
+            </button>
+            <button type="button" id="btn-retry-finalize" class="hidden btn btn-warning btn-sm font-medium">
+              تلاش مجدد نهایی‌سازی
+            </button>
+          </div>
+
+          <div id="upload-progress-text" role="status" class="mt-3 text-center text-xs text-base-content/80 font-medium"></div>
+          <div id="media-action-msg" role="alert" class="hidden mt-3 alert text-xs font-medium max-w-2xl mx-auto"></div>
         </div>
-      </div>
 
-      <!-- Progress bar -->
-      <progress
-        class={`progress w-full ${percentUsed > 85 ? 'progress-error' : 'progress-primary'}`}
-        value={Math.max(1, percentUsed)}
-        max="100"
-      ></progress>
-
-      <div class="flex justify-between text-xs text-base-content/60">
-        <span>تعداد فایل‌های تأییدشده: {mediaData.items.length} فایل</span>
-        <span>فضای آزاد: {(10 - Number(usedGiB)).toFixed(2)} گیگابایت</span>
-      </div>
-    </div>
-
-    <!-- Upload Card -->
-    <div class="card bg-base-200/50 border border-dashed border-base-300 rounded-box p-8 text-center shadow-xs">
-      <h3 class="text-base font-bold text-base-content mb-1">
-        بارگذاری مستقیم فایل رسانه‌ای جدید
-      </h3>
-      <p class="text-xs text-base-content/70 mb-5">
-        تصاویر تا ۵MB (JPEG, PNG, WebP) · صوت بلاگ تا ۳۲MB (MP3) · ویدئو بلاگ تا ۱۲۸MB (MP4)
-      </p>
-
-      <div class="flex justify-center gap-4 items-center flex-wrap">
-        <input type="file" id="media-file-input" style="display: none;" accept="image/jpeg,image/png,image/webp,audio/mpeg,video/mp4" />
-        <button type="button" id="btn-upload-direct" class="btn btn-primary btn-sm font-medium">
-          📤 انتخاب و بارگذاری فایل به پارس‌پک
-        </button>
-        <span id="upload-progress-text" class="text-xs text-base-content/80 font-medium"></span>
-      </div>
-    </div>
-
-    <!-- Media Table -->
-    <div class="card bg-base-100 border border-base-200 rounded-box shadow-xs overflow-x-auto">
-      <table class="table table-zebra w-full text-start text-xs">
-        <thead>
-          <tr class="bg-base-200/50 text-base-content/70">
-            <th>نام فایل</th>
-            <th>نوع و پسوند</th>
-            <th>کلاس دسترسی</th>
-            <th>حجم</th>
-            <th>تاریخ بارگذاری</th>
-            <th class="text-center">عملیات</th>
-          </tr>
-        </thead>
-        <tbody>
-          {mediaData.items.length === 0 ? (
-            <tr>
-              <td colspan="6" class="py-8 text-center text-base-content/60">
-                هنوز فایلی در کتابخانه رسانه‌ها بارگذاری نشده است.
-              </td>
-            </tr>
-          ) : (
-            mediaData.items.map((item: any) => (
-              <tr class="hover">
-                <td class="font-bold text-base-content text-sm">
-                  {item.original_name}
-                </td>
-                <td class="font-mono text-base-content/70" dir="ltr">
-                  {item.mime_type}
-                </td>
-                <td>
-                  <span
-                    class={`badge ${item.access_class === 'public' ? 'badge-info' : 'badge-warning'} badge-sm font-medium`}
-                  >
-                    {item.access_class === 'public' ? 'عمومی (بلاگ/سایت)' : 'خصوصی (درس)'}
-                  </span>
-                </td>
-                <td class="text-base-content/80 font-mono">
-                  {formatBytes(item.size_bytes)}
-                </td>
-                <td class="text-base-content/70">
-                  {formatDatePersian(item.created_at)}
-                </td>
-                <td class="text-center">
-                  <button
-                    class="btn-copy-id btn btn-ghost btn-xs text-primary font-medium"
-                    data-id={item.id}
-                    title="کپی شناسه رسانه"
-                  >
-                    📋 کپی ID
-                  </button>
-                </td>
+        <!-- Media Table -->
+        <div class="card bg-base-100 border border-base-200 rounded-box shadow-xs overflow-x-auto">
+          <table class="table table-zebra w-full text-start text-xs">
+            <thead>
+              <tr class="bg-base-200/50 text-base-content/70">
+                <th>نام فایل</th>
+                <th>نوع و پسوند</th>
+                <th>کلاس دسترسی</th>
+                <th>وضعیت</th>
+                <th>حجم</th>
+                <th>تاریخ بارگذاری</th>
+                <th class="text-center">عملیات</th>
               </tr>
-            ))
-          )}
-        </tbody>
-      </table>
-    </div>
+            </thead>
+            <tbody>
+              {mediaData.items.length === 0 ? (
+                <tr>
+                  <td colspan="7" class="py-8 text-center text-base-content/60">
+                    هنوز فایلی در کتابخانه رسانه‌ها بارگذاری نشده است.
+                  </td>
+                </tr>
+              ) : (
+                mediaData.items.map((item) => (
+                  <tr class="hover">
+                    <td class="font-bold text-base-content text-sm">
+                      <div>{item.original_name}</div>
+                      <div class="text-[11px] font-mono text-base-content/50 mt-0.5" dir="ltr">{item.id}</div>
+                    </td>
+                    <td class="font-mono text-base-content/70" dir="ltr">
+                      {item.mime_type}
+                    </td>
+                    <td>
+                      <span
+                        class={`badge ${item.access_class === 'public' ? 'badge-info' : 'badge-warning'} badge-sm font-medium`}
+                      >
+                        {item.access_class === 'public' ? 'عمومی (بلاگ/سایت)' : 'خصوصی (درس)'}
+                      </span>
+                    </td>
+                    <td>
+                      <span
+                        class={`badge ${item.validation_status === 'verified' ? 'badge-success' : item.validation_status === 'rejected' ? 'badge-error' : 'badge-ghost'} badge-xs font-medium`}
+                      >
+                        {item.validation_status === 'verified' ? 'تأییدشده' : item.validation_status === 'rejected' ? 'ردشده' : 'در انتظار'}
+                      </span>
+                    </td>
+                    <td class="text-base-content/80 font-mono">
+                      {formatBytes(item.size_bytes)}
+                    </td>
+                    <td class="text-base-content/70">
+                      {formatDatePersian(item.created_at)}
+                    </td>
+                    <td class="text-center">
+                      <button
+                        type="button"
+                        class="btn-copy-id btn btn-ghost btn-xs text-primary font-medium"
+                        data-id={item.id}
+                        title="کپی شناسه رسانه"
+                      >
+                        کپی ID
+                      </button>
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+      </>
+    )}
   </div>
 
   <script>
-    const apiBase = import.meta.env.PUBLIC_API_URL || '';
-    const uploadBtn = document.getElementById('btn-upload-direct');
-    const fileInput = document.getElementById('media-file-input') as HTMLInputElement;
+    const uploadBtn = document.getElementById('btn-upload-direct') as HTMLButtonElement | null;
+    const retryBtn = document.getElementById('btn-retry-finalize') as HTMLButtonElement | null;
+    const accessClassSelect = document.getElementById('access-class') as HTMLSelectElement | null;
+    const fileInput = document.getElementById('media-file-input') as HTMLInputElement | null;
     const progressText = document.getElementById('upload-progress-text');
+    const actionMsg = document.getElementById('media-action-msg');
 
-    uploadBtn?.addEventListener('click', () => fileInput?.click());
+    let uploadInFlight = false;
+    let pendingUploadId = '';
+
+    function showBanner(message: string, kind: 'error' | 'success' | 'warning') {
+      if (!actionMsg) return;
+      actionMsg.textContent = message;
+      const cls = kind === 'success' ? 'alert-success' : kind === 'warning' ? 'alert-warning' : 'alert-error';
+      actionMsg.className = `mt-3 alert text-xs font-medium max-w-2xl mx-auto ${cls}`;
+    }
+
+    function hideBanner() {
+      if (!actionMsg) return;
+      actionMsg.className = 'hidden mt-3 alert text-xs font-medium max-w-2xl mx-auto';
+    }
+
+    function setRetryVisible(visible: boolean) {
+      if (!retryBtn) return;
+      if (visible) retryBtn.classList.remove('hidden');
+      else retryBtn.classList.add('hidden');
+    }
+
+    function setBusy(busy: boolean, statusLabel = '') {
+      uploadInFlight = busy;
+      if (uploadBtn) uploadBtn.disabled = busy;
+      if (retryBtn) retryBtn.disabled = busy;
+      if (accessClassSelect) accessClassSelect.disabled = busy;
+      if (progressText) progressText.textContent = statusLabel;
+    }
+
+    async function parseApiError(res: Response, fallback: string): Promise<{ code: string; message: string }> {
+      const data = await res.json().catch(() => null);
+      return {
+        code: data && typeof data.code === 'string' ? data.code : 'HTTP_ERROR',
+        message: data && typeof data.message === 'string' && data.message ? data.message : fallback,
+      };
+    }
+
+    async function runFinalize(uploadId: string) {
+      setBusy(true, 'در حال نهایی‌سازی و اعتبارسنجی سروری...');
+      hideBanner();
+      let succeeded = false;
+
+      try {
+        const finRes = await fetch('/api/admin/media/finalize', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ upload_id: uploadId }),
+        });
+
+        if (finRes.ok) {
+          succeeded = true;
+          pendingUploadId = '';
+          setRetryVisible(false);
+          showBanner('فایل با موفقیت بارگذاری، بررسی و در کتابخانه ثبت شد.', 'success');
+          window.location.reload();
+          return;
+        }
+
+        const err = await parseApiError(finRes, 'نهایی‌سازی فایل با شکست مواجه شد.');
+        const retryable =
+          finRes.status === 409 ||
+          finRes.status === 502 ||
+          finRes.status === 503 ||
+          finRes.status === 504 ||
+          err.code === 'FINALIZATION_IN_PROGRESS';
+        if (retryable) {
+          pendingUploadId = uploadId;
+          setRetryVisible(true);
+          showBanner(`${err.message} می‌توانید بدون آپلود مجدد دوباره نهایی‌سازی را امتحان کنید.`, 'warning');
+        } else {
+          pendingUploadId = '';
+          setRetryVisible(false);
+          showBanner(err.message, 'error');
+        }
+      } catch {
+        pendingUploadId = uploadId;
+        setRetryVisible(true);
+        showBanner('خطای شبکه هنگام نهایی‌سازی. می‌توانید دوباره تلاش کنید.', 'warning');
+      } finally {
+        if (!succeeded) {
+          setBusy(false, '');
+        }
+      }
+    }
+
+    uploadBtn?.addEventListener('click', () => {
+      if (uploadInFlight) return;
+      fileInput?.click();
+    });
+
+    retryBtn?.addEventListener('click', () => {
+      if (uploadInFlight || !pendingUploadId) return;
+      void runFinalize(pendingUploadId);
+    });
 
     fileInput?.addEventListener('change', async () => {
       const file = fileInput.files?.[0];
-      if (!file) return;
+      if (!file || uploadInFlight) return;
 
-      if (progressText) progressText.textContent = '⏳ در حال رزرو سهمیه و صدور آدرس آپلود...';
+      hideBanner();
+      pendingUploadId = '';
+      setRetryVisible(false);
+      setBusy(true, 'در حال رزرو سهمیه و صدور آدرس آپلود...');
+
+      const accessClass = accessClassSelect?.value === 'course_private' ? 'course_private' : 'public';
+      const mimeType = file.type || 'application/octet-stream';
 
       try {
-        // 1. Request presigned upload URL
-        const reqRes = await fetch(`${apiBase}/v1/admin/media/upload-url`, {
+        // 1. Request presigned upload URL through clinic-scoped BFF
+        const reqRes = await fetch('/api/admin/media/upload-url', {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-Requested-With': 'XMLHttpRequest',
-          },
+          headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             original_name: file.name,
-            mime_type: file.type,
+            mime_type: mimeType,
             size_bytes: file.size,
-            access_class: 'public',
+            access_class: accessClass,
           }),
         });
 
         if (!reqRes.ok) {
-          const err = await reqRes.json();
-          alert(`خطا: ${err.message || 'صدور مجوز رد شد.'}`);
-          if (progressText) progressText.textContent = '';
+          const err = await parseApiError(reqRes, 'صدور مجوز آپلود رد شد.');
+          showBanner(err.message, 'error');
+          setBusy(false, '');
           return;
         }
 
-        const uploadData = await reqRes.json();
-        if (progressText) progressText.textContent = '📤 در حال ارسال مستقیم به باکت پارس‌پک...';
+        const uploadData = await reqRes.json().catch(() => null);
+        const uploadId = typeof uploadData?.upload_id === 'string' ? uploadData.upload_id : '';
+        const uploadUrl = typeof uploadData?.upload_url === 'string' ? uploadData.upload_url : '';
+        if (!uploadId || !uploadUrl) {
+          showBanner('پاسخ صدور آدرس آپلود از سرویس اصلی ناقص است.', 'error');
+          setBusy(false, '');
+          return;
+        }
 
-        // 2. Direct PUT to S3
-        await fetch(uploadData.upload_url, {
+        // 2. Direct PUT to staging storage and verify status before finalization
+        setBusy(true, 'در حال ارسال مستقیم فایل به فضای موقت...');
+        const putRes = await fetch(uploadUrl, {
           method: 'PUT',
           body: file,
-          headers: {
-            'Content-Type': file.type,
-          },
+          headers: { 'Content-Type': mimeType },
         });
-
-        // 3. Finalize upload
-        if (progressText) progressText.textContent = '🔄 در حال نهایی‌سازی و اعتبارسنجی سروری...';
-        const finRes = await fetch(`${apiBase}/v1/admin/media/finalize`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-Requested-With': 'XMLHttpRequest',
-          },
-          body: JSON.stringify({
-            upload_id: uploadData.upload_id,
-          }),
-        });
-
-        if (!finRes.ok) {
-          const finErr = await finRes.json();
-          alert(`خطا: ${finErr.message || 'نهایی‌سازی فایل با شکست مواجه شد.'}`);
-          if (progressText) progressText.textContent = '';
+        if (!putRes.ok) {
+          showBanner(`ارسال فایل به باکت با خطا مواجه شد (کد ${putRes.status}). نهایی‌سازی انجام نشد.`, 'error');
+          setBusy(false, '');
           return;
         }
 
-        alert('فایل با موفقیت بارگذاری، بررسی و در کتابخانه ثبت شد.');
-        window.location.reload();
-      } catch (err: any) {
-        alert(`خطا در آپلود: ${err.message || 'خطای شبکه'}`);
-        if (progressText) progressText.textContent = '';
+        // 3. Finalize and verify server-side
+        await runFinalize(uploadId);
+      } catch {
+        showBanner('خطای ارتباط با سرور یا فضای ذخیره‌سازی رخ داد.', 'error');
+        setBusy(false, '');
+      } finally {
+        fileInput.value = '';
       }
     });
 
     document.querySelectorAll('.btn-copy-id').forEach((btn) => {
-      btn.addEventListener('click', (e) => {
-        const id = (e.currentTarget as HTMLElement).dataset.id;
-        if (id) {
-          navigator.clipboard.writeText(id);
-          alert(`شناسه رسانه در کلیپ‌بورد کپی شد:\n${id}`);
+      btn.addEventListener('click', async (e) => {
+        const target = e.currentTarget as HTMLButtonElement;
+        const id = target.dataset.id;
+        if (!id) return;
+        try {
+          await navigator.clipboard?.writeText(id);
+          showBanner(`شناسه رسانه کپی شد: ${id}`, 'success');
+        } catch {
+          showBanner(`شناسه رسانه: ${id}`, 'warning');
         }
       });
     });

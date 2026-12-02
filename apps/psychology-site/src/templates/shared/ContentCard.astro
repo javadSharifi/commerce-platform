@@ -1,0 +1,44 @@
+---
+import { safeMediaUrl } from '../view-models.js';
+
+interface Props {
+  title: string;
+  href: string;
+  coverUrl?: string | null;
+  cardClass: string;
+  bodyClass: string;
+  footerClass?: string;
+}
+
+const { title, href, coverUrl, cardClass, bodyClass, footerClass } = Astro.props;
+const safeCover = safeMediaUrl(coverUrl);
+---
+
+<article class={cardClass}>
+  {safeCover ? (
+    <figure class="aspect-video w-full bg-base-200 overflow-hidden relative">
+      <img src={safeCover} alt={title} class="w-full h-full object-cover" decoding="async" />
+      <slot name="media-overlay" />
+    </figure>
+  ) : (
+    <div aria-hidden="true" data-card-media-placeholder class="aspect-video w-full bg-base-200/80 relative"></div>
+  )}
+
+  <div class={bodyClass}>
+    <div>
+      <slot name="meta" />
+      <h3 class="card-title text-base sm:text-lg font-bold text-base-content mb-2 line-clamp-2">
+        <a href={href} class="hover:text-primary transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary rounded-sm">
+          {title}
+        </a>
+      </h3>
+      <slot name="body" />
+    </div>
+
+    {Astro.slots.has('footer') && (
+      <div class={footerClass}>
+        <slot name="footer" />
+      </div>
+    )}
+  </div>
+</article>

@@ -1,5 +1,4 @@
 import { randomBytes } from 'node:crypto';
-import { readdirSync, readFileSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -31,15 +30,24 @@ const fixtureEnv = {
   PHASE1_WORKER_PASSWORD: workerPassword,
 };
 const requiredTests = [
+  'TestMigrate_LiveEmptyUpgradeFailureAndRoleDenial',
   'TestMigrationUpDownUpLive',
   'TestServer_LiveSettingsWithRealPool',
+  'TestServer_LiveAuthenticatedClinicDiscovery',
+  'TestServer_LiveTenantMetricsSnapshot',
+  'TestBuyerOTP_LiveSingleUseAndRollback',
   'TestSiteSettings_LiveTenantIsolation',
   'TestOutbox_LiveTransactionalWorkflowAndPurge',
   'TestSiteSettings_PaletteIdMigrationAndSeedIsolation',
   'TestSiteSettings_SeparatedQueriesAndOutboxRollback',
+  'TestSiteSettings_AtomicPartialAppearancePreservation',
   'TestAdminAppearance_LiveHttpGuardAndIsolation',
   'TestAcceptance_PSY_A12_LivePostgreSQL_TwoHosts',
   'TestAcceptance_PSY_A13_LivePostgreSQL_TwoHosts',
+  'TestRetention_LiveTenantScopingAndCollisionFix',
+  'TestCacheInvalidation_LiveProducersAliasesAndIsolation',
+  'TestScheduledJobs_LiveExecutableRecoveryCancellationAndIsolation',
+  'TestPublicMedia_LivePlaybackExpiryRefreshAndIsolation',
 ];
 
 const cancellation = fixtureCancellation();
@@ -140,14 +148,19 @@ CREATE DATABASE :"migration_name" TEMPLATE template0;
 SELECT 'psychology-phase1:' || :'migration_name' AS migration_marker \gset
 COMMENT ON DATABASE :"migration_name" IS :'migration_marker';
 `);
-    const migrations = new URL('../apps/psychology-api/migrations/', import.meta.url);
-    const files = readdirSync(migrations).filter(name => name.endsWith('.up.sql')).sort();
-    if (!files.length) throw new Error('no migrations found');
-    for (const file of files) await psql(docker, readFileSync(new URL(file, migrations)));
-
     const address = await docker(['port', container, '5432/tcp']);
     if (!/^127\.0\.0\.1:\d+$/.test(address)) throw new Error('fixture must listen on loopback');
     const dsn = (role, password, name = database) => `postgres://${role}:${password}@${address}/${name}?sslmode=disable`;
+    await run('go', ['run', './cmd/server', 'migrate', 'up'], {
+      cwd: api,
+      env: {
+        ...process.env,
+        MIGRATION_DATABASE_URL: dsn('phase1_admin', adminPassword),
+      },
+      timeout: 60_000,
+      stopGrace: 8000,
+      signal: cancellation.signal,
+    });
     const env = {
       ...process.env,
       TMPDIR: scratch,

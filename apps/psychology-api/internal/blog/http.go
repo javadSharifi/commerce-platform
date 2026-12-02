@@ -50,6 +50,12 @@ func (h *Handler) MountRoutes(r chi.Router) {
 	// Admin blog management (Owner and Content Manager)
 	if h.authService != nil {
 		r.Group(func(admin chi.Router) {
+			admin.Use(func(next http.Handler) http.Handler {
+				return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Cache-Control", "private, no-store")
+					next.ServeHTTP(w, r)
+				})
+			})
 			admin.Use(auth.Authenticate(h.authService))
 			admin.Use(auth.RequireTenantMembership(h.authService))
 			admin.Use(auth.RequireRole("owner", "content_manager"))

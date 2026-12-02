@@ -1,93 +1,73 @@
 ---
 import AdminLayout from '../../layouts/AdminLayout.astro';
+import type { AdminAppointmentListItem, AppointmentStatus } from '@psychology/api-client';
+import {
+  createVerifiedAdminClient,
+  mapAdminUpstreamError,
+  PRIVATE_PAGE_NO_STORE,
+} from '../../lib/admin-context.js';
 
-// Fallback sample data for SSR/preview
-const now = new Date();
-const t1 = new Date(now.getTime() + 24 * 3600 * 1000);
-t1.setUTCHours(10, 0, 0, 0);
-const t2 = new Date(now.getTime() + 48 * 3600 * 1000);
-t2.setUTCHours(14, 0, 0, 0);
-const t3 = new Date(now.getTime() - 24 * 3600 * 1000);
-t3.setUTCHours(11, 0, 0, 0);
+Astro.response.headers.set('Cache-Control', PRIVATE_PAGE_NO_STORE);
 
-const fallbackAppointments = [
-  {
-    id: 'a0000001-1111-4000-8000-000000000001',
-    therapist_id: 'e48a12bc-1111-4000-8000-000000000001',
-    therapist_name: 'دکتر مریم علوی',
-    slot_id: 's1111111-0000-4000-8000-000000000001',
-    guest_name: 'سارا محمدی',
-    guest_phone: '۰۹۱۲۳۴۵۶۷۸۹',
-    notes: 'مشاوره اضطراب و استرس شغلی',
-    status: 'pending',
-    starts_at: t1.toISOString(),
-    ends_at: new Date(t1.getTime() + 50 * 60 * 1000).toISOString(),
-    created_at: new Date(now.getTime() - 30 * 60 * 1000).toISOString(),
-  },
-  {
-    id: 'a0000002-2222-4000-8000-000000000002',
-    therapist_id: 'e48a12bc-1111-4000-8000-000000000001',
-    therapist_name: 'دکتر مریم علوی',
-    slot_id: 's2222222-0000-4000-8000-000000000002',
-    guest_name: 'علی حسینی',
-    guest_phone: '۰۹۱۸۱۲۳۴۵۶۷',
-    notes: 'جلسه پیگیری زوج‌درمانی',
-    status: 'confirmed',
-    starts_at: t2.toISOString(),
-    ends_at: new Date(t2.getTime() + 50 * 60 * 1000).toISOString(),
-    created_at: new Date(now.getTime() - 5 * 3600 * 1000).toISOString(),
-  },
-  {
-    id: 'a0000003-3333-4000-8000-000000000003',
-    therapist_id: 'e48a12bc-2222-4000-8000-000000000002',
-    therapist_name: 'دکتر رضا مرادی',
-    slot_id: 's3333333-0000-4000-8000-000000000003',
-    guest_name: 'مهدی کریمی',
-    guest_phone: '۰۹۳۵۰۰۰۱۱۲۲',
-    notes: 'وسواس فکری',
-    status: 'completed',
-    starts_at: t3.toISOString(),
-    ends_at: new Date(t3.getTime() + 45 * 60 * 1000).toISOString(),
-    created_at: new Date(now.getTime() - 48 * 3600 * 1000).toISOString(),
-  },
-];
+const VALID_FILTERS = new Set<AppointmentStatus>([
+  'pending',
+  'confirmed',
+  'completed',
+  'cancelled',
+  'expired',
+]);
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-let appointments = fallbackAppointments;
+const rawFilter = Astro.url.searchParams.get('status') || 'all';
+const currentFilter: 'all' | AppointmentStatus = VALID_FILTERS.has(rawFilter as AppointmentStatus)
+  ? (rawFilter as AppointmentStatus)
+  : 'all';
 
-const url = new URL(Astro.request.url);
-const currentFilter = url.searchParams.get('status') || 'all';
+const rawTherapistId = Astro.url.searchParams.get('therapist_id') || '';
+const therapistIdFilter = UUID_RE.test(rawTherapistId) ? rawTherapistId : undefined;
 
-const apiBase = import.meta.env.INTERNAL_API_URL || import.meta.env.PUBLIC_API_URL || 'http://localhost:8080';
-const clientApiBase = import.meta.env.PUBLIC_API_URL || '';
-const host = Astro.request.headers.get('host') || 'localhost:3001';
-const cookie = Astro.request.headers.get('cookie') || '';
+const client = createVerifiedAdminClient(Astro.request, Astro.locals);
+let allAppointments: AdminAppointmentListItem[] = [];
+let loadError: { status: number; message: string } | null = null;
 
-try {
-  const queryStr = currentFilter !== 'all' ? `?status=${encodeURIComponent(currentFilter)}` : '';
-  const res = await fetch(`${apiBase}/v1/admin/appointments${queryStr}`, {
-    headers: {
-      Host: host,
-      Cookie: cookie,
-    },
-    signal: AbortSignal.timeout(1000),
-  });
-  if (res.ok) {
-    const data = await res.json();
-    if (Array.isArray(data)) {
-      appointments = data;
+if (!client) {
+  loadError = { status: 401, message: 'نشست کاربری یا مطب فعال معتبر یافت نشد.' };
+} else {
+  try {
+    const data = await client.listAdminAppointments(therapistIdFilter);
+    if (!Array.isArray(data)) {
+      loadError = { status: 502, message: 'پاسخ سرویس نوبت‌ها نامعتبر است.' };
+    } else {
+      allAppointments = data;
     }
+  } catch (err: unknown) {
+    const mapped = mapAdminUpstreamError(err);
+    loadError = { status: mapped.status, message: mapped.message };
   }
-} catch {
-  // Graceful fallback to preview demo data
 }
 
-if (currentFilter !== 'all') {
-  appointments = appointments.filter((a) => a.status === currentFilter);
+if (loadError) {
+  Astro.response.status = loadError.status;
+  Astro.response.headers.set('Cache-Control', PRIVATE_PAGE_NO_STORE);
 }
 
-const pendingCount = fallbackAppointments.filter((a) => a.status === 'pending').length;
-const confirmedCount = fallbackAppointments.filter((a) => a.status === 'confirmed').length;
-const totalCount = fallbackAppointments.length;
+const appointments =
+  currentFilter === 'all'
+    ? allAppointments
+    : allAppointments.filter((a) => a.status === currentFilter);
+
+const pendingCount = allAppointments.filter((a) => a.status === 'pending').length;
+const confirmedCount = allAppointments.filter((a) => a.status === 'confirmed').length;
+const totalCount = allAppointments.length;
+
+function buildFilterHref(status: 'all' | AppointmentStatus): string {
+  const params = new URLSearchParams();
+  params.set('status', status);
+  if (therapistIdFilter) {
+    params.set('therapist_id', therapistIdFilter);
+  }
+  return `/appointments?${params.toString()}`;
+}
 
 function formatDateTehran(dateStr: string) {
   try {
@@ -123,567 +103,694 @@ function getStatusBadge(st: string) {
 ---
 
 <AdminLayout title="مدیریت نوبت‌ها و تقویم مشاوره" currentNav="appointments">
-  <!-- Summary Cards -->
-  <div class="grid grid-cols-1 sm:grid-cols-3 gap-4 mb-6">
-    <div class="card bg-base-100 border border-base-200 border-e-4 border-e-primary rounded-box p-5 shadow-xs">
-      <div class="text-xs text-base-content/70 mb-1 font-semibold">
-        نوبت‌های در انتظار تأیید پذیرش
-      </div>
-      <div class="text-2xl font-bold text-primary">
-        {pendingCount}
-      </div>
-      <div class="text-[11px] text-base-content/60 mt-1">
-        نگه‌داشت موقت ۲ ساعته
-      </div>
+  {loadError ? (
+    <div id="appointments-unavailable" role="alert" class="alert alert-error shadow-xs text-sm max-w-2xl">
+      <span>{loadError.message}</span>
     </div>
+  ) : (
+    <>
+      <div id="appointments-action-msg" role="alert" class="hidden alert text-xs font-medium mb-4"></div>
 
-    <div class="card bg-base-100 border border-base-200 border-e-4 border-e-success rounded-box p-5 shadow-xs">
-      <div class="text-xs text-base-content/70 mb-1 font-semibold">
-        نوبت‌های قطعی پیش‌رو
+      <!-- Summary Cards -->
+      <div class="grid grid-cols-1 sm:grid-cols-3 gap-4 mb-6">
+        <div class="card bg-base-100 border border-base-200 border-e-4 border-e-primary rounded-box p-5 shadow-xs">
+          <div class="text-xs text-base-content/70 mb-1 font-semibold">
+            نوبت‌های در انتظار تأیید پذیرش
+          </div>
+          <div class="text-2xl font-bold text-primary">
+            {pendingCount}
+          </div>
+          <div class="text-[11px] text-base-content/60 mt-1">
+            نگه‌داشت موقت ۲ ساعته
+          </div>
+        </div>
+
+        <div class="card bg-base-100 border border-base-200 border-e-4 border-e-success rounded-box p-5 shadow-xs">
+          <div class="text-xs text-base-content/70 mb-1 font-semibold">
+            نوبت‌های قطعی پیش‌رو
+          </div>
+          <div class="text-2xl font-bold text-success">
+            {confirmedCount}
+          </div>
+          <div class="text-[11px] text-base-content/60 mt-1">
+            آماده برگزاری در کلینیک
+          </div>
+        </div>
+
+        <div class="card bg-base-100 border border-base-200 border-e-4 border-e-base-300 rounded-box p-5 shadow-xs">
+          <div class="text-xs text-base-content/70 mb-1 font-semibold">
+            کل نوبت‌های ثبت‌شده
+          </div>
+          <div class="text-2xl font-bold text-base-content">
+            {totalCount}
+          </div>
+          <div class="text-[11px] text-base-content/60 mt-1">
+            کلینیک به وقت تهران
+          </div>
+        </div>
       </div>
-      <div class="text-2xl font-bold text-success">
-        {confirmedCount}
+
+      <!-- Filter Navigation Tabs -->
+      <div class="tabs tabs-boxed bg-base-100 p-1 mb-6 border border-base-200 rounded-lg w-fit flex-wrap">
+        <a
+          href={buildFilterHref('all')}
+          class={`tab text-xs sm:text-sm font-medium ${currentFilter === 'all' ? 'tab-active !bg-primary !text-primary-content' : 'text-base-content/70'}`}
+        >
+          همه نوبت‌ها
+        </a>
+        <a
+          href={buildFilterHref('pending')}
+          class={`tab text-xs sm:text-sm font-medium ${currentFilter === 'pending' ? 'tab-active !bg-primary !text-primary-content' : 'text-base-content/70'}`}
+        >
+          در انتظار تأیید ({pendingCount})
+        </a>
+        <a
+          href={buildFilterHref('confirmed')}
+          class={`tab text-xs sm:text-sm font-medium ${currentFilter === 'confirmed' ? 'tab-active !bg-primary !text-primary-content' : 'text-base-content/70'}`}
+        >
+          تأییدشده و قطعی
+        </a>
+        <a
+          href={buildFilterHref('completed')}
+          class={`tab text-xs sm:text-sm font-medium ${currentFilter === 'completed' ? 'tab-active !bg-primary !text-primary-content' : 'text-base-content/70'}`}
+        >
+          انجام شده
+        </a>
+        <a
+          href={buildFilterHref('cancelled')}
+          class={`tab text-xs sm:text-sm font-medium ${currentFilter === 'cancelled' ? 'tab-active !bg-primary !text-primary-content' : 'text-base-content/70'}`}
+        >
+          لغو شده
+        </a>
+        <a
+          href={buildFilterHref('expired')}
+          class={`tab text-xs sm:text-sm font-medium ${currentFilter === 'expired' ? 'tab-active !bg-primary !text-primary-content' : 'text-base-content/70'}`}
+        >
+          منقضی‌شده
+        </a>
       </div>
-      <div class="text-[11px] text-base-content/60 mt-1">
-        آماده برگزاری در کلینیک
-      </div>
-    </div>
 
-    <div class="card bg-base-100 border border-base-200 border-e-4 border-e-base-300 rounded-box p-5 shadow-xs">
-      <div class="text-xs text-base-content/70 mb-1 font-semibold">
-        کل نوبت‌های ثبت‌شده
-      </div>
-      <div class="text-2xl font-bold text-base-content">
-        {totalCount}
-      </div>
-      <div class="text-[11px] text-base-content/60 mt-1">
-        کلینیک به وقت تهران
-      </div>
-    </div>
-  </div>
-
-  <!-- Filter Navigation Tabs -->
-  <div class="tabs tabs-boxed bg-base-100 p-1 mb-6 border border-base-200 rounded-lg w-fit">
-    <a
-      href="/appointments?status=all"
-      class={`tab text-xs sm:text-sm font-medium ${currentFilter === 'all' ? 'tab-active !bg-primary !text-primary-content' : 'text-base-content/70'}`}
-    >
-      همه نوبت‌ها
-    </a>
-    <a
-      href="/appointments?status=pending"
-      class={`tab text-xs sm:text-sm font-medium ${currentFilter === 'pending' ? 'tab-active !bg-primary !text-primary-content' : 'text-base-content/70'}`}
-    >
-      در انتظار تأیید ({pendingCount})
-    </a>
-    <a
-      href="/appointments?status=confirmed"
-      class={`tab text-xs sm:text-sm font-medium ${currentFilter === 'confirmed' ? 'tab-active !bg-primary !text-primary-content' : 'text-base-content/70'}`}
-    >
-      تأییدشده و قطعی
-    </a>
-    <a
-      href="/appointments?status=completed"
-      class={`tab text-xs sm:text-sm font-medium ${currentFilter === 'completed' ? 'tab-active !bg-primary !text-primary-content' : 'text-base-content/70'}`}
-    >
-      انجام شده
-    </a>
-    <a
-      href="/appointments?status=cancelled"
-      class={`tab text-xs sm:text-sm font-medium ${currentFilter === 'cancelled' ? 'tab-active !bg-primary !text-primary-content' : 'text-base-content/70'}`}
-    >
-      لغو شده / منقضی
-    </a>
-  </div>
-
-  <!-- Appointments Table -->
-  <div class="card bg-base-100 border border-base-200 rounded-box shadow-xs overflow-x-auto">
-    <table class="table table-zebra w-full text-start text-xs">
-      <thead>
-        <tr class="bg-base-200/50 text-base-content/70">
-          <th>مراجع (نام و تماس)</th>
-          <th>درمانگر</th>
-          <th>تاریخ و ساعت (تهران)</th>
-          <th>وضعیت</th>
-          <th class="text-end">عملیات</th>
-        </tr>
-      </thead>
-      <tbody>
-        {appointments.length === 0 ? (
-          <tr>
-            <td colspan="5" class="py-8 text-center text-base-content/60">
-              هیچ نوبتی با این وضعیت ثبت نشده است.
-            </td>
-          </tr>
-        ) : (
-          appointments.map((appt) => {
-            const badge = getStatusBadge(appt.status);
-            return (
-              <tr class="hover">
-                <td>
-                  <div class="font-bold text-base-content text-sm mb-0.5">
-                    {appt.guest_name}
-                  </div>
-                  <div class="text-xs text-primary font-mono" dir="ltr">
-                    <a href={`tel:${appt.guest_phone}`} class="hover:underline">
-                      {appt.guest_phone}
-                    </a>
-                  </div>
-                </td>
-                <td class="font-semibold text-base-content/90">
-                  {appt.therapist_name}
-                </td>
-                <td>
-                  <div class="font-bold text-base-content text-xs">
-                    {formatDateTehran(appt.starts_at)}
-                  </div>
-                </td>
-                <td>
-                  <span class={`badge ${badge.badgeClass} badge-sm font-medium`}>
-                    {badge.text}
-                  </span>
-                </td>
-                <td class="text-end">
-                  <div class="flex gap-1 justify-end items-center flex-wrap">
-                    {appt.status === 'pending' && (
-                      <button
-                        type="button"
-                        class="confirm-btn btn btn-success btn-xs font-medium"
-                        data-id={appt.id}
-                      >
-                        تأیید نوبت
-                      </button>
-                    )}
-
-                    {appt.status === 'confirmed' && (
-                      <button
-                        type="button"
-                        class="reschedule-btn btn btn-primary btn-xs font-medium"
-                        data-id={appt.id}
-                        data-therapist-id={appt.therapist_id}
-                        data-therapist-name={appt.therapist_name}
-                      >
-                        جابه‌جایی
-                      </button>
-                    )}
-
-                    {(appt.status === 'pending' || appt.status === 'confirmed') && (
-                      <button
-                        type="button"
-                        class="cancel-btn btn btn-error btn-outline btn-xs font-medium"
-                        data-id={appt.id}
-                      >
-                        لغو
-                      </button>
-                    )}
-
-                    <button
-                      type="button"
-                      class="history-btn btn btn-ghost btn-xs text-base-content/70 font-medium"
-                      data-id={appt.id}
-                    >
-                      تاریخچه
-                    </button>
-                  </div>
+      <!-- Appointments Table -->
+      <div class="card bg-base-100 border border-base-200 rounded-box shadow-xs overflow-x-auto">
+        <table class="table table-zebra w-full text-start text-xs">
+          <thead>
+            <tr class="bg-base-200/50 text-base-content/70">
+              <th>مراجع (نام و تماس)</th>
+              <th>درمانگر</th>
+              <th>تاریخ و ساعت (تهران)</th>
+              <th>وضعیت</th>
+              <th class="text-end">عملیات</th>
+            </tr>
+          </thead>
+          <tbody>
+            {appointments.length === 0 ? (
+              <tr id="appointments-empty">
+                <td colspan="5" class="py-8 text-center text-base-content/60">
+                  هیچ نوبتی با این وضعیت ثبت نشده است.
                 </td>
               </tr>
-            );
-          })
-        )}
-      </tbody>
-    </table>
-  </div>
+            ) : (
+              appointments.map((appt) => {
+                const badge = getStatusBadge(appt.status);
+                return (
+                  <tr class="hover">
+                    <td>
+                      <div class="font-bold text-base-content text-sm mb-0.5">
+                        {appt.guest_name}
+                      </div>
+                      <div class="text-xs text-primary font-mono" dir="ltr">
+                        <a href={`tel:${appt.guest_phone}`} class="hover:underline">
+                          {appt.guest_phone}
+                        </a>
+                      </div>
+                    </td>
+                    <td class="font-semibold text-base-content/90">
+                      <div>{appt.therapist_name}</div>
+                      <span class="badge badge-ghost badge-xs mt-1">
+                        {appt.session_mode === 'online' ? 'آنلاین' : 'حضوری'}
+                      </span>
+                    </td>
+                    <td>
+                      <div class="font-bold text-base-content text-xs">
+                        {formatDateTehran(appt.starts_at)}
+                      </div>
+                    </td>
+                    <td>
+                      <span class={`badge ${badge.badgeClass} badge-sm font-medium`}>
+                        {badge.text}
+                      </span>
+                    </td>
+                    <td class="text-end">
+                      <div class="flex gap-1 justify-end items-center flex-wrap">
+                        {appt.status === 'pending' && (
+                          <button
+                            type="button"
+                            class="confirm-btn btn btn-success btn-xs font-medium"
+                            data-id={appt.id}
+                          >
+                            تأیید نوبت
+                          </button>
+                        )}
 
-  <!-- Cancel Modal -->
-  <div id="cancel-modal" class="hidden fixed inset-0 bg-neutral/60 backdrop-blur-xs z-50 items-center justify-center p-4">
-    <div class="card bg-base-100 border border-base-200 rounded-box max-w-md w-full p-6 shadow-xl">
-      <h3 class="text-base font-bold text-error mb-2">
-        لغو نوبت توسط پذیرش کلینیک
-      </h3>
-      <p class="text-xs text-base-content/70 mb-4 leading-relaxed">
-        با ثبت لغو، سانس مربوطه آزاد شده و علت لغو در سوابق نوبت و لاگ ممیزی ثبت می‌شود.
-      </p>
-      <input type="hidden" id="cancel-target-id" value="" />
-      <div class="mb-4">
-        <label for="cancel-reason" class="block text-xs font-semibold text-base-content/80 mb-1">
-          علت لغو نوبت:
-        </label>
-        <textarea
-          id="cancel-reason"
-          rows="2"
-          placeholder="مثال: عدم پاسخگویی مراجع در هماهنگی تلفنی یا درخواست انصراف مراجع"
-          class="textarea textarea-bordered textarea-sm w-full text-xs"
-        ></textarea>
-      </div>
-      <div id="cancel-err-msg" class="hidden alert alert-error text-xs font-medium mb-4"></div>
-      <div class="flex gap-2">
-        <button id="do-cancel-btn" type="button" class="btn btn-error btn-sm flex-1 font-medium">
-          تأیید لغو نوبت
-        </button>
-        <button id="close-cancel-btn" type="button" class="btn btn-ghost btn-sm font-medium">
-          انصراف
-        </button>
-      </div>
-    </div>
-  </div>
+                        {appt.status === 'confirmed' && (
+                          <button
+                            type="button"
+                            class="reschedule-btn btn btn-primary btn-xs font-medium"
+                            data-id={appt.id}
+                            data-therapist-id={appt.therapist_id}
+                            data-therapist-name={appt.therapist_name}
+                          >
+                            جابه‌جایی
+                          </button>
+                        )}
 
-  <!-- Reschedule Modal -->
-  <div id="reschedule-modal" class="hidden fixed inset-0 bg-neutral/60 backdrop-blur-xs z-50 items-center justify-center p-4">
-    <div class="card bg-base-100 border border-base-200 rounded-box max-w-lg w-full p-6 shadow-xl">
-      <h3 class="text-base font-bold text-primary mb-2">
-        جابه‌جایی نوبت به سانس آزاد جدید
-      </h3>
-      <p class="text-xs text-base-content/70 mb-4">
-        درمانگر: <strong id="reschedule-th-name" class="text-base-content">-</strong>
-      </p>
-      <input type="hidden" id="reschedule-target-id" value="" />
-      <div class="mb-4">
-        <label for="reschedule-new-slot" class="block text-xs font-semibold text-base-content/80 mb-1">
-          انتخاب سانس جدید:
-        </label>
-        <select
-          id="reschedule-new-slot"
-          class="select select-bordered select-sm w-full text-xs"
-        >
-          <option value="">در حال دریافت سانس‌های آزاد...</option>
-        </select>
-      </div>
-      <div class="mb-4">
-        <label for="reschedule-reason" class="block text-xs font-semibold text-base-content/80 mb-1">
-          علت جابه‌جایی نوبت:
-        </label>
-        <input
-          type="text"
-          id="reschedule-reason"
-          placeholder="هماهنگی تلفنی با مراجع"
-          class="input input-bordered input-sm w-full text-xs"
-        />
-      </div>
-      <div id="reschedule-err-msg" class="hidden alert alert-error text-xs font-medium mb-4"></div>
-      <div class="flex gap-2">
-        <button id="do-reschedule-btn" type="button" class="btn btn-primary btn-sm flex-1 font-medium">
-          ثبت جابه‌جایی اتمیک
-        </button>
-        <button id="close-reschedule-btn" type="button" class="btn btn-ghost btn-sm font-medium">
-          انصراف
-        </button>
-      </div>
-    </div>
-  </div>
+                        {(appt.status === 'pending' || appt.status === 'confirmed') && (
+                          <button
+                            type="button"
+                            class="cancel-btn btn btn-error btn-outline btn-xs font-medium"
+                            data-id={appt.id}
+                          >
+                            لغو
+                          </button>
+                        )}
 
-  <!-- History Modal -->
-  <div id="history-modal" class="hidden fixed inset-0 bg-neutral/60 backdrop-blur-xs z-50 items-center justify-center p-4">
-    <div class="card bg-base-100 border border-base-200 rounded-box max-w-lg w-full p-6 shadow-xl max-h-[80vh] flex flex-col">
-      <h3 class="text-base font-bold text-base-content mb-3 pb-2 border-b border-base-200">
-        تاریخچه و ردگیری وضعیت نوبت
-      </h3>
-      <div id="history-content" class="flex-1 overflow-y-auto py-2 text-xs">
-        در حال بارگذاری سوابق...
+                        <button
+                          type="button"
+                          class="history-btn btn btn-ghost btn-xs text-base-content/70 font-medium"
+                          data-id={appt.id}
+                        >
+                          تاریخچه
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })
+            )}
+          </tbody>
+        </table>
       </div>
-      <div class="mt-4 pt-3 border-t border-base-200 text-end">
-        <button id="close-history-btn" type="button" class="btn btn-ghost btn-sm font-medium">
-          بستن
-        </button>
+
+      <!-- Cancel Modal -->
+      <div id="cancel-modal" class="hidden fixed inset-0 bg-neutral/60 backdrop-blur-xs z-50 items-center justify-center p-4">
+        <div class="card bg-base-100 border border-base-200 rounded-box max-w-md w-full p-6 shadow-xl">
+          <h3 class="text-base font-bold text-error mb-2">
+            لغو نوبت توسط پذیرش کلینیک
+          </h3>
+          <p class="text-xs text-base-content/70 mb-4 leading-relaxed">
+            با ثبت لغو، سانس مربوطه آزاد شده و علت لغو در سوابق نوبت و لاگ ممیزی ثبت می‌شود.
+          </p>
+          <input type="hidden" id="cancel-target-id" value="" />
+          <div class="mb-4">
+            <label for="cancel-reason" class="block text-xs font-semibold text-base-content/80 mb-1">
+              علت لغو نوبت:
+            </label>
+            <textarea
+              id="cancel-reason"
+              rows="2"
+              placeholder="مثال: عدم پاسخگویی مراجع در هماهنگی تلفنی یا درخواست انصراف مراجع"
+              class="textarea textarea-bordered textarea-sm w-full text-xs"
+            ></textarea>
+          </div>
+          <div id="cancel-err-msg" role="alert" class="hidden alert alert-error text-xs font-medium mb-4"></div>
+          <div class="flex gap-2">
+            <button id="do-cancel-btn" type="button" class="btn btn-error btn-sm flex-1 font-medium">
+              تأیید لغو نوبت
+            </button>
+            <button id="close-cancel-btn" type="button" class="btn btn-ghost btn-sm font-medium">
+              انصراف
+            </button>
+          </div>
+        </div>
       </div>
-    </div>
-  </div>
 
-  <script define:vars={{ apiBase: clientApiBase }}>
-    // Confirm Appointment
-    document.querySelectorAll('.confirm-btn').forEach((btn) => {
-      btn.addEventListener('click', async () => {
-        const apptId = btn.getAttribute('data-id');
-        if (!confirm('آیا از تأیید قطعی این نوبت اطمینان دارید؟')) return;
+      <!-- Reschedule Modal -->
+      <div id="reschedule-modal" class="hidden fixed inset-0 bg-neutral/60 backdrop-blur-xs z-50 items-center justify-center p-4">
+        <div class="card bg-base-100 border border-base-200 rounded-box max-w-lg w-full p-6 shadow-xl">
+          <h3 class="text-base font-bold text-primary mb-2">
+            جابه‌جایی نوبت به سانس آزاد جدید
+          </h3>
+          <p class="text-xs text-base-content/70 mb-4">
+            درمانگر: <strong id="reschedule-th-name" class="text-base-content">-</strong>
+          </p>
+          <input type="hidden" id="reschedule-target-id" value="" />
+          <div class="mb-4">
+            <label for="reschedule-new-slot" class="block text-xs font-semibold text-base-content/80 mb-1">
+              انتخاب سانس جدید:
+            </label>
+            <select
+              id="reschedule-new-slot"
+              class="select select-bordered select-sm w-full text-xs"
+            >
+              <option value="">در حال دریافت سانس‌های آزاد...</option>
+            </select>
+          </div>
+          <div class="mb-4">
+            <label for="reschedule-reason" class="block text-xs font-semibold text-base-content/80 mb-1">
+              علت جابه‌جایی نوبت:
+            </label>
+            <input
+              type="text"
+              id="reschedule-reason"
+              placeholder="هماهنگی تلفنی با مراجع"
+              class="input input-bordered input-sm w-full text-xs"
+            />
+          </div>
+          <div id="reschedule-err-msg" role="alert" class="hidden alert alert-error text-xs font-medium mb-4"></div>
+          <div class="flex gap-2">
+            <button id="do-reschedule-btn" type="button" class="btn btn-primary btn-sm flex-1 font-medium">
+              ثبت جابه‌جایی اتمیک
+            </button>
+            <button id="close-reschedule-btn" type="button" class="btn btn-ghost btn-sm font-medium">
+              انصراف
+            </button>
+          </div>
+        </div>
+      </div>
 
-        btn.disabled = true;
-        btn.textContent = 'در حال ثبت...';
+      <!-- History Modal -->
+      <div id="history-modal" class="hidden fixed inset-0 bg-neutral/60 backdrop-blur-xs z-50 items-center justify-center p-4">
+        <div class="card bg-base-100 border border-base-200 rounded-box max-w-lg w-full p-6 shadow-xl max-h-[80vh] flex flex-col">
+          <h3 class="text-base font-bold text-base-content mb-3 pb-2 border-b border-base-200">
+            تاریخچه و ردگیری وضعیت نوبت
+          </h3>
+          <div id="history-content" class="flex-1 overflow-y-auto py-2 text-xs">
+            در حال بارگذاری سوابق...
+          </div>
+          <div class="mt-4 pt-3 border-t border-base-200 text-end">
+            <button id="close-history-btn" type="button" class="btn btn-ghost btn-sm font-medium">
+              بستن
+            </button>
+          </div>
+        </div>
+      </div>
 
-        try {
-          const res = await fetch(`${apiBase}/v1/admin/appointments/${apptId}/confirm`, {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              'Host': window.location.host,
-            },
-          });
-          if (res.ok) {
-            window.location.reload();
-          } else {
-            const err = await res.json().catch(() => ({}));
-            alert(err.message || 'خطا در تأیید نوبت.');
-            btn.disabled = false;
-            btn.textContent = 'تأیید نوبت';
-          }
-        } catch {
-          alert('خطای اتصال به سرور.');
-          btn.disabled = false;
-          btn.textContent = 'تأیید نوبت';
+      <script>
+        const actionMsg = document.getElementById('appointments-action-msg');
+        let mutationInFlight = false;
+
+        function showActionBanner(message: string, isSuccess: boolean) {
+          if (!actionMsg) return;
+          actionMsg.textContent = message;
+          actionMsg.className = `alert text-xs font-medium mb-4 ${isSuccess ? 'alert-success' : 'alert-error'}`;
         }
-      });
-    });
 
-    // Cancel Modal
-    const cancelModal = document.getElementById('cancel-modal');
-    const cancelTargetId = document.getElementById('cancel-target-id');
-    const cancelReason = document.getElementById('cancel-reason');
-    const cancelErrMsg = document.getElementById('cancel-err-msg');
-    const doCancelBtn = document.getElementById('do-cancel-btn');
-    const closeCancelBtn = document.getElementById('close-cancel-btn');
+        function hideActionBanner() {
+          if (!actionMsg) return;
+          actionMsg.className = 'hidden alert text-xs font-medium mb-4';
+        }
 
-    document.querySelectorAll('.cancel-btn').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        cancelTargetId.value = btn.getAttribute('data-id') || '';
-        cancelReason.value = '';
-        cancelErrMsg.classList.add('hidden');
-        cancelModal.classList.remove('hidden');
-        cancelModal.classList.add('flex');
-      });
-    });
+        async function parseError(res: Response, fallback: string): Promise<{ code?: string; message: string }> {
+          const data = await res.json().catch(() => null);
+          const msg = data && typeof data.message === 'string' && data.message ? data.message : fallback;
+          const code = data && typeof data.code === 'string' ? data.code : undefined;
+          return { code, message: msg };
+        }
 
-    closeCancelBtn?.addEventListener('click', () => {
-      cancelModal.classList.add('hidden');
-      cancelModal.classList.remove('flex');
-    });
+        function actorTypeLabel(actorType: string): string {
+          switch (actorType) {
+            case 'staff':
+              return 'پرسنل کلینیک';
+            case 'guest':
+              return 'مراجع';
+            case 'system':
+              return 'سیستم';
+            default:
+              return actorType || 'نامشخص';
+          }
+        }
 
-    doCancelBtn?.addEventListener('click', async () => {
-      const apptId = cancelTargetId.value;
-      const reason = cancelReason.value.trim();
-      doCancelBtn.disabled = true;
-      doCancelBtn.textContent = 'در حال ثبت...';
-      cancelErrMsg.classList.add('hidden');
+        function statusLabel(st: string | null | undefined): string {
+          switch (st) {
+            case 'pending':
+              return 'در انتظار تأیید';
+            case 'confirmed':
+              return 'تأییدشده';
+            case 'cancelled':
+              return 'لغو شده';
+            case 'expired':
+              return 'منقضی‌شده';
+            case 'completed':
+              return 'انجام شده';
+            default:
+              return st || 'شروع';
+          }
+        }
 
-      try {
-        const res = await fetch(`${apiBase}/v1/admin/appointments/${apptId}/cancel`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'Host': window.location.host,
-          },
-          body: JSON.stringify({ reason }),
+        // Confirm Appointment (single-flight, inline feedback, preserves URL filter via reload)
+        document.querySelectorAll('.confirm-btn').forEach((node) => {
+          if (!(node instanceof HTMLButtonElement)) return;
+          node.addEventListener('click', async () => {
+            if (mutationInFlight) return;
+            const apptId = node.getAttribute('data-id');
+            if (!apptId) return;
+
+            mutationInFlight = true;
+            hideActionBanner();
+            const originalLabel = node.textContent || 'تأیید نوبت';
+            node.disabled = true;
+            node.textContent = 'در حال ثبت...';
+
+            let succeeded = false;
+            try {
+              const res = await fetch(`/api/admin/appointments/${encodeURIComponent(apptId)}/confirm`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: '{}',
+              });
+              if (res.ok) {
+                succeeded = true;
+                showActionBanner('نوبت با موفقیت تأیید شد.', true);
+                window.location.reload();
+                return;
+              }
+              const err = await parseError(res, 'خطا در تأیید نوبت.');
+              showActionBanner(err.message, false);
+            } catch {
+              showActionBanner('خطای اتصال به سرور.', false);
+            } finally {
+              if (!succeeded) {
+                mutationInFlight = false;
+                node.disabled = false;
+                node.textContent = originalLabel;
+              }
+            }
+          });
         });
 
-        if (res.ok) {
-          window.location.reload();
-          return;
+        // Cancel Modal
+        const cancelModal = document.getElementById('cancel-modal');
+        const cancelTargetId = document.getElementById('cancel-target-id') as HTMLInputElement | null;
+        const cancelReason = document.getElementById('cancel-reason') as HTMLTextAreaElement | null;
+        const cancelErrMsg = document.getElementById('cancel-err-msg');
+        const doCancelBtn = document.getElementById('do-cancel-btn') as HTMLButtonElement | null;
+        const closeCancelBtn = document.getElementById('close-cancel-btn');
+
+        function closeCancelModal() {
+          if (!cancelModal) return;
+          cancelModal.classList.add('hidden');
+          cancelModal.classList.remove('flex');
         }
-        const err = await res.json().catch(() => ({}));
-        cancelErrMsg.classList.remove('hidden');
-        cancelErrMsg.textContent = err.message || 'خطا در لغو نوبت.';
-      } catch {
-        cancelErrMsg.classList.remove('hidden');
-        cancelErrMsg.textContent = 'خطای اتصال به سرور.';
-      } finally {
-        doCancelBtn.disabled = false;
-        doCancelBtn.textContent = 'تأیید لغو نوبت';
-      }
-    });
 
-    // Reschedule Modal
-    const rescheduleModal = document.getElementById('reschedule-modal');
-    const rescheduleTargetId = document.getElementById('reschedule-target-id');
-    const rescheduleThName = document.getElementById('reschedule-th-name');
-    const rescheduleNewSlot = document.getElementById('reschedule-new-slot');
-    const rescheduleReason = document.getElementById('reschedule-reason');
-    const rescheduleErrMsg = document.getElementById('reschedule-err-msg');
-    const doRescheduleBtn = document.getElementById('do-reschedule-btn');
-    const closeRescheduleBtn = document.getElementById('close-reschedule-btn');
-
-    document.querySelectorAll('.reschedule-btn').forEach((btn) => {
-      btn.addEventListener('click', async () => {
-        const apptId = btn.getAttribute('data-id') || '';
-        const thId = btn.getAttribute('data-therapist-id') || '';
-        const thName = btn.getAttribute('data-therapist-name') || '';
-
-        rescheduleTargetId.value = apptId;
-        rescheduleThName.textContent = thName;
-        rescheduleReason.value = 'هماهنگی تلفنی با مراجع';
-        rescheduleErrMsg.classList.add('hidden');
-        rescheduleNewSlot.replaceChildren();
-        const loadingOpt = document.createElement('option');
-        loadingOpt.value = '';
-        loadingOpt.textContent = 'در حال دریافت سانس‌های آزاد...';
-        rescheduleNewSlot.appendChild(loadingOpt);
-
-        rescheduleModal.classList.remove('hidden');
-        rescheduleModal.classList.add('flex');
-
-        try {
-          const res = await fetch(`${apiBase}/v1/public/therapists/${thId}/slots`, {
-            headers: { Host: window.location.host },
+        document.querySelectorAll('.cancel-btn').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            if (!cancelModal || !cancelTargetId || !cancelReason || !cancelErrMsg) return;
+            cancelTargetId.value = btn.getAttribute('data-id') || '';
+            cancelReason.value = '';
+            cancelErrMsg.classList.add('hidden');
+            cancelModal.classList.remove('hidden');
+            cancelModal.classList.add('flex');
           });
-          if (res.ok) {
-            const slots = await res.json();
+        });
+
+        closeCancelBtn?.addEventListener('click', closeCancelModal);
+
+        doCancelBtn?.addEventListener('click', async () => {
+          if (mutationInFlight || !cancelTargetId || !cancelReason || !cancelErrMsg) return;
+          const apptId = cancelTargetId.value;
+          if (!apptId) return;
+          const reason = cancelReason.value.trim();
+
+          mutationInFlight = true;
+          doCancelBtn.disabled = true;
+          doCancelBtn.textContent = 'در حال ثبت...';
+          cancelErrMsg.classList.add('hidden');
+
+          let succeeded = false;
+          try {
+            const res = await fetch(`/api/admin/appointments/${encodeURIComponent(apptId)}/cancel`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ reason }),
+            });
+
+            if (res.ok) {
+              succeeded = true;
+              closeCancelModal();
+              window.location.reload();
+              return;
+            }
+            const err = await parseError(res, 'خطا در لغو نوبت.');
+            cancelErrMsg.classList.remove('hidden');
+            cancelErrMsg.textContent = err.message;
+          } catch {
+            cancelErrMsg.classList.remove('hidden');
+            cancelErrMsg.textContent = 'خطای اتصال به سرور.';
+          } finally {
+            if (!succeeded) {
+              mutationInFlight = false;
+              doCancelBtn.disabled = false;
+              doCancelBtn.textContent = 'تأیید لغو نوبت';
+            }
+          }
+        });
+
+        // Reschedule Modal
+        const rescheduleModal = document.getElementById('reschedule-modal');
+        const rescheduleTargetId = document.getElementById('reschedule-target-id') as HTMLInputElement | null;
+        const rescheduleThName = document.getElementById('reschedule-th-name');
+        const rescheduleNewSlot = document.getElementById('reschedule-new-slot') as HTMLSelectElement | null;
+        const rescheduleReason = document.getElementById('reschedule-reason') as HTMLInputElement | null;
+        const rescheduleErrMsg = document.getElementById('reschedule-err-msg');
+        const doRescheduleBtn = document.getElementById('do-reschedule-btn') as HTMLButtonElement | null;
+        const closeRescheduleBtn = document.getElementById('close-reschedule-btn');
+
+        function closeRescheduleModal() {
+          if (!rescheduleModal) return;
+          rescheduleModal.classList.add('hidden');
+          rescheduleModal.classList.remove('flex');
+        }
+
+        document.querySelectorAll('.reschedule-btn').forEach((btn) => {
+          btn.addEventListener('click', async () => {
+            if (!rescheduleModal || !rescheduleTargetId || !rescheduleThName || !rescheduleNewSlot || !rescheduleReason || !rescheduleErrMsg) {
+              return;
+            }
+            const apptId = btn.getAttribute('data-id') || '';
+            const thId = btn.getAttribute('data-therapist-id') || '';
+            const thName = btn.getAttribute('data-therapist-name') || '';
+
+            rescheduleTargetId.value = apptId;
+            rescheduleThName.textContent = thName;
+            rescheduleReason.value = 'هماهنگی تلفنی با مراجع';
+            rescheduleErrMsg.classList.add('hidden');
             rescheduleNewSlot.replaceChildren();
-            if (slots.length === 0) {
-              const emptyOpt = document.createElement('option');
-              emptyOpt.value = '';
-              emptyOpt.textContent = 'سانس خالی موجود نیست';
-              rescheduleNewSlot.appendChild(emptyOpt);
-            } else {
-              slots.forEach((s) => {
-                const opt = document.createElement('option');
-                opt.value = s.id;
-                const dStr = new Intl.DateTimeFormat('fa-IR', {
-                  timeZone: 'Asia/Tehran',
-                  month: 'numeric',
-                  day: 'numeric',
-                  hour: '2-digit',
-                  minute: '2-digit',
-                }).format(new Date(s.starts_at));
-                opt.textContent = `${dStr} (سانس آزاد)`;
-                rescheduleNewSlot.appendChild(opt);
-              });
+            const loadingOpt = document.createElement('option');
+            loadingOpt.value = '';
+            loadingOpt.textContent = 'در حال دریافت سانس‌های آزاد...';
+            rescheduleNewSlot.appendChild(loadingOpt);
+
+            rescheduleModal.classList.remove('hidden');
+            rescheduleModal.classList.add('flex');
+
+            try {
+              const res = await fetch(`/api/admin/appointments/therapists/${encodeURIComponent(thId)}/slots`);
+              if (res.ok) {
+                const rawSlots = await res.json();
+                const slots = Array.isArray(rawSlots)
+                  ? rawSlots.filter((s) => s && s.status === 'available')
+                  : [];
+                rescheduleNewSlot.replaceChildren();
+                if (slots.length === 0) {
+                  const emptyOpt = document.createElement('option');
+                  emptyOpt.value = '';
+                  emptyOpt.textContent = 'سانس خالی موجود نیست';
+                  rescheduleNewSlot.appendChild(emptyOpt);
+                } else {
+                  slots.forEach((s) => {
+                    const opt = document.createElement('option');
+                    opt.value = s.id;
+                    const dStr = new Intl.DateTimeFormat('fa-IR', {
+                      timeZone: 'Asia/Tehran',
+                      month: 'numeric',
+                      day: 'numeric',
+                      hour: '2-digit',
+                      minute: '2-digit',
+                    }).format(new Date(s.starts_at));
+                    opt.textContent = `${dStr} (سانس آزاد)`;
+                    rescheduleNewSlot.appendChild(opt);
+                  });
+                }
+              } else {
+                const err = await parseError(res, 'خطا در دریافت سانس‌های آزاد.');
+                rescheduleNewSlot.replaceChildren();
+                const errOpt = document.createElement('option');
+                errOpt.value = '';
+                errOpt.textContent = 'امکان دریافت سانس‌ها وجود ندارد';
+                rescheduleNewSlot.appendChild(errOpt);
+                rescheduleErrMsg.classList.remove('hidden');
+                rescheduleErrMsg.textContent = err.message;
+              }
+            } catch {
+              rescheduleNewSlot.replaceChildren();
+              const errOpt = document.createElement('option');
+              errOpt.value = '';
+              errOpt.textContent = 'خطا در دریافت سانس‌ها';
+              rescheduleNewSlot.appendChild(errOpt);
+              rescheduleErrMsg.classList.remove('hidden');
+              rescheduleErrMsg.textContent = 'خطای اتصال به سرور هنگام دریافت سانس‌ها.';
             }
-          }
-        } catch {
-          rescheduleNewSlot.replaceChildren();
-          const errOpt = document.createElement('option');
-          errOpt.value = '';
-          errOpt.textContent = 'خطا در دریافت سانس‌ها';
-          rescheduleNewSlot.appendChild(errOpt);
-        }
-      });
-    });
-
-    closeRescheduleBtn?.addEventListener('click', () => {
-      rescheduleModal.classList.add('hidden');
-      rescheduleModal.classList.remove('flex');
-    });
-
-    doRescheduleBtn?.addEventListener('click', async () => {
-      const apptId = rescheduleTargetId.value;
-      const newSlotId = rescheduleNewSlot.value;
-      const reason = rescheduleReason.value.trim();
-
-      if (!newSlotId) {
-        alert('لطفاً یک سانس جدید انتخاب کنید.');
-        return;
-      }
-
-      doRescheduleBtn.disabled = true;
-      doRescheduleBtn.textContent = 'در حال جابه‌جایی...';
-      rescheduleErrMsg.classList.add('hidden');
-
-      try {
-        const res = await fetch(`${apiBase}/v1/admin/appointments/${apptId}/reschedule`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'Host': window.location.host,
-          },
-          body: JSON.stringify({ new_slot_id: newSlotId, reason }),
+          });
         });
 
-        if (res.ok) {
-          window.location.reload();
-          return;
-        }
+        closeRescheduleBtn?.addEventListener('click', closeRescheduleModal);
 
-        const err = await res.json().catch(() => ({}));
-        rescheduleErrMsg.classList.remove('hidden');
-        if (res.status === 409) {
-          rescheduleErrMsg.textContent = 'سانس انتخابی پر شده است. لطفاً سانس دیگری انتخاب نمایید (نوبت قبلی تغییر نکرد).';
-        } else {
-          rescheduleErrMsg.textContent = err.message || 'خطا در جابه‌جایی نوبت.';
-        }
-      } catch {
-        rescheduleErrMsg.classList.remove('hidden');
-        rescheduleErrMsg.textContent = 'خطای اتصال به سرور.';
-      } finally {
-        doRescheduleBtn.disabled = false;
-        doRescheduleBtn.textContent = 'ثبت جابه‌جایی اتمیک';
-      }
-    });
-
-    // History Modal
-    const historyModal = document.getElementById('history-modal');
-    const historyContent = document.getElementById('history-content');
-    const closeHistoryBtn = document.getElementById('close-history-btn');
-
-    document.querySelectorAll('.history-btn').forEach((btn) => {
-      btn.addEventListener('click', async () => {
-        const apptId = btn.getAttribute('data-id') || '';
-        historyContent.replaceChildren();
-        const loadDiv = document.createElement('div');
-        loadDiv.className = 'text-base-content/60 text-center py-4 text-xs';
-        loadDiv.textContent = 'در حال دریافت سوابق...';
-        historyContent.appendChild(loadDiv);
-
-        historyModal.classList.remove('hidden');
-        historyModal.classList.add('flex');
-
-        try {
-          const res = await fetch(`${apiBase}/v1/admin/appointments/${apptId}/history`, {
-            headers: { Host: window.location.host },
-          });
-          if (res.ok) {
-            const list = await res.json();
-            historyContent.replaceChildren();
-            if (!list || list.length === 0) {
-              const emptyDiv = document.createElement('div');
-              emptyDiv.className = 'text-base-content/60 text-center py-4 text-xs';
-              emptyDiv.textContent = 'سابقه‌ای برای این نوبت ثبت نشده است.';
-              historyContent.appendChild(emptyDiv);
-            } else {
-              list.forEach((h) => {
-                const tStr = new Intl.DateTimeFormat('fa-IR', {
-                  timeZone: 'Asia/Tehran',
-                  dateStyle: 'medium',
-                  timeStyle: 'short',
-                }).format(new Date(h.created_at));
-
-                const item = document.createElement('div');
-                item.className = 'border-e-2 border-e-primary pe-3 mb-3';
-
-                const statusDiv = document.createElement('div');
-                statusDiv.className = 'font-bold text-base-content text-xs';
-                statusDiv.textContent = 'تغییر وضعیت: ';
-                const statusSpan = document.createElement('span');
-                statusSpan.className = 'text-primary';
-                statusSpan.textContent = `${h.from_status || 'شروع'} ← ${h.to_status}`;
-                statusDiv.appendChild(statusSpan);
-                item.appendChild(statusDiv);
-
-                const actorDiv = document.createElement('div');
-                actorDiv.className = 'text-[11px] text-base-content/60 my-0.5';
-                actorDiv.textContent = 'اقدام‌کننده: ';
-                const actorStrong = document.createElement('strong');
-                actorStrong.textContent = h.actor_role || '';
-                actorDiv.appendChild(actorStrong);
-                const timeText = document.createTextNode(` (${tStr})`);
-                actorDiv.appendChild(timeText);
-                item.appendChild(actorDiv);
-
-                if (h.note) {
-                  const noteDiv = document.createElement('div');
-                  noteDiv.className = 'text-[11px] text-base-content/80 bg-base-200/50 p-1.5 rounded-sm';
-                  noteDiv.textContent = `علت: ${h.note}`;
-                  item.appendChild(noteDiv);
-                }
-
-                historyContent.appendChild(item);
-              });
-            }
-          } else {
-            historyContent.replaceChildren();
-            const errDiv = document.createElement('div');
-            errDiv.className = 'text-error text-center py-4 text-xs';
-            errDiv.textContent = 'خطا در دریافت سوابق تاریخچه.';
-            historyContent.appendChild(errDiv);
+        doRescheduleBtn?.addEventListener('click', async () => {
+          if (mutationInFlight || !rescheduleTargetId || !rescheduleNewSlot || !rescheduleReason || !rescheduleErrMsg) {
+            return;
           }
-        } catch {
-          historyContent.replaceChildren();
-          const errDiv = document.createElement('div');
-          errDiv.className = 'text-error text-center py-4 text-xs';
-          errDiv.textContent = 'خطای اتصال به سرور.';
-          historyContent.appendChild(errDiv);
-        }
-      });
-    });
+          const apptId = rescheduleTargetId.value;
+          const newSlotId = rescheduleNewSlot.value;
+          const reason = rescheduleReason.value.trim();
 
-    closeHistoryBtn?.addEventListener('click', () => {
-      historyModal.classList.add('hidden');
-      historyModal.classList.remove('flex');
-    });
-  </script>
+          rescheduleErrMsg.classList.add('hidden');
+          if (!newSlotId) {
+            rescheduleErrMsg.classList.remove('hidden');
+            rescheduleErrMsg.textContent = 'لطفاً یک سانس جدید انتخاب کنید.';
+            return;
+          }
+
+          mutationInFlight = true;
+          doRescheduleBtn.disabled = true;
+          doRescheduleBtn.textContent = 'در حال جابه‌جایی...';
+
+          let succeeded = false;
+          try {
+            const res = await fetch(`/api/admin/appointments/${encodeURIComponent(apptId)}/reschedule`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ new_slot_id: newSlotId, reason }),
+            });
+
+            if (res.ok) {
+              succeeded = true;
+              closeRescheduleModal();
+              window.location.reload();
+              return;
+            }
+
+            const err = await parseError(res, 'خطا در جابه‌جایی نوبت.');
+            rescheduleErrMsg.classList.remove('hidden');
+            if (res.status === 409) {
+              rescheduleErrMsg.textContent =
+                'سانس انتخابی پر شده است. لطفاً سانس دیگری انتخاب نمایید (نوبت قبلی تغییر نکرد).';
+            } else {
+              rescheduleErrMsg.textContent = err.message;
+            }
+          } catch {
+            rescheduleErrMsg.classList.remove('hidden');
+            rescheduleErrMsg.textContent = 'خطای اتصال به سرور.';
+          } finally {
+            if (!succeeded) {
+              mutationInFlight = false;
+              doRescheduleBtn.disabled = false;
+              doRescheduleBtn.textContent = 'ثبت جابه‌جایی اتمیک';
+            }
+          }
+        });
+
+        // History Modal
+        const historyModal = document.getElementById('history-modal');
+        const historyContent = document.getElementById('history-content');
+        const closeHistoryBtn = document.getElementById('close-history-btn');
+
+        function closeHistoryModal() {
+          if (!historyModal) return;
+          historyModal.classList.add('hidden');
+          historyModal.classList.remove('flex');
+        }
+
+        document.querySelectorAll('.history-btn').forEach((btn) => {
+          btn.addEventListener('click', async () => {
+            if (!historyModal || !historyContent) return;
+            const apptId = btn.getAttribute('data-id') || '';
+            historyContent.replaceChildren();
+            const loadDiv = document.createElement('div');
+            loadDiv.className = 'text-base-content/60 text-center py-4 text-xs';
+            loadDiv.textContent = 'در حال دریافت سوابق...';
+            historyContent.appendChild(loadDiv);
+
+            historyModal.classList.remove('hidden');
+            historyModal.classList.add('flex');
+
+            try {
+              const res = await fetch(`/api/admin/appointments/${encodeURIComponent(apptId)}/history`);
+              if (res.ok) {
+                const list = await res.json();
+                historyContent.replaceChildren();
+                if (!Array.isArray(list) || list.length === 0) {
+                  const emptyDiv = document.createElement('div');
+                  emptyDiv.className = 'text-base-content/60 text-center py-4 text-xs';
+                  emptyDiv.textContent = 'سابقه‌ای برای این نوبت ثبت نشده است.';
+                  historyContent.appendChild(emptyDiv);
+                } else {
+                  list.forEach((h) => {
+                    const tStr = new Intl.DateTimeFormat('fa-IR', {
+                      timeZone: 'Asia/Tehran',
+                      dateStyle: 'medium',
+                      timeStyle: 'short',
+                    }).format(new Date(h.created_at));
+
+                    const item = document.createElement('div');
+                    item.className = 'border-e-2 border-e-primary pe-3 mb-3';
+
+                    const statusDiv = document.createElement('div');
+                    statusDiv.className = 'font-bold text-base-content text-xs';
+                    statusDiv.textContent = 'تغییر وضعیت: ';
+                    const statusSpan = document.createElement('span');
+                    statusSpan.className = 'text-primary';
+                    statusSpan.textContent = `${statusLabel(h.from_status)} ← ${statusLabel(h.to_status)}`;
+                    statusDiv.appendChild(statusSpan);
+                    item.appendChild(statusDiv);
+
+                    const actorDiv = document.createElement('div');
+                    actorDiv.className = 'text-[11px] text-base-content/60 my-0.5';
+                    actorDiv.textContent = 'اقدام‌کننده: ';
+                    const actorStrong = document.createElement('strong');
+                    actorStrong.textContent = actorTypeLabel(h.actor_type);
+                    actorDiv.appendChild(actorStrong);
+                    const timeText = document.createTextNode(` (${tStr})`);
+                    actorDiv.appendChild(timeText);
+                    item.appendChild(actorDiv);
+
+                    if (h.reason) {
+                      const noteDiv = document.createElement('div');
+                      noteDiv.className = 'text-[11px] text-base-content/80 bg-base-200/50 p-1.5 rounded-sm';
+                      noteDiv.textContent = `علت: ${h.reason}`;
+                      item.appendChild(noteDiv);
+                    }
+
+                    historyContent.appendChild(item);
+                  });
+                }
+              } else {
+                const err = await parseError(res, 'خطا در دریافت سوابق تاریخچه.');
+                historyContent.replaceChildren();
+                const errDiv = document.createElement('div');
+                errDiv.className = 'text-error text-center py-4 text-xs';
+                errDiv.textContent = err.message;
+                historyContent.appendChild(errDiv);
+              }
+            } catch {
+              historyContent.replaceChildren();
+              const errDiv = document.createElement('div');
+              errDiv.className = 'text-error text-center py-4 text-xs';
+              errDiv.textContent = 'خطای اتصال به سرور.';
+              historyContent.appendChild(errDiv);
+            }
+          });
+        });
+
+        closeHistoryBtn?.addEventListener('click', closeHistoryModal);
+
+        document.addEventListener('keydown', (event) => {
+          if (event.key === 'Escape') {
+            closeCancelModal();
+            closeRescheduleModal();
+            closeHistoryModal();
+          }
+        });
+      </script>
+    </>
+  )}
 </AdminLayout>

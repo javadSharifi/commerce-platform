@@ -22,12 +22,47 @@ export interface PaginationMeta {
 export type ThemeRadius = 'sm' | 'md' | 'lg';
 export type ThemeScale = 'sm' | 'md' | 'lg';
 
+export type HomeSpecialtyIcon = 'family' | 'couple' | 'child' | 'individual' | 'academic' | 'medical' | 'psychology';
+
+export interface HomeSpecialtyCard {
+  title: string;
+  description?: string;
+  tags?: string[];
+  icon?: HomeSpecialtyIcon;
+  badge?: string;
+  topic?: string;
+  featured?: boolean;
+}
+
+export interface HomeStatItem {
+  value: string;
+  label: string;
+}
+
 export interface HomeProfile {
+  hero_badge?: string;
+  hero_highlights?: string[];
   introduction?: string;
+  about_heading?: string;
+  about_media_id?: string;
   specialties?: string[];
+  specialty_cards?: HomeSpecialtyCard[];
   credentials?: string[];
+  stats?: HomeStatItem[];
   office_hours?: string;
   portrait_media_id?: string;
+  cta_heading?: string;
+  cta_description?: string;
+  mobile_phone?: string;
+  whatsapp?: string;
+  about_hero_badge?: string;
+  working_days_badge?: string;
+  address_hint?: string;
+  video_duration?: string;
+  video_caption?: string;
+  waze_url?: string;
+  google_maps_url?: string;
+  neshan_url?: string;
 }
 
 export interface PublicSiteResponse {
@@ -67,7 +102,6 @@ export interface Membership {
 }
 
 export interface AuthSessionResponse {
-  token: string;
   user: PanelUser;
 }
 
@@ -117,6 +151,7 @@ export interface UpdateSiteSettingsRequest {
   logo_media_id?: string | null;
 }
 
+/** @deprecated Use BuyerAccountMe for responses from the mounted buyer profile route. */
 export interface BuyerProfileResponse {
   id: string;
   phone: string;
@@ -187,7 +222,9 @@ export interface PublicBlogPostItem extends BlogMetadata {
   title: string;
   slug: string;
   seo_description: string;
-  published_at?: string | null;
+  is_featured: boolean;
+  cover_media_id?: string;
+  published_at?: string;
 }
 
 export interface PublicBlogPostDetail extends PublicBlogPostItem {
@@ -197,6 +234,8 @@ export interface PublicBlogPostDetail extends PublicBlogPostItem {
 export interface StreamUrlResponse {
   stream_url: string;
   expires_in_seconds: number;
+  mime_type?: string;
+  size_bytes?: number;
 }
 
 // ---------------- Admin Workshops ----------------
@@ -371,15 +410,73 @@ export interface MediaListResponse {
 
 // ---------------- Phase 2: Booking & Therapists ----------------
 export type AppointmentStatus = 'pending' | 'confirmed' | 'cancelled' | 'expired' | 'completed';
+export type SessionMode = 'in_person' | 'online';
+export type TherapistSpecialtyCategory = '' | 'family' | 'child' | 'individual';
 export type SlotStatus = 'available' | 'reserved' | 'booked' | 'blocked';
 export type StatusHistoryAction = 'created' | 'confirmed' | 'cancelled' | 'rescheduled' | 'expired' | 'completed';
 export type StatusHistoryActorType = 'guest' | 'staff' | 'system';
+
+export interface TherapistProfileDetails {
+  years_experience?: number;
+  specialty_tags?: string[];
+  expertise_areas?: string[];
+  education?: string[];
+  credentials?: string[];
+  publications?: string[];
+}
+
+export interface TherapistRatingSummary {
+  average_rating: number;
+  review_count: number;
+}
+
+export interface PublicTherapistReview {
+  id: string;
+  author_name: string;
+  rating: number;
+  comment: string;
+  created_at: string;
+}
+
+export interface CreateTherapistReviewRequest {
+  author_name: string;
+  author_phone: string;
+  rating: number;
+  comment: string;
+}
+
+export interface CreateTherapistReviewResponse {
+  id: string;
+  therapist_id: string;
+  author_name: string;
+  rating: number;
+  comment: string;
+  status: 'pending' | 'approved' | 'rejected';
+  created_at: string;
+}
+
+export interface AdminTherapistReview {
+  id: string;
+  therapist_id: string;
+  therapist_name: string;
+  author_name: string;
+  author_phone: string;
+  rating: number;
+  comment: string;
+  status: 'pending' | 'approved' | 'rejected';
+  created_at: string;
+}
 
 export interface PublicTherapistItem {
   id: string;
   name: string;
   slug: string;
   title: string;
+  specialty_category?: TherapistSpecialtyCategory;
+  supports_online?: boolean;
+  supports_phone?: boolean;
+  license_number?: string;
+  next_available_slot_at?: string | null;
   avatar_asset_id?: string | null;
   session_duration_minutes: number;
 }
@@ -390,6 +487,14 @@ export interface PublicTherapistDetail {
   slug: string;
   title: string;
   bio: string;
+  specialty_category?: TherapistSpecialtyCategory;
+  supports_online?: boolean;
+  supports_phone?: boolean;
+  license_number?: string;
+  profile_details?: TherapistProfileDetails;
+  rating_summary?: TherapistRatingSummary;
+  reviews?: PublicTherapistReview[];
+  next_available_slot_at?: string | null;
   avatar_asset_id?: string | null;
   session_duration_minutes: number;
 }
@@ -407,6 +512,7 @@ export interface CreateAppointmentRequest {
   slot_id: string;
   guest_name: string;
   guest_phone: string;
+  session_mode?: SessionMode;
   /** @deprecated The API ignores this legacy field. */
   notes?: string;
 }
@@ -417,6 +523,7 @@ export interface PublicAppointmentResponse {
   slot_id: string;
   guest_name: string;
   guest_lookup_hash: string;
+  session_mode?: SessionMode;
   status: AppointmentStatus;
   expires_at: string;
   starts_at: string;
@@ -434,6 +541,11 @@ export interface AdminTherapistResponse {
   slug: string;
   title: string;
   bio: string;
+  specialty_category?: TherapistSpecialtyCategory;
+  supports_online?: boolean;
+  supports_phone?: boolean;
+  license_number?: string;
+  profile_details?: TherapistProfileDetails;
   avatar_asset_id?: string | null;
   session_duration_minutes: number;
   is_active: boolean;
@@ -447,6 +559,11 @@ export interface CreateTherapistRequest {
   slug: string;
   title?: string;
   bio?: string;
+  specialty_category?: TherapistSpecialtyCategory;
+  supports_online?: boolean;
+  supports_phone?: boolean;
+  license_number?: string;
+  profile_details?: TherapistProfileDetails;
   avatar_asset_id?: string | null;
   session_duration_minutes?: number;
   is_active?: boolean;
@@ -458,6 +575,11 @@ export interface UpdateTherapistRequest {
   slug?: string;
   title?: string;
   bio?: string;
+  specialty_category?: TherapistSpecialtyCategory;
+  supports_online?: boolean;
+  supports_phone?: boolean;
+  license_number?: string;
+  profile_details?: TherapistProfileDetails;
   avatar_asset_id?: string | null;
   session_duration_minutes?: number;
   is_active?: boolean;
@@ -514,6 +636,7 @@ export interface AdminAppointmentListItem {
   ends_at: string;
   guest_name: string;
   guest_phone: string;
+  session_mode?: SessionMode;
   status: AppointmentStatus;
   created_at: string;
 }
@@ -527,6 +650,7 @@ export interface AdminAppointmentDetail {
   ends_at: string;
   guest_name: string;
   guest_phone: string;
+  session_mode?: SessionMode;
   notes: string;
   status: AppointmentStatus;
   expires_at: string;
@@ -569,12 +693,10 @@ export interface PublicCourseItem {
   description: string;
   instructor_name: string;
   price_rials: number;
-  cover_media_id?: string | null;
+  cover_media_id?: string;
   status: 'published';
-  published_at?: string | null;
-  total_lessons_count?: number;
-  lessons_count?: number;
-  total_duration_seconds?: number;
+  published_at?: string;
+  lessons_count: number;
 }
 
 export interface PublicLessonItem {
@@ -594,9 +716,9 @@ export interface PublicCourseDetail {
   description: string;
   instructor_name: string;
   price_rials: number;
-  cover_media_id?: string | null;
-  status: CourseStatus;
-  published_at?: string | null;
+  cover_media_id?: string;
+  status: 'published';
+  published_at?: string;
   lessons: PublicLessonItem[];
 }
 
@@ -641,12 +763,13 @@ export interface VerifyOTPRequest {
 export interface BuyerAccountMe {
   id: string;
   phone: string;
-  full_name?: string | null;
+  full_name: string;
   status: 'active' | 'blocked';
 }
 
 export interface VerifyOTPResponse {
-  buyer: BuyerAccountMe;
+  account: BuyerAccountMe;
+  expires_at: string;
 }
 
 export interface BuyerCourseEntitlementItem {
@@ -657,6 +780,22 @@ export interface BuyerCourseEntitlementItem {
   price_rials_snapshot: number;
   status: 'active' | 'revoked';
   granted_at: string;
+}
+
+export interface BuyerCourseDetail {
+  id: string;
+  title: string;
+  topic?: string;
+  slug: string;
+  description: string;
+  instructor_name: string;
+  price_rials: number;
+  cover_media_id?: string;
+  status: 'published' | 'archived';
+  published_at?: string;
+  entitlement_status: 'active' | 'revoked';
+  granted_at: string;
+  lessons: PublicLessonItem[];
 }
 
 export interface AdminCourseItem {

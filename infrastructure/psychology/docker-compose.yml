@@ -9,7 +9,10 @@ services:
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-psychology_prod}
       POSTGRES_USER: ${POSTGRES_USER:-psychology_admin}
-      POSTGRES_PASSWORD: ${DB_ADMIN_PASSWORD:-secret_admin_pass}
+      POSTGRES_PASSWORD: ${DB_ADMIN_PASSWORD:?Inject the PostgreSQL admin password}
+      DB_APP_PASSWORD: ${DB_APP_PASSWORD:?Inject the app_user password}
+      DB_LOOKUP_PASSWORD: ${DB_LOOKUP_PASSWORD:?Inject the lookup_user password}
+      DB_WORKER_PASSWORD: ${DB_WORKER_PASSWORD:?Inject the worker_user password}
     ports:
       - "127.0.0.1:5432:5432"
     volumes:
@@ -23,6 +26,26 @@ services:
     networks:
       - psychology_net
 
+  migrate:
+    build:
+      context: ../../apps/psychology-api
+      dockerfile: Dockerfile
+    container_name: psychology-migrate
+    restart: "no"
+    command: ["migrate", "up"]
+    environment:
+      MIGRATION_DATABASE_URL: ${MIGRATION_DATABASE_URL:-}
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: ${POSTGRES_DB:-psychology_prod}
+      POSTGRES_USER: ${POSTGRES_USER:-psychology_admin}
+      PGPASSWORD: ${DB_ADMIN_PASSWORD:?Inject the PostgreSQL admin password}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - psychology_net
+
   api:
     build:
       context: ../../apps/psychology-api
@@ -31,19 +54,33 @@ services:
     restart: unless-stopped
     environment:
       PORT: "8080"
-      DATABASE_URL: ${DATABASE_URL:-postgres://app_user:${DB_APP_PASSWORD:-secret_app_pass}@postgres:5432/${POSTGRES_DB:-psychology_prod}?sslmode=disable}
-      PARSPACK_S3_ENDPOINT: ${PARSPACK_S3_ENDPOINT}
-      PARSPACK_S3_BUCKET: ${PARSPACK_S3_BUCKET}
-      PARSPACK_REGION: ${PARSPACK_REGION:-ir-tbz-sh1}
-      PARSPACK_ACCESS_KEY: ${PARSPACK_ACCESS_KEY}
-      PARSPACK_SECRET_KEY: ${PARSPACK_SECRET_KEY}
-      ZARINPAL_MERCHANT_ID: ${ZARINPAL_MERCHANT_ID}
-      SESSION_SECRET: ${SESSION_SECRET:-pilot_random_session_secret_key_123456}
+      DATABASE_URL: ${DATABASE_URL:?Inject the app_user connection URL}
+      WORKER_DATABASE_URL: ${WORKER_DATABASE_URL:-}
+      OUTBOX_MODE: ${OUTBOX_MODE:-}
+      ARVANCLOUD_API_KEY: ${ARVANCLOUD_API_KEY:-}
+      APPEARANCE_OWNER_USER_ID: ${APPEARANCE_OWNER_USER_ID:-}
+      STORAGE_MODE: ${STORAGE_MODE:-}
+      PARSPACK_S3_ENDPOINT: ${PARSPACK_S3_ENDPOINT:-}
+      PARSPACK_S3_BUCKET: ${PARSPACK_S3_BUCKET:-}
+      PARSPACK_REGION: ${PARSPACK_REGION:-}
+      PARSPACK_ACCESS_KEY: ${PARSPACK_ACCESS_KEY:-}
+      PARSPACK_SECRET_KEY: ${PARSPACK_SECRET_KEY:-}
+      PAYMENT_MODE: ${PAYMENT_MODE:-disabled}
+      BUYER_OTP_MODE: ${BUYER_OTP_MODE:-disabled}
+      ZARINPAL_MERCHANT_ID: ${ZARINPAL_MERCHANT_ID:-}
+      SESSION_SECRET: ${SESSION_SECRET:?Inject the session secret}
       ENV: ${ENV:-production}
       COOKIE_SECURE: ${COOKIE_SECURE:-true}
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/readyz"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
     depends_on:
       postgres:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     networks:
       - psychology_net
 
@@ -107,17 +144,21 @@ services:
     restart: unless-stopped
     environment:
       POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
       POSTGRES_DB: ${POSTGRES_DB:-psychology_prod}
       POSTGRES_USER: ${POSTGRES_USER:-psychology_admin}
-      PGPASSWORD: ${DB_ADMIN_PASSWORD:-secret_admin_pass}
+      PGPASSWORD: ${DB_ADMIN_PASSWORD:?Inject the PostgreSQL admin password}
       BACKUP_DIR: /backups
+      RETENTION_DAYS: ${BACKUP_RETENTION_DAYS:-30}
     volumes:
       - ./scripts:/scripts:ro
       - ./backups:/backups
-    entrypoint: ["sh", "-c", "while true; do /bin/sh /scripts/backup.sh; sleep 86400; done"]
+    entrypoint: ["sh", "-c", "while true; do if ! /bin/sh /scripts/backup.sh; then echo '[backup] failed' >&2; fi; sleep 86400; done"]
     depends_on:
       postgres:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     networks:
       - psychology_net
 

@@ -33,7 +33,7 @@
 
 - شامل Tailwind CSS v4 + DaisyUI v5 برای لایه استایل و توکن‌های تم.
 - شامل کامپوننت‌های پایه (Button, Card, Input, Textarea, Badge, Alert, EmptyState) و کامپوننت‌های تعاملی Headless بر پایه `react-aria-components` + `@internationalized/date` (Modal, Select, Tabs, PersianDatePicker).
-- استفاده هم‌زمان در `apps/psychology-site` و `apps/psychology-admin` و آماده برای ماژول‌های آتی فروشگاه (`catalog`, `cart`, `order`).
+- استفاده هم‌زمان در `apps/psychology-site` و `apps/psychology-admin`.
 - فایل `packages/ui/src/template-catalog.ts` متادیتای `id`، `version`، `labelFa`، `descriptionFa` و `daisyTheme` را برای پنل و سایت فراهم می‌کند. `registry.ts` سایت کامپوننت‌ها را به شناسه‌های کاتالوگ وصل می‌کند. تست نگهبان، برابری دقیق مجموعهٔ شناسه‌ها را در دو جهت بررسی می‌کند.
 - اتصال هر اپ با رندر یک کامپوننت مشترک تأیید می‌شود. هر دو Dockerfile بستهٔ `packages/ui` را در مرحلهٔ `builder` کپی و بیلد می‌کنند و دستور `typecheck` هر دو اپ `astro check && tsc --noEmit` را اجرا می‌کند.
 

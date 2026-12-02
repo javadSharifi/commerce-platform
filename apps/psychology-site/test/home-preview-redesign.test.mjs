@@ -101,7 +101,7 @@ test('Home and preview render each host’s published profile and catalog', asyn
       assert.match(b.html, /سایت مطب احمدی/);
       assert.match(b.html, /نمایش برخی محتواها موقتاً در دسترس نیست/);
       assert.match(b.html, /data-portrait-placeholder/);
-      assert.doesNotMatch(b.cache, /s-maxage/);
+      assert.strictEqual(b.cache, 'private, no-store');
       assert.doesNotMatch(b.html, /مطب امید|published-course-a|یادداشت عمومی امید|کارگاه عملی خودآگاهی|<img[^>]*src="(?:null|undefined)"/);
       assert.doesNotMatch(b.html, /id="(?:specialties|courses|workshops|about|blog)-heading"/);
     }

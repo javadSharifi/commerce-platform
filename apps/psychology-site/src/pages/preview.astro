@@ -1,8 +1,7 @@
 ---
 import BaseLayout from '../layouts/BaseLayout.astro';
 import HomePageContent from '../components/HomePageContent.astro';
-import { resolveTemplate } from '../templates/registry.js';
-import { fetchPublicSite } from '../lib/site.js';
+import { resolveTemplateWithVersion } from '../templates/registry.js';
 import { getHomeContent } from '../lib/home.js';
 import {
   DEFAULT_PALETTE_ID,
@@ -14,16 +13,23 @@ import {
 // Preview responses must never be stored in shared CDN or browser cache
 Astro.response.headers.set('Cache-Control', 'private, no-store');
 
-// Tenant is strictly determined from the incoming Host (Hard Rule 1)
-const site = Astro.locals.site || (await fetchPublicSite(Astro.request));
+// Tenant is strictly resolved once in middleware from the incoming Host (Hard Rule 1)
+const site = Astro.locals.site!;
 const content = await getHomeContent(Astro.request);
 
 // Read and validate preview query parameters: template, palette, radius, scale (PSY-6.6.1 / PSY-D10)
 // 1. Template: absent or empty uses published value; non-empty invalid safely falls back to minimal
 const qTemplate = Astro.url.searchParams.get('template');
-const templateInput = qTemplate !== null && qTemplate !== '' ? qTemplate : site.template_id;
-const activeTemplate = resolveTemplate(templateInput);
-const previewTemplateId = activeTemplate.meta.id;
+const hasQueryTemplate = qTemplate !== null && qTemplate !== '';
+const templateInput = hasQueryTemplate ? qTemplate : site.template_id;
+const resolvedPreviewTemplate = resolveTemplateWithVersion(
+  templateInput,
+  hasQueryTemplate ? undefined : site.template_version
+);
+const previewTemplateId =
+  resolvedPreviewTemplate.versionStatus === 'fallback' ? templateInput : resolvedPreviewTemplate.resolvedId;
+const previewTemplateVersion =
+  hasQueryTemplate ? resolvedPreviewTemplate.activeVersion : site.template_version;
 
 // 2. Palette: absent or empty uses published value; non-empty invalid safely falls back to calm-sage
 const qPalette = Astro.url.searchParams.get('palette');
@@ -66,6 +72,7 @@ if (qScale === null || qScale === '') {
   description={site.description}
   paletteId={previewPaletteId}
   templateId={previewTemplateId}
+  templateVersion={previewTemplateVersion}
   themeRadius={previewRadius}
   themeScale={previewScale}
   robots="noindex, nofollow"
@@ -74,5 +81,5 @@ if (qScale === null || qScale === '') {
     حالت پیش‌نمایش ظاهر (تغییرات هنوز منتشر نشده است)
   </div>
 
-  <HomePageContent site={site} templateId={previewTemplateId} {...content} />
+  <HomePageContent site={site} templateId={resolvedPreviewTemplate.resolvedId} {...content} />
 </BaseLayout>

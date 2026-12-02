@@ -100,7 +100,7 @@ test('PSY-5.8.2: Content pages migration (courses, workshops, blog) with SSR and
 
     // 5. Workshop Registration Status (/workshops/registrations/reg-test-123)
     const resRegistration = await fetchOnHost(
-      `http://127.0.0.1:${port}/workshops/registrations/reg-test-123`,
+      `http://127.0.0.1:${port}/workshops/registrations/reg-test-123?lookup_token=tok-test-123`,
       { headers: { Host: host } }
     );
     assert.strictEqual(resRegistration.status, 200);
@@ -132,12 +132,14 @@ test('PSY-5.8.2: Content pages migration (courses, workshops, blog) with SSR and
       { headers: { Host: host } }
     );
     assert.strictEqual(resBlogDetail.status, 200);
-    assert.ok(resBlogDetail.headers.get('cache-control')?.includes('no-store'));
+    const blogDetailCache = resBlogDetail.headers.get('cache-control') || '';
+    assert.ok(blogDetailCache.includes('public') && blogDetailCache.includes('s-maxage=3600'));
     const htmlBlogDetail = await resBlogDetail.text();
     assert.match(htmlBlogDetail, /نقش خودآگاهی و تنظیم هیجان در روابط بین‌فردی/);
     assert.match(htmlBlogDetail, /مقدمه‌ای بر هوش هیجانی و ارتباط سالم/);
-    assert.match(htmlBlogDetail, /<audio/);
-    assert.match(htmlBlogDetail, /<video/);
+    assert.match(htmlBlogDetail, /<audio[^>]*src="\/v1\/public\/media\/[a-f0-9-]+\/playback"/);
+    assert.match(htmlBlogDetail, /<video[^>]*src="\/v1\/public\/media\/[a-f0-9-]+\/playback"/);
+    assert.doesNotMatch(htmlBlogDetail, /fixture-audio|fixture-video|X-Amz-Signature/);
     assert.match(htmlBlogDetail, /card bg-base-100/);
     assert.doesNotMatch(htmlBlogDetail, /color:\s*#0f172a/);
     assert.doesNotMatch(htmlBlogDetail, /background:\s*#ffffff/);

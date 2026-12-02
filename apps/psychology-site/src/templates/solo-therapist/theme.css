@@ -1,0 +1,27 @@
+[data-theme="solo-therapist"] {
+  color-scheme: light;
+  --font-sans: "Vazirmatn", system-ui, sans-serif;
+}
+
+.solo-therapist-shell {
+  --shell-max-width: 80rem;
+  --shell-gutter: 1rem;
+  --fc-card: var(--color-surface-card, var(--color-base-100));
+  --fc-muted: var(--color-content-muted, color-mix(in oklab, var(--color-base-content) 74%, var(--color-base-100)));
+  --fc-outline-variant: var(--color-outline-variant, var(--color-base-300));
+  --fc-secondary-tint: var(--color-secondary-tint, color-mix(in oklab, var(--color-secondary) 16%, var(--color-base-100)));
+  --fc-secondary-tint-content: var(--color-secondary-tint-content, var(--color-secondary));
+  --fc-primary-hover: var(--color-primary-hover, color-mix(in oklab, var(--color-primary) 86%, var(--color-base-content)));
+  font-family: var(--font-sans);
+}
+
+@media (width >= 48rem) {
+  .solo-therapist-shell {
+    --shell-gutter: 1.5rem;
+  }
+}
+
+.solo-therapist-shell :is(a, button, summary, input, select, label):focus-visible {
+  outline: 2px solid var(--color-primary);
+  outline-offset: 2px;
+}

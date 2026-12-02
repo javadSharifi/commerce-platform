@@ -38,6 +38,12 @@ import type {
   WorkshopStatus,
   PublicTherapistItem,
   PublicTherapistDetail,
+  TherapistProfileDetails,
+  TherapistRatingSummary,
+  PublicTherapistReview,
+  CreateTherapistReviewRequest,
+  CreateTherapistReviewResponse,
+  AdminTherapistReview,
   PublicAppointmentSlot,
   CreateAppointmentRequest,
   PublicAppointmentResponse,
@@ -68,6 +74,7 @@ import type {
   VerifyOTPRequest,
   VerifyOTPResponse,
   BuyerAccountMe,
+  BuyerCourseDetail,
   BuyerCourseEntitlementItem,
   AdminCourseItem,
   CreateCourseRequest,
@@ -112,7 +119,9 @@ export class PsychologyApiClient {
     this.fetchImpl = config.fetch || globalThis.fetch;
   }
 
-  private async request<T>(path: string, options: RequestInit = {}): Promise<T> {
+  private request<T>(path: string, options?: RequestInit): Promise<T>;
+  private request(path: string, options: RequestInit, responseBody: 'empty'): Promise<void>;
+  private async request<T>(path: string, options: RequestInit = {}, responseBody: 'json' | 'empty' = 'json'): Promise<T | void> {
     const normalizedPath = path.startsWith('/v1/')
       ? path
       : `/v1${path.startsWith('/') ? path : '/' + path}`;
@@ -129,19 +138,30 @@ export class PsychologyApiClient {
     });
 
     if (!response.ok) {
-      let errorData: ErrorResponse;
-      try {
-        errorData = (await response.json()) as ErrorResponse;
-      } catch {
-        errorData = {
-          code: 'HTTP_ERROR',
-          message: `Request failed with status ${response.status}`,
-        };
+      const payload = await response.json().catch(() => undefined) as Partial<ErrorResponse> | null | undefined;
+      if (typeof payload?.code === 'string' && typeof payload.message === 'string') {
+        const { code, message, details } = payload;
+        throw new ApiClientError(response.status, {
+          code,
+          message,
+          details: details && typeof details === 'object' && !Array.isArray(details) ? details : undefined,
+        });
       }
-      throw new ApiClientError(response.status, errorData);
+      throw new ApiClientError(response.status, {
+        code: 'HTTP_ERROR',
+        message: `Request failed with status ${response.status}`,
+      });
     }
 
-    return (await response.json()) as T;
+    if (responseBody === 'empty') return;
+    try {
+      return (await response.json()) as T;
+    } catch {
+      throw new ApiClientError(response.status, {
+        code: 'INVALID_RESPONSE',
+        message: 'Expected a JSON response',
+      });
+    }
   }
 
   // ---------------- Public API ----------------
@@ -354,7 +374,29 @@ export class PsychologyApiClient {
   }
 
   async getPublicTherapistDetail(id: string): Promise<PublicTherapistDetail> {
-    return this.request<PublicTherapistDetail>(`/v1/public/therapists/${id}`);
+    return this.request<PublicTherapistDetail>(`/v1/public/therapists/${encodeURIComponent(id)}`);
+  }
+
+  async createPublicTherapistReview(id: string, data: CreateTherapistReviewRequest): Promise<CreateTherapistReviewResponse> {
+    return this.request<CreateTherapistReviewResponse>(`/v1/public/therapists/${encodeURIComponent(id)}/reviews`, {
+      method: 'POST',
+      body: JSON.stringify(data),
+    });
+  }
+
+  async listAdminTherapistReviews(params?: { therapist_id?: string; status?: string }): Promise<AdminTherapistReview[]> {
+    const q = new URLSearchParams();
+    if (params?.therapist_id) q.set('therapist_id', params.therapist_id);
+    if (params?.status) q.set('status', params.status);
+    const qs = q.toString();
+    return this.request<AdminTherapistReview[]>(`/v1/admin/therapist-reviews${qs ? `?${qs}` : ''}`);
+  }
+
+  async moderateAdminTherapistReview(id: string, status: 'approved' | 'rejected'): Promise<AdminTherapistReview> {
+    return this.request<AdminTherapistReview>(`/v1/admin/therapist-reviews/${encodeURIComponent(id)}/moderate`, {
+      method: 'POST',
+      body: JSON.stringify({ status }),
+    });
   }
 
   async listPublicTherapistSlots(id: string, fromDate?: string): Promise<PublicAppointmentSlot[]> {
@@ -571,6 +613,10 @@ export class PsychologyApiClient {
 
   async listMyCourses(): Promise<BuyerCourseEntitlementItem[]> {
     return this.request<BuyerCourseEntitlementItem[]>('/v1/account/courses');
+  }
+
+  async getMyCourseDetail(courseId: string): Promise<BuyerCourseDetail> {
+    return this.request<BuyerCourseDetail>(`/v1/account/courses/${courseId}`);
   }
 
   async getCourseLessonStreamUrl(courseId: string, lessonId: string): Promise<LessonStreamResponse> {

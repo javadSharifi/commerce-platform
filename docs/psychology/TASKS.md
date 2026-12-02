@@ -161,7 +161,7 @@
 
 ## PSY-7 — بازطراحی سایت عمومی
 
-[مشخصات طراحی و نگاشت صفحات](modules/public-site-redesign.md) · [پذیرش PSY-A14](ACCEPTANCE.md#psy-a14--بازطراحی-سایت-عمومی)
+[پذیرش PSY-A14](ACCEPTANCE.md#psy-a14--بازطراحی-سایت-عمومی)
 
 - [x] PSY-7.0 ساخت نمونهٔ مستقل RTL بر اساس شش خروجی Stitch. مسیرهای اصلی از خانه، فیلتر آموزش، آکاردئون دوره، جست‌وجوی بلاگ و انتخاب زمان نمونهٔ نوبت را در مرورگر بررسی کن. تصاویر در این نمونه با جایگاه خالی نمایش داده می‌شوند.
 - [x] PSY-7.1 پس از `PSY-6.7`، قرارداد پوسته و توکن‌های قالب اختیاری با شناسهٔ پیشنهادی `editorial` را تثبیت کن. با fixture رندر، هدر، فوتر، ناوبری، فونت محلی، حالت فوکوس و دو پالت روی همان قالب را بسنج. تا تکمیل پوشش مسیرها، قالب در کاتالوگ قابل انتشار پنل قرار نمی‌گیرد.
@@ -173,7 +173,7 @@
 
 ### PSY-7.7 — تطبیق دقیق سایت عمومی با Stitch
 
-[نگاشت شش صفحهٔ مرجع](modules/public-site-redesign.md) · [تحلیل اختلاف‌ها](PROGRESS.md) · [پذیرش PSY-A15](ACCEPTANCE.md#psy-a15--تطبیق-دقیق-با-stitch)
+[تحلیل اختلاف‌ها](PROGRESS.md) · [پذیرش PSY-A15](ACCEPTANCE.md#psy-a15--تطبیق-دقیق-با-stitch)
 
 - [ ] PSY-7.7 تطبیق پالت، پوسته و شش صفحهٔ مرجع `Sharifi Editorial Calm` با رندر واقعی قالب `editorial` و دادهٔ همان مطب. پیش‌نیاز `PSY-7.6` است.
   - [x] PSY-7.7.1 ثبت خط مبنای تصویری. شش مرجع `_1` تا `_6` را در دسکتاپ `۱۴۴۰px` با وزیرمتن و یک مجموعهٔ ثابت از متن و تصاویر مقایسه کن. محتوای آزمون را از طریق دادهٔ آزمایشی همان Host فراهم کن و منبع تصاویر قابل‌استفاده را ثبت کن. پالت، عرض، حاشیه، اندازهٔ تیتر و جای تصاویر را پیش از تغییر اندازه‌گیری کن. طبق درخواست صاحب پروژه، هر دو رندر با قاب خالی ثبت شدند. [اندازه‌ها و روش بازتولید](PROGRESS.md#۲۰۲۶-۱۱-۲۳--psy-771-خط-مبنای-تصویری)
@@ -190,3 +190,159 @@
 ## PSY-R1 — خط مبنای تأیید اصلاحات مهندسی
 
 چهار تسک `P1-T01` تا `P1-T04` در [نقشهٔ اجرایی اصلاحات](../../IMPLEMENTATION_ROADMAP.md#phase-1--build-a-reliable-verification-baseline) ثبت شده‌اند. همان سند ترتیب اجرا، معیار پذیرش و وضعیت این تسک‌ها را نگه می‌دارد.
+
+<a id="remaining-engineering-tasks"></a>
+
+## تسک‌های باقی‌مانده اصلاحات مهندسی
+
+این بخش فهرست فارسی کارهای باز است. برای شروع هر تسک، پیوند همان ردیف را باز کن تا علت، فایل‌ها و تغییرات لازم، ترتیب دقیق وابستگی‌ها، ریسک‌ها و آزمون‌های کامل را ببینی. وضعیت اجرا و شواهد در نقشهٔ راه نگهداری می‌شوند. شماره‌های این بخش به فازهای اصلاحات مهندسی اشاره دارند.
+
+### فاز 1 اصلاحات — تأیید خط مبنا و دو مانع فاز ۱
+
+تمام تسک‌های فاز ۱ (`P1-T01` تا `P1-T04`) تکمیل و تأیید شدند.
+
+- [x] [P1-T03](../../IMPLEMENTATION_ROADMAP.md#p1-t03--exercise-the-production-composition-root-locally) **قرارداد رنگ قدیمی را تعیین و در API تثبیت کن**
+  با تأیید مالک پروژه مبنی بر نبود دادهٔ قدیمی وابسته، `primary_color` در `packages/contracts/psychology/openapi.yaml` (`PublicSiteResponse` و `SiteSettingsResponse`) و `DECISIONS.md` (`PSY-D10`) به عنوان فیلد منسوخ (`deprecated: true`) و غیرمرجع ثبت شد و آزمون `TestServer_PrimaryColorDeprecatedAndIndependentOfPalette` در `cmd/server/main_test.go` مستقل‌ماندن `template_id` و `palette_id` هنگام ذخیرهٔ محتوا را همراه با `make test-browser`، `make verify-psychology` و `pnpm lint` تأیید کرد.
+- [x] [P1-T04](../../IMPLEMENTATION_ROADMAP.md#p1-t04--establish-a-browser-acceptance-lane-against-current-builds) **پذیرش مرورگر را برای کشف مطب کامل کن**
+  اجرای کامل `CHROME_BIN="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" make test-browser` روی بیلدهای جاری سایت و پنل همراه با ۱۸ آزمون زندهٔ PostgreSQL، پاک‌سازی کامل کانتینر/پروفایل/فرایندها، `make verify-psychology` و `pnpm lint` با موفقیت (`exit 0`) پاس شد.
+
+### فاز 2 اصلاحات — احراز هویت، ایزولاسیون مطب و راه‌اندازی
+
+- [P2-T01](../../IMPLEMENTATION_ROADMAP.md#p2-t01--require-injected-role-credentials) **اعتبارنامهٔ نقش‌های دیتابیس را از تنظیمات محیط بگیر**
+  راه‌اندازی با مقدار الزامیِ غایب باید شکست بخورد. نقش‌ها و حذف پیش‌فرض قابل‌استفاده را در محیط ایزوله بررسی کن. چرخش اعتبارنامهٔ محیط فعال به تأیید اپراتور وابسته است.
+- [P2-T02](../../IMPLEMENTATION_ROADMAP.md#p2-t02--define-the-mandatory-tenant-unit-of-work) **مرز مشترک تراکنش مطب را تعریف کن**
+  دامنهٔ مطب را در تراکنش و روی نقش runtime اعمال کن. دو مطب را روی pool مشترک، نبود دامنه و rollback عملیات مرکب را بسنج.
+- [P2-T03](../../IMPLEMENTATION_ROADMAP.md#p2-t03--restore-authenticated-clinic-discovery) **کشف مطب برای کاربر احرازشده را بازیابی کن**
+  در محیط محلی تأیید شد. با migration تأییدشدهٔ `000016`، API عضویت‌های صاحب نشست معتبر را برمی‌گرداند. کاربر دو مطب، عضویت لغوشده و مطب نامرتبط با نقش واقعی PostgreSQL آزموده شدند.
+- [P2-T04](../../IMPLEMENTATION_ROADMAP.md#p2-t04--convert-blog-to-transaction-bound-queries) **کوئری‌های بلاگ را در تراکنش مطب اجرا کن**
+  در محیط محلی تأیید شد. آزمون API و PostgreSQL با نقش واقعی، خواندن پیش‌نویس، انتشار، لغو انتشار، ایزولاسیون دو مطب و rollback هم‌زمان مقاله و Outbox را گذراند.
+- [P2-T05](../../IMPLEMENTATION_ROADMAP.md#p2-t05--convert-reports-to-one-scoped-read-boundary) **گزارش‌ها را در یک خواندن سازگار و محدود به مطب تولید کن**
+  در محیط محلی تأیید شد. آزمون API واقعی جمع ریالی دو مطب، حالت بدون داده، رد نقش غیرمالک و سازگاری گزارش هنگام ثبت هم‌زمان بازپرداخت را تأیید کرد.
+- [P2-T06](../../IMPLEMENTATION_ROADMAP.md#p2-t06--scope-media-persistence-and-expose-transaction-compatible-validation) **داده و اعتبارسنجی مالکیت رسانه را به مطب محدود کن**
+  در محیط محلی تأیید شد. آزمون API و PostgreSQL فهرست و سهمیهٔ هر مطب، رد شناسهٔ مطب دیگر و برگشت اطلاعات نهایی‌سازی هنگام خطا را گذراند. پذیرش کامل نوشتن رسانه در فاز ۴ باقی است.
+- [P2-T07](../../IMPLEMENTATION_ROADMAP.md#p2-t07--scope-course-catalog-buyer-data-and-lesson-validation) **کاتالوگ دوره، دادهٔ خریدار و رسانهٔ درس را به مطب محدود کن**
+  در محیط محلی تأیید شد. آزمون API و نقش واقعی PostgreSQL، مالکیت رسانهٔ درس، پیش‌نمایش رایگان، پخش و لغو دسترسی خریدار و جداسازی دو مطب را پوشش داد. پرداخت دوره در فاز ۳ بررسی می‌شود.
+- [P2-T08](../../IMPLEMENTATION_ROADMAP.md#p2-t08--normalize-panel-session-issuance-and-revocation) **صدور و ابطال نشست پنل را یکدست کن**
+  در محیط محلی تأیید شد. صدور کوکی، خروج همان نشست، سازگاری Bearer و نمایش خطای خروج در Chrome بررسی شدند.
+- [P2-T09](../../IMPLEMENTATION_ROADMAP.md#p2-t09--consume-buyer-otp-exactly-once) **رمز یک‌بارمصرف خریدار را دقیقاً یک‌بار مصرف کن**
+  در محیط محلی تأیید شد. دو تأیید هم‌زمان فقط یک نشست ساختند. آزمون PostgreSQL رد کد منقضی یا جایگزین‌شده، محدودیت تلاش، برگشت مصرف در خطای نشست و امکان تلاش مجدد را پوشش داد.
+- [P2-T10](../../IMPLEMENTATION_ROADMAP.md#p2-t10--align-buyer-cookie-and-logout-behavior) **کوکی و خروج خریدار را با قرارداد نشست هماهنگ کن**
+  در محیط محلی تأیید شد. صدور و پاک‌شدن کوکی، ابطال نشست، جداسازی Host و پنل و نمایش خطای خروج در Chrome بررسی شدند.
+- [P2-T11](../../IMPLEMENTATION_ROADMAP.md#p2-t11--validate-configuration-and-declare-provider-availability) **تنظیمات راه‌اندازی و دسترسی سرویس‌ها را اعتبارسنجی کن**
+  در محیط محلی تأیید شد. liveness مستقل است و readiness اتصال و سازگاری PostgreSQL را بررسی می‌کند. مسیرهای خرید دوره و ارسال کد ورود در تنظیم پایلوت پیام عدم دسترسی می‌دهند.
+- [P2-T12](../../IMPLEMENTATION_ROADMAP.md#p2-t12--normalize-host-trust-at-ingress-and-verify-private-cache-rules-locally) **اعتماد به Host و کش خصوصی را در ورودی محلی تثبیت کن**
+  در محیط محلی تأیید شد. سایت، sitemap و API دامنه و alias همان مطب را می‌خوانند. Caddy مسیر callback و `private, no-store` را در پاسخ‌های خصوصی موفق و خطا حفظ می‌کند. بررسی محیط هدف در `P7-T06` است.
+
+### فاز 3 اصلاحات — رزرو، ظرفیت و پرداخت
+
+- [P3-T01](../../IMPLEMENTATION_ROADMAP.md#p3-t01--make-appointment-creation-an-atomic-scoped-command) **ایجاد نوبت را یک عملیات اتمیک کن**
+  در محیط محلی تأیید شد. دو پردازه فقط یک رزرو ثبت کردند. لغو درخواست هنگام درج نوبت یا تاریخچه رزرو را برگرداند و سانس گذشته، درمانگر دیگر و مطب دیگر رد شدند.
+- [P3-T02](../../IMPLEMENTATION_ROADMAP.md#p3-t02--commit-appointment-confirm-cancel-and-expire-as-conditional-transitions) **تأیید، لغو و انقضای نوبت را شرطی و تراکنشی کن**
+  در محیط محلی تأیید شد. رقابت تأیید با لغو و انقضا، برگشت تغییرات در خطای درج تاریخچه و رد تغییر نوبت قدیمی پس از رزرو دوبارهٔ سانس در PostgreSQL آزموده شدند.
+- [P3-T03](../../IMPLEMENTATION_ROADMAP.md#p3-t03--reschedule-both-slots-and-the-appointment-in-one-transaction) **جابه‌جایی نوبت و هر دو سانس را در یک تراکنش ثبت کن**
+  در محیط محلی تأیید شد. در تعارض مقصد یا خطای ثبت تاریخچه، نوبت قبلی و سانس‌ها حفظ شدند. رقابت دو جابه‌جایی، لغو هم‌زمان و سقف تلاش مجدد در PostgreSQL آزموده شدند.
+- [P3-T04](../../IMPLEMENTATION_ROADMAP.md#p3-t04--make-schedule-replacement-and-regeneration-consistent) **جایگزینی برنامه و بازتولید سانس را سازگار کن**
+  در محیط محلی تأیید شد. خطای پاک‌سازی یا درج باعث برگشت کامل تراکنش شد. آزمون PostgreSQL تقویم تهران، استثنای روزانه، حفظ رزرو، هم‌پوشانی جزئی و اجرای هم‌زمان و تکراری را پوشش داد.
+- [P3-T05](../../IMPLEMENTATION_ROADMAP.md#p3-t05--make-workshop-reservation-and-expiry-atomic) **رزرو کارگاه و انقضای مهلت آن را اتمیک کن**
+  در محیط محلی تأیید شد. آزمون دو پردازه آخرین صندلی، شمارهٔ تکراری، پایان مهلت هنگام انتظار قفل، برگشت انقضا در خطای درج و جداسازی مطب‌ها را پوشش داد.
+- [P3-T06](../../IMPLEMENTATION_ROADMAP.md#p3-t06--serialize-workshop-capacity-mutation-and-cancellation-rules) **تغییر ظرفیت، رزرو و لغو کارگاه را هماهنگ کن**
+  در محیط محلی تأیید شد. آزمون دو پردازه کاهش ظرفیت و لغو هم‌زمان با رزرو، دسترسی مالک و پذیرش، و برگشت وضعیت ثبت‌نام و بازپرداخت در خطای Outbox را پوشش داد.
+- [P3-T07](../../IMPLEMENTATION_ROADMAP.md#p3-t07--correct-course-purchase-state-and-scope-payment-persistence) **وضعیت خرید دوره و ذخیرهٔ پرداخت را اصلاح کن**
+  در محیط محلی تأیید شد. خرید دوره با `pending` و تلاش با `initiated` ثبت می‌شوند. قیمت پایگاه داده، برگشت خرید هنگام خطای درج دسترسی و جداسازی خریدار و مطب در PostgreSQL بررسی شدند.
+- [P3-T08](../../IMPLEMENTATION_ROADMAP.md#p3-t08--bind-payment-attempts-to-the-tenant-merchant) **هر تلاش پرداخت را به پذیرندهٔ همان مطب وابسته کن**
+  در محیط محلی تأیید شد. پیکربندی پذیرنده به ازای مطب (`ZARINPAL_TENANT_MERCHANTS`)، چرخش `active`/`retired` بدون شکست پرداخت در جریان، ستون غیرمحرمانهٔ `merchant_binding` (`000018`)، خطای `503` بدون ذخیرهٔ خرید یا نگه‌داشت برای مطب فاقد پذیرنده، رد ردیف قدیمی `NULL` با `422` بدون تماس با درگاه، و اجرای تراکنشی callback/reconcile روی PostgreSQL با `app_user` آزموده شدند.
+- [P3-T09](../../IMPLEMENTATION_ROADMAP.md#p3-t09--persist-payment-initiation-before-the-outbound-gateway-call) **آغاز پرداخت را پیش از تماس با درگاه ثبت کن**
+  در محیط محلی تأیید شد. ثبت پیش‌از-I/O با وضعیت `initiating` و `authority` اختیاری (`000019`)، یکتایی یک تلاش فعال به ازای خرید، وضعیت مرئی `initiation_uncertain` در timeout/خطا، قابلیت صریح `CorrelatesInitiation` (پیش‌فرض `false` برای زرین‌پال)، بازیابی هم‌بسته و رفع ابهام فقط با ثبت مدرک، همراه با آزمون کرش پیش و پس از پاسخ درگاه و PostgreSQL زنده آزموده شدند.
+- [P3-T10](../../IMPLEMENTATION_ROADMAP.md#p3-t10--make-workshop-callback-converge-on-one-outcome) **نتیجهٔ callback کارگاه را در تکرار ثابت نگه دار**
+  در محیط محلی تأیید شد. قفل مجدد `Workshop -> Registration -> Purchase -> PaymentAttempt` (`GetPaymentAttemptByIDForUpdate`) و پاک‌سازی `expires_at` هنگام تأیید (`UpdateRegistrationStatus`) در یک تراکنش، بازگشت اتمیک در خطای هر یک از نوشتن‌ها، همگرایی callbackهای هم‌زمان روی `confirmed` بدون بازنویسی `refund_required`، هدایت پرداخت دیرهنگام/لغوشده به `refund_required` بدون اشغال صندلی، و بازگشت وضعیت `refunded` پس از بازپرداخت در PostgreSQL زنده با `app_user` آزموده شدند.
+- [P3-T11](../../IMPLEMENTATION_ROADMAP.md#p3-t11--make-course-callback-and-entitlement-activation-atomic) **تأیید پرداخت دوره و فعال‌سازی دسترسی را اتمیک کن**
+  در محیط محلی تأیید شد. قفل `Course -> Entitlement -> Purchase -> PaymentAttempt` (`GetCourseEntitlementByPurchaseIDForUpdate`) و فعال‌سازی شرطی `ActivateCourseEntitlement` (`status = 'pending'`) در یک تراکنش، بررسی مجدد آرشیو/حذف دوره زیر قفل، شکست هر نوشتن با برگشت اتمیک، مسابقه ۲ callback هم‌زمان، پرداخت هم‌زمان دو خرید مجزا (فقط ۱ دسترسی `active` و دومی `refund_required`) و حفظ `refunded` در بازگشت پس از بازپرداخت در PostgreSQL با `app_user` آزموده شدند.
+- [P3-T12](../../IMPLEMENTATION_ROADMAP.md#p3-t12--record-refund-and-revoke-access-as-one-operation) **بازپرداخت و لغو دسترسی مرتبط را هم‌زمان ثبت کن**
+  در محیط محلی تأیید شد. انتقال شرطی `MarkPurchaseRefunded`، قفل مجوز دوره و لغو اتمیک `RevokeCourseEntitlementByPurchaseID` (`active`/`pending`) با انتشار کامل خطا در یک `withCheckoutTx`، نگاشت `23505` مرجع تکراری هم‌زمان به `ErrDuplicateRefundReference` (`409`)، بررسی مبلغ در تکرار ایدمپوتنت، حفظ دسترسی خریدهای دیگر، و آزمون PostgreSQL زنده با `app_user` (بازگشت کامل در شکست لغو، مبلغ/مطب اشتباه و مسابقه مرجع هم‌زمان) آزموده شدند.
+- [P3-T13](../../IMPLEMENTATION_ROADMAP.md#p3-t13--provide-an-entitlement-scoped-course-and-lesson-read-model) **خواندن خصوصی دوره و درس را بر اساس مجوز خرید ارائه کن**
+  در محیط محلی تأیید شد. مسیر خصوصی `GET /v1/account/courses/{courseId}` با مدل `BuyerCourseDetail` (همراه با `authorizeCourseAccess` مشترک، بدون افشای `media_asset_id`)، قرارداد OpenAPI و کلاینت `getMyCourseDetail` اضافه و در آزمون‌های `-race` و PostgreSQL زنده با `app_user` (دسترسی خریدار به دورهٔ آرشیوشده، `404` ماندن مسیر عمومی، رد شناسهٔ `entitlement.id` با `403`، جداسازی مطب و خریدار دیگر، رد مجوز لغوشده و پیش‌نویس، و هدر `private, no-store`) تأیید شدند (یکپارچه‌سازی نمای کاربری در `P5-T10` است).
+
+### فاز 4 اصلاحات — پایداری استقرار، رسانه و کارهای پس‌زمینه
+
+- [x] [P4-T01](../../IMPLEMENTATION_ROADMAP.md#p4-t01--gate-runtime-startup-on-a-completed-migration-release-step) **آماده‌بودن سرویس را به موفقیت مرحلهٔ migration وابسته کن**
+  در محیط محلی تأیید شد. سرویس `migrate` پیش از `api` اجرا می‌شود، دیتابیس خالی و ارتقا با دادهٔ موجود، خطای `dirty` و برگشت تراکنش، منع تغییر اسکیما توسط `app_user`/`worker_user` و ثبت نسخه و نقش‌ها در `/readyz` و لاگ بدون افشای رمز آزموده شدند. بررسی محیط هدف در `P7-T06` است.
+- [x] [P4-T02](../../IMPLEMENTATION_ROADMAP.md#p4-t02--validate-actual-media-type-and-enforce-bounded-ingress) **نوع واقعی و اندازهٔ رسانه را در ورودی اعتبارسنجی کن**
+  در محیط محلی تأیید شد. امضای `PresignPutURL` به `content-length` و `content-type` مقید شد، `FinalizeUpload` پیشوند کران‌دار ۸ کیلوبایتی (`Range`) و اندازهٔ واقعی را بررسی می‌کند، فرمت‌های مجاز و metadata ناسازگار بی‌خطر (`observedMime`) و رد فهرست پخش/کانتینر نامعتبر/اضافه‌حجم/مطب دیگر روی سرور S3-compatible و PostgreSQL زنده با `app_user` آزموده شدند. بررسی سیاست باکت واقعی پارس‌پک در محیط هدف (`P7-T06`) باقی است.
+- [x] [P4-T03](../../IMPLEMENTATION_ROADMAP.md#p4-t03--reserve-media-quota-atomically) **سهمیهٔ رسانه را اتمیک رزرو کن**
+  در محیط محلی تأیید شد. قفل تراکنشی مطب و خواندن/درج یکجا در `WithTenantTx` رقابت هم‌زمان نزدیک سقف ۱۰ گیگابایت، آزادشدن سهمیه پس از انقضا یا نهایی‌سازی فایل کوچک‌تر و استقلال سهمیهٔ دو مطب را با `app_user` در PostgreSQL گذراند.
+- [x] [P4-T04](../../IMPLEMENTATION_ROADMAP.md#p4-t04--make-finalization-and-staging-cleanup-recoverable) **نهایی‌سازی و پاک‌سازی staging رسانه را بازیابی‌پذیر کن**
+  در محیط محلی تأیید شد. مهاجرت `000021_media_upload_recovery` هویت پایدار مقصد (`final_asset_id`، `final_storage_key`)، ادعای محافظت‌شده (`finalizing` با `claim_token`/`claim_expires_at`)، خطای ماندگار اعتبارسنجی (`failed`) و نشانگر پاک‌سازی (`staging_cleaned_at`) را ثبت می‌کند. تکرار نهایی‌سازی نتیجهٔ تأییدشده یا خطای ماندگار را برمی‌گرداند، کپی و حذف خارج از قفل اجرا می‌شوند، و پاک‌سازی هم‌زمان/پسابازنشانی با `FOR UPDATE SKIP LOCKED` بدون حذف دارایی نهایی و بدون شمارش تکراری در PostgreSQL با `app_user` آزموده شد.
+- [x] [P4-T05](../../IMPLEMENTATION_ROADMAP.md#p4-t05--claim-outbox-work-durably-and-acknowledge-provider-outcomes-truthfully) **برداشت Outbox و نتیجهٔ سرویس مقصد را قابل‌اتکا کن**
+  در محیط محلی تأیید شد. برداشت اتمیک `sqlc` با اجارهٔ مالکیت (`claimed_by` / `lease_expires_at` در migration `000017`)، مهلت انتظار retry، خطای صریح نبود کلید ArvanCloud، حفظ پیام‌های `pending` هنگام `OUTBOX_MODE=disabled`، متریک سن/تعداد و عدم توانایی `worker_user` در تغییر داده‌های مطب روی PostgreSQL آزموده شدند.
+- [x] [P4-T06](../../IMPLEMENTATION_ROADMAP.md#p4-t06--apply-approved-retention-without-collisions-or-silent-failure) **قواعد مصوب نگهداشت داده را اجرا کن**
+  در محیط محلی تأیید شد. مهاجرت `000020_retention_anonymization` ایندکس `workshop_registrations_active_phone_uq` را به `guest_phone <> ''` مقید کرد، پاک‌سازی به `sqlc` (`retentiondb`) و `Store.WithTenantTx` با کشف مطب و دسته‌های کران‌دار منتقل شد، `notes` قدیمی نوبت‌ها فوری و اطلاعات تماس پس از ۹۰ روز (با حفظ اختلاف مالی باز `refund_required`/`pending` و اسنپ‌شات `purchases`/`refunds`) پاک‌سازی می‌شوند و خطاها و صف باقی‌مانده بدون PII لاگ می‌شوند. دو شرکت‌کنندهٔ قدیمی در یک کارگاه، نوبت تازه با یادداشت قدیمی، اجرای مجدد، شکست دسته‌ای و رد `worker_user` در PostgreSQL با `app_user` و `FORCE RLS` آزموده شدند.
+- [x] [P4-T07](../../IMPLEMENTATION_ROADMAP.md#p4-t07--schedule-expiry-reconciliation-and-staging-cleanup-through-one-supervised-loop) **کارهای زمان‌دار را زیر یک چرخهٔ نظارت‌شده اجرا کن**
+  در محیط محلی تأیید شد. ناظر `jobs.Supervisor` در `internal/platform/jobs` با حلقهٔ مستقل، کران دسته (`50`)، مهلت (`JOBS_TIMEOUT`)، retry نمایی خطاهای گذرا، تمایز صریح لغو/توقف (`OutcomeCancelled`) از موفقیت، بازیابی دستی (`psychology-api jobs run [--job=...]`) و ترکیب عملیاتی در `cmd/server` متصل شد؛ `ExpireTenantWorkshopHolds` (`sqlc` + `InvalidateCatalog`) به `workshops` افزوده شد و پاک‌سازی پنهان بدون outbox از `ReconcileStalePayments` حذف شد. آزمایش‌های `internal/platform/jobs`، پیکربندی زمان‌بندی و آزمایش زندهٔ دودویی + PostgreSQL با `app_user`/`worker_user`/`FORCE RLS` (`TestScheduledJobs_LiveExecutableRecoveryCancellationAndIsolation` در `make test-db`) روی دو مطب مجزا تأیید شدند.
+- [x] [P4-T08](../../IMPLEMENTATION_ROADMAP.md#p4-t08--make-backup-and-restore-demonstrate-recoverability) **قابلیت بازیابی را با تمرین پشتیبان‌گیری و بازگردانی ثابت کن**
+  در محیط غیرتولیدیِ تأییدشده (`make test-backup-restore`) اجرا شد. `backup.sh` آرشیو اتمیک و فایل‌های `.sha256`/`.manifest` را می‌سازد و `restore.sh` خطای `pg_restore` را متوقف می‌کند، گارد هدف فعال/تولیدی دارد، سلامت آرشیو و ۲۹ جدول و ۲۴ جدول `FORCE RLS` و مجوز نقش‌های `app_user`/`worker_user`/`lookup_user` را بررسی می‌کند، artifact بریده‌شده و manifest ناقص را رد می‌کند و زمان بازیابی (`130ms`، `recovery_seconds=0` در برابر `RTO < 30m`) و آخرین دادهٔ قابل‌بازیابی (`2026-11-26T10:15:30Z` در برابر `RPO < 24h`) را ثبت کرد. نگهداری رمزگذاری‌شدهٔ خارج از هاست در `SUPPORT_RUNBOOK.md` مستند و بررسی محیط هدف در `P7-T06` است.
+
+### فاز 5 اصلاحات — رفتار واقعی برنامه و پنل
+
+- [x] [P5-T01](../../IMPLEMENTATION_ROADMAP.md#p5-t01--centralize-admin-request-context-and-secure-settings-mutations) **دامنهٔ درخواست پنل و عملیات تنظیمات را یکدست کن**
+  در محیط محلی تأیید شد. context مرکزی و بررسی هم‌مبدا برای HTML و `/api/admin/*` اعمال شد، fallbackهای نمونه (`مدیر مطب`/`دکتر مریم علوی`) حذف شدند، مجوز تغییر ظاهر فقط با پاسخ ایجابی فعال می‌شود و نشست لغوشده، قطعی سرویس، دستکاری کوکی و دو مطب آزموده شدند. Go مرجع نهایی مجوز است.
+- [x] [P5-T02](../../IMPLEMENTATION_ROADMAP.md#p5-t02--repair-workshop-management-requests) **درخواست‌های مدیریت کارگاه را اصلاح کن**
+  در محیط محلی تأیید شد. فهرست، جزئیات/ثبت‌نام‌ها و ساخت کارگاه به `createVerifiedAdminClient` و BFF هم‌مبدا `/api/admin/workshops/*` منتقل شدند، fallbackهای نمونه و `alert`/`confirm` حذف شدند، ارسال تکراری مهار شد و تغییر مطب، نقش غیرمجاز، تعارض ظرفیت و timeout (`504`) روی بیلد و Chrome آزموده شدند.
+- [x] [P5-T03](../../IMPLEMENTATION_ROADMAP.md#p5-t03--repair-blog-editor-and-publication-requests) **درخواست‌های ویرایش و انتشار بلاگ را اصلاح کن**
+  در محیط محلی تأیید شد. فهرست، ایجاد و ویرایشگر بلاگ (`blog/{index,new,[id]}.astro`) همراه با ماژول مشترک `src/lib/blog-editor.ts` و مسیرهای BFF هم‌مبدا `/api/admin/blog/*` به `createVerifiedAdminClient` و `PRIVATE_PAGE_NO_STORE` منتقل و داده‌های نمونه و `alert`/`confirm` حذف شدند؛ پیش‌نویس، انتشار، لغو انتشار، حذف، آپلود رسانه از مسیر BFF رسانه با بررسی موفقیت `PUT` و تایید `public`/`verified` پیش از اتصال، رد تصویر شاخص غیرمجاز/مطب دیگر با حفظ ورودی‌ها، و ایزولاسیون دو مطب در بیلد و Chrome آزموده شدند.
+- [x] [P5-T04](../../IMPLEMENTATION_ROADMAP.md#p5-t04--repair-appointment-and-payment-admin-requests-and-dashboard-data) **درخواست‌های نوبت، بازپرداخت و دادهٔ داشبورد را اصلاح کن**
+  در محیط محلی تأیید شد. صفحات نوبت‌ها، بازپرداخت‌ها و داشبورد به `createVerifiedAdminClient` و مسیرهای BFF هم‌مبدا `/api/admin/{appointments,payments}/*` منتقل شدند، تمام داده‌های نمونه و `alert`/`confirm` حذف شدند، قفل جلوگیری از ارسال تکراری و حفظ ورودی/فیلتر پس از خطا و بازپرداخت اعمال شد و محدودیت نقش‌ها (`403`)، تعارض جابه‌جایی (`409`)، عدم دسترس گزارش (`503`) و timeout (`504`) روی بیلد و Chrome آزموده شدند.
+- [x] [P5-T05](../../IMPLEMENTATION_ROADMAP.md#p5-t05--repair-course-administration-and-media-uploads) **مدیریت دوره و آپلود رسانه را به قرارداد واقعی وصل کن**
+  در محیط محلی تأیید شد. کتابخانه و آپلود رسانه (`/media` و `/api/admin/media/*`)، فهرست/ساخت/ویرایش/بایگانی دوره و مدیریت جلسات (`/courses/*` و `/api/admin/courses/*`) بدون دادهٔ نمونه و با `createVerifiedAdminClient` بازسازی شدند؛ نرمال‌سازی کلیدهای `upload-url` در BFF، بررسی موفقیت `PUT` پیش از نهایی‌سازی، انتخاب `access_class` (`public`/`course_private`)، تلاش مجدد نهایی‌سازی در `409 FINALIZATION_IN_PROGRESS`، قفل تک‌ارسال، حفظ ورودی هنگام خطا، رد پیوند رسانهٔ نامعتبر/غیرتأییدشده/مطب دیگر و جداسازی دو مطب در بیلد و Chrome آزموده شدند.
+- [x] [P5-T06](../../IMPLEMENTATION_ROADMAP.md#p5-t06--load-real-home-and-preview-content-through-one-host-scoped-loader) **خانه و پیش‌نمایش را با یک بارگذار مبتنی بر Host تغذیه کن**
+  در محیط محلی تأیید شد. خانه و پیش‌نمایش فقط از دادهٔ منتشرشدهٔ همان مطب و `Astro.locals.site!` استفاده می‌کنند و هنگام نبود API یا خطای بالادستی `private, no-store` می‌فرستند.
+- [x] [P5-T07](../../IMPLEMENTATION_ROADMAP.md#p5-t07--remove-production-sample-responses-from-catalog-and-booking-loaders) **پاسخ‌های نمونه را از بارگذارهای کاتالوگ و رزرو بردار**
+  در محیط محلی تأیید شد. فهرست و جزئیات دوره‌ها، کارگاه‌ها، بلاگ و رزرو بدون دادهٔ نمونه و با تفکیک وضعیت خالی/۴۰۴/۵۰۳ و اعتبارسنجی شناسهٔ تصویر آزموده شدند.
+- [x] [P5-T08](../../IMPLEMENTATION_ROADMAP.md#p5-t08--authenticate-workshop-tracking-and-payment-return) **پیگیری کارگاه و بازگشت پرداخت را احراز هویت کن**
+  در محیط محلی تأیید شد. کوکی ادامهٔ امن First-party (`workshop_reg_<id>`) برای مهمان ایجاد و در بازگشت از درگاه تمدید شد، کوئری وضعیت برای نمایش وضعیت‌های خرید (`refund_required`/`refunded`) با `purchases` پیوند خورد، وابستگی به پارامترهای وضعیت URL (`payment_status`) و داده‌های ساختگی/نمونه ("سارا محمدی") حذف شد، خطای ناپایداری موقت درگاه با هدایت ایمن به صفحهٔ پیگیری کنترل شد، پاک‌سازی اعتبارات از نوار آدرس مرورگر با `replaceState` افزوده شد و تمام سناریوهای ثبت‌نام رایگان و پولی، لغو درگاه، انقضا، بازگشت، ایزولاسیون دو مطب و تست مرورگر headless Chrome در `workshop-tracking.test.mjs`، `make verify-psychology` و `make test-db` تأیید شدند.
+- [x] [P5-T09](../../IMPLEMENTATION_ROADMAP.md#p5-t09--authenticate-appointment-tracking-and-remove-fabricated-statuses) **پیگیری نوبت را به وضعیت واقعی و دسترسی معتبر وصل کن**
+  در محیط محلی تأیید شد. کوکی ادامهٔ First-party با تفکیک شناسهٔ نوبت (`appointment_lookup_<id>` و `appointment_lookup`) در ثبت نوبت و بازخوانی وضعیت صادر شد، کوئری‌های وضعیت در API و کلاینت کوکی‌های امن را می‌پذیرند، پارامترهای نامعتبر یا فقدان توکن بدون نشت داده‌های ساختگی/نمونه با کد ۴۰۴ و هشدار ایمن پاسخ داده می‌شوند، خطاهای موقت دیتابیس با وضعیت ۵۰۳ و پیام محترمانه مدیریت می‌شوند، نوار آدرس مرورگر به طور خودکار پارامترهای `hash` و `lookup_hash` را با `replaceState` پاک‌سازی می‌کند و تمام سناریوهای ثبت، رفرش، لغو در مودال، انقضا بدون دکمهٔ لغو، ایزولاسیون دو مطب و تست مرورگر Chrome در `appointment-tracking.test.mjs`، `make verify-psychology` و `make test-db` تأیید شدند.
+- [x] [P5-T10](../../IMPLEMENTATION_ROADMAP.md#p5-t10--use-authorized-course-data-in-the-private-viewer) **نمایشگر خصوصی دوره را به دادهٔ مجاز وصل کن**
+  در محیط محلی تأیید شد. داشبورد خریدار (`account/courses/index.astro`) پیوند واقعی بر اساس `course_id` و وضعیت دسترسی (`active`/`revoked`) را نمایش می‌دهد و نمایشگر خصوصی (`account/courses/[id].astro`) از `GET /v1/account/courses/{courseId}` بدون فراخوانی مسیر عمومی استفاده می‌کند، هنگام تغییر درس منابع قبلی را پاک و درخواست‌های منقضی را با `AbortController` و توکن درخواست نادیده می‌گیرد، خطاهای عدم دسترسی/لغو/منقضی‌شدن و تمدید خودکار/دستی لینک را مدیریت می‌کند و در تست Chrome برای دورهٔ آرشیوشده، کاربر غیرمجاز، لغو دسترسی، تعویض سریع درس، seek و خروج تأیید شد.
+- [x] [P5-T11](../../IMPLEMENTATION_ROADMAP.md#p5-t11--make-booking-state-request-scoped) **وضعیت رزرو را به درخواست جاری محدود کن**
+  در محیط محلی تأیید شد. وضعیت و توابع محدود به درخواست (`SlotsSnapshot`، `SlotsRequestScope`، `shouldAcceptSlotsResponse` و `deriveSlotViews`) در `apps/psychology-site/src/lib/booking-state.ts` جدا و در `BookingFlow.tsx` به کار گرفته شدند؛ نتایج سانس به `(therapistId, fromDate)` و شمارهٔ توالی درخواست همراه `AbortController` مقید شدند، تغییر درمانگر/تاریخ/فیلتر یا تازه‌سازی سانس انتخاب ناسازگار را باطل می‌کند، هیچ فیلد دلیل مراجعه وجود ندارد یا ارسال نمی‌شود، و نتیجهٔ `201` فقط با `status === 'pending'` و تطابق `(therapist_id, slot_id)` پذیرفته می‌شود. آزمون مرورگر Chrome (`P5-T11 Browser` در `apps/psychology-site/test/booking-redesign.test.mjs`) شامل پاسخ‌های معکوس‌شدهٔ درمانگرها، روز خالی بدون نشت روز دیگر، دکمهٔ صریح «نمایش همه سانس‌ها»، تازه‌سازی پس از تعارض `409`، رد پاسخ `201` غیرمعتبر و ارسال فرم با کلید `Enter` همراه با `make verify-psychology` و `pnpm lint` با موفقیت پاس شدند.
+
+### فاز 6 اصلاحات — قرارداد API، قالب‌ها و دسترس‌پذیری
+
+- [P6-T01](../../IMPLEMENTATION_ROADMAP.md#p6-t01--match-api-contract-transport-and-mounted-routes) **OpenAPI، کلاینت و مسیرهای واقعی را هماهنگ کن**
+  در محیط محلی تأیید شد. آرایهٔ بلاگ، پروفایل خریدار، جلد دوره، رسانه و پاسخ‌های JSON و بدون بدنه با قرارداد هماهنگ شدند. صفحه‌بندی به توافق جداگانه دربارهٔ سازگاری نیاز دارد.
+- [x] [P6-T02](../../IMPLEMENTATION_ROADMAP.md#p6-t02--make-the-admin-shell-responsive-and-navigable) **پوستهٔ پنل را واکنش‌گرا و قابل‌ناوبری کن**
+  در محیط محلی تأیید شد. پوستهٔ ریشه در `AdminLayout.astro` با نوار کناری واکنش‌گرا، دکمهٔ منوی موبایل، کشوی RTL با `inert` روی فضای اصلی هنگام باز بودن منو، بستن با `Escape`/پس‌زمینه و بازگشت فوکوس، ریست تغییر اندازه و دسترسی کامل ناوبری، تیتر و خروج در عرض دسکتاپ (`1440px`) و باریک (`390px`) در بیلد و Chrome آزموده شدند.
+- [x] [P6-T03](../../IMPLEMENTATION_ROADMAP.md#p6-t03--correct-category-navigation-and-associate-shared-field-feedback) **دسته‌بندی و بازخورد فیلدها را قابل استفاده کن**
+  در محیط محلی تأیید شد. پیوندهای فیلتر در `/courses`، `/workshops` و `/blog` بدون `href="#"` و `role="tab"` با حالت خالی تأیید شدند و `Select` و `PersianDatePicker` پیام راهنما و خطا را با `Text`/`FieldError` به `aria-describedby` و وضعیت `isInvalid` وصل کردند.
+- [x] [P6-T04](../../IMPLEMENTATION_ROADMAP.md#p6-t04--make-civil-date-formatting-timezone-independent) **قالب‌بندی تاریخ تقویمی را مستقل از منطقهٔ زمانی کن**
+  در محیط محلی تأیید شد. `date-utils.ts` تاریخ‌های تقویمی را بدون وابستگی به منطقهٔ زمانی میزبان و timestampها را بر مبنای `Asia/Tehran` قالب‌بندی می‌کند، `BookingFlow.tsx` برای خلاصه و فیلتر روز از `formatPersianDate` و تقویم صریح `fa-IR-u-ca-persian` با گارد ورودی نامعتبر استفاده می‌کند و آزمون ماتریس زمانی در `UTC`، `Asia/Tehran` و `America/Los_Angeles` برای مرز سال، `PersianDatePicker`، رفت‌وبرگشت ISO و SSR `/booking` تأیید شد.
+- [x] [P6-T05](../../IMPLEMENTATION_ROADMAP.md#p6-t05--put-shell-spacing-and-card-semantics-under-explicit-ownership) **مسئولیت فاصلهٔ پوسته و معنای کارت‌ها را مشخص کن**
+  در محیط محلی تأیید شد. مالکیت فاصله و عرض ظرف در `shell.css` (`.template-shell` و `.site-container` با `data-shell-spacing-owner="template-shell"`) متمرکز و روی همهٔ قالب‌ها (`minimal`، `clinical`، `mobile-app`، `editorial`) و مسیرهای اصلی اعمال شد، همهٔ ۱۲ کارت (سه خانواده در چهار قالب) از طریق `ContentCard.astro`، `safeInternalHref`/`safeMediaUrl` و `href` صریح در `view-models.ts` به `<article class="card">` و placeholder یکسان بدون تصویر مهاجرت کردند و هم‌ترازی هدر/بدنه/فوتر در `1440px` و `390px` و نبود سرریز افقی در Chrome (`templates.test.mjs`) تأیید شد.
+- [x] [P6-T06](../../IMPLEMENTATION_ROADMAP.md#p6-t06--give-the-selected-palette-ownership-of-computed-color) **رنگ محاسبه‌شده را از پالت منتخب بگیر**
+  در محیط محلی تأیید شد. مالکیت رنگ در `html[data-palette="..."]` (`palettes.css`) بر `[data-theme="..."]` و `editorial/theme.css` حاکم شد، کنتراست WCAG AA (>= 4.5:1) برای همهٔ ۵ پالت در `packages/ui/test/render.test.mjs` تأیید شد، رنگ محاسبه‌شدهٔ بدنه، کارت، دکمه، نشان و حلقهٔ فوکوس `:focus-visible` در Chrome روی `editorial` و `minimal` و دو Host و پیش‌نمایش/ذخیره/مهاجرت زنده (`make test-browser` با ۱۸ تست اجباری PostgreSQL) پاس شدند.
+- [x] [P6-T07](../../IMPLEMENTATION_ROADMAP.md#p6-t07--define-version-behavior-and-unify-theme-metadata) **رفتار نسخهٔ قالب و فراداده را یکسان کن**
+  در محیط محلی تأیید شد. مانیفست مرجع `packages/contracts/psychology/theme-manifest.json` بر اساس سیاست `PSY-D09` (`audit_marker` در ذخیره و رندر پیاده‌سازی فعال بر اساس `template_id`) تعریف شد، توابع `resolveTemplateMetaWithVersion` و `resolveTemplateWithVersion` (`current`/`upgraded`/`fallback`) در `@psychology/ui` و `psychology-site` (`BaseLayout`/`index`/`preview`) متصل شدند و هم‌ترازی کامل میان Go (`internal/settings`)، کاتالوگ UI، CSS (`palettes.css`/`base.css`/`theme.css`)، Astro (`/api/templates`) و زوج‌های معتبر/قدیمی/ناشناخته آزموده شد.
+- [x] [P6-T08](../../IMPLEMENTATION_ROADMAP.md#p6-t08--preserve-omitted-appearance-fields-atomically) **فیلدهای حذف‌شده از درخواست ظاهر را اتمیک حفظ کن**
+  در محیط محلی تأیید شد. کوئری `UpsertSiteAppearance` با `COALESCE(NULLIF(sqlc.arg(...), ''), ...)` در یک `INSERT ... ON CONFLICT DO UPDATE` اتمیک روی `site_settings` بازنویسی شد تا در نوشتن اول پیش‌فرض صریح `'md'` ثبت شود و در به‌روزرسانی‌های جزئی هم‌زمان فیلدهای حذف‌شده بدون خواندن غیرقفلی حفظ شوند (همراه با ثبت رویداد Outbox در همان تراکنش). دو اتصال هم‌زمان مجزا، نوشتن اول، هم‌پوشانی محتوا و ظاهر، rollback تراکنش و ایزولاسیون با `app_user` در PostgreSQL آزموده شدند.
+- [x] [P6-T09](../../IMPLEMENTATION_ROADMAP.md#p6-t09--decide-the-post-pilot-appearance-authorization-policy) **سیاست مجوز تغییر ظاهر بعد از پایلوت را تعیین کن**
+  با تأیید مالک پروژه مدل اپراتور-پیکربندی‌شده (`APPEARANCE_OWNER_USER_ID`) پس از پایلوت حفظ شد و رویهٔ لغو و بازیابی دسترسی در `DECISIONS.md` (`PSY-D10`) و `modules/site-appearance.md` ثبت گردید؛ `SetAppearanceOwnerUserID` و `getAppearanceOwnerUserID` در `internal/settings/http.go` در برابر `uuid.Nil` مقاوم شدند و ماتریس کامل allow/deny/revocation/recovery روی مسیر واقعی `/v1/admin/site/appearance` در `TestServer_AppearanceAuthorizationPolicy_AllowDenyAndRevocation` (`cmd/server/main_test.go`) همراه با `make verify-psychology` و `pnpm lint` پاس شدند.
+
+### فاز 7 اصلاحات — کارایی و آمادگی انتشار
+
+- [x] [P7-T01](../../IMPLEMENTATION_ROADMAP.md#p7-t01--eliminate-duplicate-site-resolution-and-bound-sitemap-work) **خواندن تکراری پروفایل و هزینهٔ sitemap را محدود کن**
+  در محیط محلی تأیید شد. fallbackهای تکراری `fetchPublicSite` حذف شدند تا هر درخواست SSR و sitemap فقط ۱ بار `/v1/public/site` را بخواند و sitemap با deadline مشترک ۲ ثانیه، فیلتر دوره‌های منتشرشده و سیاست صریح `503`/`private, no-store` در خطا یا timeout مقید شد.
+- [x] [P7-T02](../../IMPLEMENTATION_ROADMAP.md#p7-t02--bound-workshop-reads-metrics-cost-and-rate-limit-memory) **هزینهٔ کارگاه، گزارش و حافظهٔ rate limit را محدود کن**
+  در محیط محلی تأیید شد. فهرست عمومی و پنل کارگاه‌ها به ۱ کوئری تجمیعی و متریک گزارش به ۲ کوئری محدود شدند (با حفظ snapshot `REPEATABLE READ` و ترتیب/شمارش دقیق) و `RateLimiter` با سقف کلید و پاک‌سازی دوره‌ای مقید شد.
+- [x] [P7-T03](../../IMPLEMENTATION_ROADMAP.md#p7-t03--set-route-specific-javascript-and-interaction-budgets) **بودجهٔ JavaScript و تعامل را برای هر مسیر تعیین کن**
+  با تأیید مالک پروژه بودجه‌های مسیرمحور تعیین و در آزمون Chrome CDP (`apps/psychology-site/test/js-budgets.test.mjs`) روی بیلد واقعی اندازه‌گیری و تثبیت شدند: صفحات محتوایی (`/`, `/courses`, `/workshops`, `/blog`, `/blog/[slug]`) با `0` اسکریپت و `0 B`، جزئیات دوره و کارگاه با `0` اسکریپت خارجی (`0 B`)، و `/booking` (با `client:visible`) با `3` اسکریپت و `528,962 B` انتقال سرد غیرفشرده (`0 B` انتقال گرم) همراه با عبور تعامل کامل رزرو، `make verify-psychology` و `pnpm lint`.
+- [x] [P7-T04](../../IMPLEMENTATION_ROADMAP.md#p7-t04--produce-complete-invalidation-events-and-prove-host-isolation) **رویدادهای ابطال کش را کامل و محدود به Host اثبات کن**
+  در محیط محلی تأیید شد. قرارداد مسیرهای کش‌پذیر و بایپس (`/sitemap.xml`، مسیرهای پایهٔ مطب، `/workshops/registrations/*`، `/preview`، `/api/*`)، توابع نرمال‌سازی/توزیع چندهاست در `internal/platform/cache/outbox.go`، تولید کامل رویداد `site.updated` روی **همهٔ دامنه‌های تأییدشده** + مسیرهای منتشرشدهٔ بلاگ/دوره/کارگاه در `internal/settings`، و پوشش `/sitemap.xml` در `courses` و `workshops` پیاده‌سازی و با `TestEdgeCache_RouteFamilyAndBypassContract` و `TestCacheInvalidation_LiveProducersAliasesAndIsolation` روی PostgreSQL زنده (`app_user` + `worker_user` + `ProxyPurger` و `ArvanCloudPurger`) و rollback تراکنش بدون افشای کش مطب دوم آزموده شدند (فعال‌سازی کش HTML عمومی همچنان تا پایان `P7-T05` و تصمیم `PSY-D10` خاموش است).
+- [x] [P7-T05](../../IMPLEMENTATION_ROADMAP.md#p7-t05--remove-short-lived-media-grants-from-reusable-article-html) **مجوز کوتاه‌عمر رسانه را از HTML قابل‌استفادهٔ مجدد مقاله خارج کن**
+  در محیط محلی تأیید شد. مسیر پخش برخط بر پایهٔ نیاز `GET /public/media/{id}/playback` (و `/v1/public/media/{id}/playback`) در `internal/media` با هدر اجباری `Cache-Control: private, no-store`، اعتبارسنجی Host و ارجاع به محتوای منتشرشده (`HasPublicMediaReference`) و جداسازی کلاس عمومی/خصوصی افزوده شد؛ قالب مقالهٔ `/blog/[slug].astro` و `blogBlocks` در `psychology-site` بدون فراخوانی `stream-url` در SSR و بدون جاوااسکریپت سمت کلاینت (`zeroClientJs`) نشانی پایدار `/v1/public/media/{id}/playback` و پیوند HTML بازگشتی برای بازیابی پخش قرار می‌دهند تا HTML مقاله هدر `public, max-age=0, s-maxage=3600, stale-while-revalidate=60` را حفظ کند، و قوانین بایپس Caddyfile نیز به‌روزرسانی شدند. عبور زمان از پنج دقیقهٔ اعتبار لینک، تمدید خودکار در بازپخش، رد مطب دوم، رد `course_private` و لغو پس از خارج‌کردن مقاله از انتشار روی بیلد SSR، آزمون واحد با ساعت کنترل‌شده و PostgreSQL زنده (`TestPublicMedia_LivePlaybackExpiryRefreshAndIsolation` در `make test-db`) آزموده شدند (فعال‌سازی کش عمومی HTML همچنان تابع تصمیم `PSY-D10` و تأیید محیط هدف در `P7-T06` است).
+- [P7-T06](../../IMPLEMENTATION_ROADMAP.md#p7-t06--qualify-deployment-providers-and-ingress) **استقرار، سرویس‌ها و ورودی محیط هدف را تأیید کن**
+  با دسترسی و تصمیم‌های مصوب، نقش‌ها، سرویس‌های بیرونی، دامنه، کش و شواهد آمادگی انتشار را در محیط هدف بررسی کن.
+
+### پیگیری محصول و محتوای واقعی
+
+- **تصاویر مطب هدف**. مالک پروژه تصاویر واقعی را تأمین می‌کند. ثبت تصاویر باید با دسترسی مجاز و در همان مطب انجام شود. گزارش پذیرش بصری فعلی از دادهٔ آزمایشی استفاده کرده است. [وضعیت و شواهد](PROGRESS.md#وضعیت-فعلی)
+- **رزرو آنلاین و تعرفهٔ انواع جلسه**. محدودهٔ فعلی رزرو حضوری است. تعریف کانال جلسه، تعرفه و معیار پذیرش به تصمیم جداگانهٔ محصول وابسته است. [تصمیم‌های محصول](DECISIONS.md)

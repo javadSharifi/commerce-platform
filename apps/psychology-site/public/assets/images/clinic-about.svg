@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 520" role="img" aria-label="تصویرسازی فضای گفتگوی آرام و امن کلینیک">
+  <defs>
+    <linearGradient id="ab-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#F1F4F6"/>
+      <stop offset="100%" stop-color="#DCE8ED"/>
+    </linearGradient>
+  </defs>
+  <rect width="640" height="520" rx="28" fill="url(#ab-bg)"/>
+  <circle cx="510" cy="120" r="88" fill="#0F768E" fill-opacity="0.12"/>
+  <circle cx="150" cy="145" r="64" fill="#8FF3CE" fill-opacity="0.32"/>
+  <!-- Framed minimalist landscape artwork on wall -->
+  <rect x="220" y="74" width="200" height="130" rx="16" fill="#FFFFFF" stroke="#BEC8CC" stroke-width="2"/>
+  <circle cx="372" cy="112" r="16" fill="#8FF3CE" fill-opacity="0.65"/>
+  <path d="M242 182l46-48 34 36 28-24 48 36H242Z" fill="#005C70" fill-opacity="0.24"/>
+  <path d="M242 182h156" stroke="#006C52" stroke-opacity="0.4" stroke-width="3" stroke-linecap="round"/>
+  <!-- Two dialogue armchairs -->
+  <rect x="118" y="295" width="150" height="118" rx="26" fill="#005C70"/>
+  <rect x="132" y="346" width="122" height="67" rx="18" fill="#0F768E"/>
+  <rect x="372" y="295" width="150" height="118" rx="26" fill="#006C52"/>
+  <rect x="386" y="346" width="122" height="67" rx="18" fill="#178568"/>
+  <!-- Center Table & Plant -->
+  <rect x="282" y="366" width="76" height="48" rx="14" fill="#FFFFFF" stroke="#BEC8CC" stroke-width="2"/>
+  <path d="M320 366v-44" stroke="#006C52" stroke-width="4" stroke-linecap="round"/>
+  <ellipse cx="308" cy="322" rx="16" ry="9" transform="rotate(-24 308 322)" fill="#006C52"/>
+  <ellipse cx="332" cy="316" rx="16" ry="9" transform="rotate(24 332 316)" fill="#005C70"/>
+  <line x1="76" y1="428" x2="564" y2="428" stroke="#005C70" stroke-opacity="0.18" stroke-width="4" stroke-linecap="round"/>
+</svg>

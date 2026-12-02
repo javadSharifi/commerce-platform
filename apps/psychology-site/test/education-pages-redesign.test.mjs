@@ -19,11 +19,13 @@ test('PSY-7.7.5: Education SSR filters published records by topic, uses each Hos
     }
     if (req.url === '/v1/public/workshops/invalid-id') {
       res.statusCode = 400;
-      return res.end(JSON.stringify({ code: 'INVALID_ID' }));
+      return res.end(JSON.stringify({ code: 'INVALID_ID', message: 'شناسه کارگاه نامعتبر است.' }));
     }
     const data = educationFixture(req.url, { empty: req.headers.host === hostB });
     res.statusCode = req.headers.host === errorHost ? 503 : data === undefined ? 404 : 200;
-    res.end(JSON.stringify(data ?? {}));
+    res.end(JSON.stringify(req.headers.host === errorHost
+      ? { code: 'INTERNAL_ERROR', message: 'دریافت کاتالوگ موقتاً ممکن نیست.' }
+      : data ?? { code: 'COURSE_NOT_FOUND', message: 'آموزش یافت نشد.' }));
   });
   await new Promise(resolve => api.listen(0, '127.0.0.1', resolve));
   const child = spawn(process.execPath, ['./dist/server/entry.mjs'], {
@@ -96,6 +98,16 @@ test('PSY-7.7.5: Education SSR filters published records by topic, uses each Hos
     assert.match(workshops.html, /ظرفیت تکمیل است/);
     assert.match(workshops.html, /href="\/courses"/);
     assert.doesNotMatch(workshops.html, /communication-skills/);
+
+    const workshopsNoMatch = await page('/workshops?topic=nonexistent');
+    assert.match(workshopsNoMatch.html, /آموزشی برای این موضوع پیدا نشد/);
+    assert.match(workshopsNoMatch.html, /href="\/workshops"/);
+
+    for (const result of [list, workshops]) {
+      assert.doesNotMatch(result.html, /href=["']#["']|role=["']tab["']/);
+      assert.match(result.html, /<nav aria-label="فیلتر موضوع آموزش"/);
+      assert.match(result.html, /<nav aria-label="نوع آموزش"/);
+    }
 
     const open = await page('/workshops/' + workshopId + '?sold_out=1');
     assert.equal(open.status, 200);

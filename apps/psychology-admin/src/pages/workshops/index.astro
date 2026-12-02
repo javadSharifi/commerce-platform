@@ -1,83 +1,44 @@
 ---
 import AdminLayout from '../../layouts/AdminLayout.astro';
+import type { AdminWorkshopItem, WorkshopStatus } from '@psychology/api-client';
+import {
+  createVerifiedAdminClient,
+  mapAdminUpstreamError,
+  PRIVATE_PAGE_NO_STORE,
+} from '../../lib/admin-context.js';
 
-// Fallback sample data for SSR/preview
-const fallbackWorkshops = [
-  {
-    id: 'f47ac10b-58cc-4372-a567-0e02b2c3d479',
-    title: 'کارگاه روان‌درمانی تحلیلی و تنظیم هیجان',
-    slug: 'analytic-psychotherapy-workshop',
-    instructor_name: 'دکتر مریم علوی',
-    starts_at: '2026-12-10T14:00:00Z',
-    ends_at: '2026-12-10T18:00:00Z',
-    capacity: 20,
-    confirmed_count: 14,
-    pending_count: 2,
-    price_rials: 5000000,
-    status: 'published',
-    created_at: '2026-11-20T10:00:00Z',
-  },
-  {
-    id: 'a12bc34d-58cc-4372-a567-0e02b2c3d480',
-    title: 'کارگاه مهارت‌های ارتباطی موثر در روابط زوجین (رایگان)',
-    slug: 'effective-communication-workshop',
-    instructor_name: 'دکتر مریم علوی',
-    starts_at: '2026-12-17T15:00:00Z',
-    ends_at: '2026-12-17T17:00:00Z',
-    capacity: 30,
-    confirmed_count: 30,
-    pending_count: 0,
-    price_rials: 0,
-    status: 'closed',
-    created_at: '2026-11-18T12:00:00Z',
-  },
-  {
-    id: 'b34cd56e-58cc-4372-a567-0e02b2c3d481',
-    title: 'دوره تربیت درمانگر کودک و نوجوان',
-    slug: 'child-therapist-training',
-    instructor_name: 'دکتر مریم علوی',
-    starts_at: '2027-01-05T09:00:00Z',
-    ends_at: '2027-01-05T17:00:00Z',
-    capacity: 15,
-    confirmed_count: 0,
-    pending_count: 0,
-    price_rials: 15000000,
-    status: 'draft',
-    created_at: '2026-11-21T08:00:00Z',
-  },
-];
+Astro.response.headers.set('Cache-Control', PRIVATE_PAGE_NO_STORE);
 
-let workshops = fallbackWorkshops;
+const VALID_FILTERS = new Set<WorkshopStatus>(['published', 'draft', 'closed', 'cancelled']);
+const rawFilter = Astro.url.searchParams.get('status') || 'all';
+const currentFilter: 'all' | WorkshopStatus = VALID_FILTERS.has(rawFilter as WorkshopStatus)
+  ? (rawFilter as WorkshopStatus)
+  : 'all';
 
-const apiBase = import.meta.env.INTERNAL_API_URL || import.meta.env.PUBLIC_API_URL || 'http://localhost:8080';
-const sessionToken = Astro.cookies.get('session_token')?.value;
-const host = Astro.request.headers.get('host') || 'localhost:3001';
+const client = createVerifiedAdminClient(Astro.request, Astro.locals);
+let workshops: AdminWorkshopItem[] = [];
+let loadError: { status: number; message: string } | null = null;
 
-if (sessionToken) {
+if (!client) {
+  loadError = { status: 401, message: 'نشست کاربری یا مطب فعال معتبر یافت نشد.' };
+} else {
   try {
-    const res = await fetch(`${apiBase}/v1/admin/workshops`, {
-      headers: {
-        Host: host,
-        Cookie: `session_token=${sessionToken}`,
-      },
-      signal: AbortSignal.timeout(1500),
-    });
-    if (res.ok) {
-      const data = await res.json();
-      if (Array.isArray(data)) {
-        workshops = data;
-      }
+    const statusParam = currentFilter === 'all' ? undefined : currentFilter;
+    const data = await client.listAdminWorkshops(statusParam);
+    if (!Array.isArray(data)) {
+      loadError = { status: 502, message: 'پاسخ سرویس کارگاه‌ها نامعتبر است.' };
+    } else {
+      workshops = data;
     }
-  } catch {
-    // Keep fallback
+  } catch (err: unknown) {
+    const mapped = mapAdminUpstreamError(err);
+    loadError = { status: mapped.status, message: mapped.message };
   }
 }
 
-const url = new URL(Astro.request.url);
-const currentFilter = url.searchParams.get('status') || 'all';
-
-if (currentFilter !== 'all') {
-  workshops = workshops.filter(w => w.status === currentFilter);
+if (loadError) {
+  Astro.response.status = loadError.status;
+  Astro.response.headers.set('Cache-Control', PRIVATE_PAGE_NO_STORE);
 }
 
 function formatDateTehran(dateStr: string) {
@@ -163,59 +124,75 @@ function getStatusBadge(st: string) {
     </a>
   </div>
 
-  <!-- Workshops Table -->
-  <div class="card bg-base-100 border border-base-200 rounded-box shadow-xs overflow-x-auto">
-    <table class="table table-zebra w-full text-start">
-      <thead>
-        <tr class="bg-base-200/50 text-base-content/70 text-xs">
-          <th>عنوان کارگاه</th>
-          <th>مدرس</th>
-          <th>زمان شروع</th>
-          <th>شهریه</th>
-          <th>ظرفیت و ثبت‌نام‌ها</th>
-          <th>وضعیت</th>
-          <th class="text-end">عملیات</th>
-        </tr>
-      </thead>
-      <tbody>
-        {workshops.map((ws) => {
-          const badge = getStatusBadge(ws.status);
-          const activeTotal = ws.confirmed_count + ws.pending_count;
-          const pct = ws.capacity > 0 ? Math.round((activeTotal / ws.capacity) * 100) : 0;
-          return (
-            <tr class="hover">
-              <td class="font-bold text-base-content">
-                <a href={`/workshops/${ws.id}`} class="hover:text-primary transition-colors">
-                  {ws.title}
-                </a>
-              </td>
-              <td class="text-base-content/80 text-sm">{ws.instructor_name}</td>
-              <td class="text-base-content/70 text-xs">{formatDateTehran(ws.starts_at)}</td>
-              <td class="text-primary font-bold text-sm">{formatPriceToman(ws.price_rials)}</td>
-              <td>
-                <div class="flex flex-col gap-0.5">
-                  <span class="text-xs text-base-content/90 font-medium">
-                    {activeTotal} از {ws.capacity} صندلی ({pct}٪)
+  {loadError ? (
+    <div id="workshops-unavailable" role="alert" class="alert alert-error shadow-xs text-sm">
+      <span>{loadError.message}</span>
+    </div>
+  ) : workshops.length === 0 ? (
+    <div id="workshops-empty" class="card bg-base-100 border border-base-200 rounded-box p-8 text-center shadow-xs">
+      <p class="text-sm text-base-content/70 mb-3">
+        کارگاهی برای این مطب با فیلتر انتخاب‌شده یافت نشد.
+      </p>
+      <div>
+        <a href="/workshops/new" class="btn btn-primary btn-sm font-medium">
+          + تعریف اولین کارگاه
+        </a>
+      </div>
+    </div>
+  ) : (
+    <div class="card bg-base-100 border border-base-200 rounded-box shadow-xs overflow-x-auto">
+      <table class="table table-zebra w-full text-start">
+        <thead>
+          <tr class="bg-base-200/50 text-base-content/70 text-xs">
+            <th>عنوان کارگاه</th>
+            <th>مدرس</th>
+            <th>زمان شروع</th>
+            <th>شهریه</th>
+            <th>ظرفیت و ثبت‌نام‌ها</th>
+            <th>وضعیت</th>
+            <th class="text-end">عملیات</th>
+          </tr>
+        </thead>
+        <tbody>
+          {workshops.map((ws) => {
+            const badge = getStatusBadge(ws.status);
+            const activeTotal = ws.confirmed_count + ws.pending_count;
+            const pct = ws.capacity > 0 ? Math.round((activeTotal / ws.capacity) * 100) : 0;
+            return (
+              <tr class="hover">
+                <td class="font-bold text-base-content">
+                  <a href={`/workshops/${ws.id}`} class="hover:text-primary transition-colors">
+                    {ws.title}
+                  </a>
+                </td>
+                <td class="text-base-content/80 text-sm">{ws.instructor_name}</td>
+                <td class="text-base-content/70 text-xs">{formatDateTehran(ws.starts_at)}</td>
+                <td class="text-primary font-bold text-sm">{formatPriceToman(ws.price_rials)}</td>
+                <td>
+                  <div class="flex flex-col gap-0.5">
+                    <span class="text-xs text-base-content/90 font-medium">
+                      {activeTotal} از {ws.capacity} صندلی ({pct}٪)
+                    </span>
+                    <span class="text-[11px] text-base-content/60">
+                      ({ws.confirmed_count} قطعی، {ws.pending_count} در انتظار)
+                    </span>
+                  </div>
+                </td>
+                <td>
+                  <span class={`badge ${badge.badgeClass} badge-sm font-medium`}>
+                    {badge.text}
                   </span>
-                  <span class="text-[11px] text-base-content/60">
-                    ({ws.confirmed_count} قطعی، {ws.pending_count} در انتظار)
-                  </span>
-                </div>
-              </td>
-              <td>
-                <span class={`badge ${badge.badgeClass} badge-sm font-medium`}>
-                  {badge.text}
-                </span>
-              </td>
-              <td class="text-end">
-                <a href={`/workshops/${ws.id}`} class="btn btn-ghost btn-xs text-primary font-medium">
-                  مدیریت و شرکت‌کنندگان ←
-                </a>
-              </td>
-            </tr>
-          );
-        })}
-      </tbody>
-    </table>
-  </div>
+                </td>
+                <td class="text-end">
+                  <a href={`/workshops/${ws.id}`} class="btn btn-ghost btn-xs text-primary font-medium">
+                    مدیریت و شرکت‌کنندگان ←
+                  </a>
+                </td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    </div>
+  )}
 </AdminLayout>

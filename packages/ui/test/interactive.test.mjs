@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert';
+import { execFileSync } from 'node:child_process';
 import React from 'react';
 import { renderToString } from 'react-dom/server';
+import { parseDateTime } from '@internationalized/date';
 import {
   Modal,
   Select,
@@ -54,6 +56,82 @@ test('Date Utils - ISO and Persian conversions', () => {
   assert.ok(todayP);
   assert.strictEqual(todayP.calendar.identifier, 'persian');
   assert.ok(todayP.year >= 1400);
+});
+
+for (const timeZone of ['UTC', 'Asia/Tehran', 'America/Los_Angeles']) {
+  test(`Date Utils & PersianDatePicker - calendar dates, Tehran timestamps, and Jalali round-trip in ${timeZone}`, () => {
+    const ui = new URL('../dist/index.js', import.meta.url).href;
+    const output = execFileSync(process.execPath, ['--input-type=module', '--eval', `
+      import React from 'react';
+      import { renderToString } from 'react-dom/server';
+      import { CalendarDate, createCalendar } from '@internationalized/date';
+      import { PersianDatePicker, formatPersianDate, toPersianCalendarDate, toISODateString }
+        from ${JSON.stringify(ui)};
+
+      const dates = ['2025-03-20', '2025-03-21'];
+      const timestamp = '2025-03-20T21:00:00Z';
+      const persianDates = dates.map(toPersianCalendarDate);
+      const constructedPersian = [
+        new CalendarDate(createCalendar('persian'), 1403, 12, 30),
+        new CalendarDate(createCalendar('persian'), 1404, 1, 1),
+      ];
+      const pickerOutputs = [...dates, timestamp].map((val) => {
+        const html = renderToString(React.createElement(PersianDatePicker, {
+          name: 'visit_date',
+          label: 'تاریخ مراجعه',
+          value: val,
+        }));
+        const hidden = html.match(/type="date"[^>]*value="([^"]*)"/)?.[1] ?? '';
+        const segments = [...html.matchAll(/role="spinbutton"[^>]*aria-valuetext="([^"]*)"/g)].map(m => m[1]);
+        return { hidden, segments };
+      });
+      const instants = [
+        timestamp,
+        '2025-03-21T01:00:00+04:00',
+        '2025-03-20T17:30:00-03:30',
+        new Date(timestamp),
+      ];
+      console.log(JSON.stringify({
+        civilLabels: dates.map(date => formatPersianDate(date)),
+        calendarLabels: persianDates.map(date => formatPersianDate(date)),
+        isoDates: persianDates.map(toISODateString),
+        constructedIsoDates: constructedPersian.map(toISODateString),
+        pickerOutputs,
+        timestampLabels: instants.map(value => formatPersianDate(value)),
+        timestampDay: toISODateString(toPersianCalendarDate(new Date(timestamp))),
+      }));
+    `], { env: { ...process.env, TZ: timeZone }, encoding: 'utf8' });
+
+    assert.deepStrictEqual(JSON.parse(output), {
+      civilLabels: ['۳۰ اسفند ۱۴۰۳', '۱ فروردین ۱۴۰۴'],
+      calendarLabels: ['۳۰ اسفند ۱۴۰۳', '۱ فروردین ۱۴۰۴'],
+      isoDates: ['2025-03-20', '2025-03-21'],
+      constructedIsoDates: ['2025-03-20', '2025-03-21'],
+      pickerOutputs: [
+        { hidden: '2025-03-20', segments: ['۱۴۰۳', '۱۲ – اسفند', '۳۰'] },
+        { hidden: '2025-03-21', segments: ['۱۴۰۴', '۱ – فروردین', '۱'] },
+        { hidden: '2025-03-20', segments: ['۱۴۰۳', '۱۲ – اسفند', '۳۰'] },
+      ],
+      timestampLabels: ['۱ فروردین ۱۴۰۴', '۱ فروردین ۱۴۰۴', '۱ فروردین ۱۴۰۴', '۱ فروردین ۱۴۰۴'],
+      timestampDay: '2025-03-21',
+    });
+  });
+}
+
+test('Date Utils - a date field keeps the written ISO day', () => {
+  assert.strictEqual(toISODateString(parseISODate('2025-03-20T21:00:00Z')), '2025-03-20');
+  assert.strictEqual(toISODateString(parseDateTime('2025-03-20T21:00:00')), '2025-03-20');
+});
+
+test('Date Utils - rejects impossible dates and malformed tails', () => {
+  for (const invalid of ['2025-02-29', '2025-03-20junk', '2025-03-20T25:00:00Z']) {
+    assert.strictEqual(parseISODate(invalid), null, invalid);
+    assert.strictEqual(toPersianCalendarDate(invalid), null, invalid);
+    assert.strictEqual(formatPersianDate(invalid), '', invalid);
+  }
+  const invalidDate = new Date(NaN);
+  assert.strictEqual(toPersianCalendarDate(invalidDate), null);
+  assert.strictEqual(formatPersianDate(invalidDate), '');
 });
 
 test('Enhanced Primitives - Button loading state and Alert with title', () => {
@@ -192,4 +270,88 @@ test('Interactive SSR - PersianDatePicker renders Jalali calendar and standard I
   // Hidden standard ISO date input for form submission & API compatibility
   assert.match(html, /type="date"/);
   assert.match(html, /value="2026-11-21"/);
+});
+
+function extractDescribedByIds(html, pattern) {
+  const match = html.match(pattern);
+  assert.ok(match, `Expected element matching ${pattern}`);
+  const descMatch = match[0].match(/aria-describedby="([^"]+)"/);
+  assert.ok(descMatch, `Expected aria-describedby on ${match[0]}`);
+  return descMatch[1].trim().split(/\s+/);
+}
+
+test('P6-T03: Select associates description and errorMessage via aria-describedby and sets invalid state', () => {
+  const invalidHtml = renderToString(
+    React.createElement(Select, {
+      name: 'session_kind',
+      label: 'نوع جلسه',
+      description: 'فقط جلسات حضوری فعال است',
+      errorMessage: 'لطفاً نوع جلسه را انتخاب کنید',
+      options: [{ id: 'in_person', label: 'حضوری' }],
+    })
+  );
+
+  const ids = extractDescribedByIds(invalidHtml, /<button[^>]*aria-haspopup="listbox"[^>]*>/);
+  assert.ok(ids.length >= 2, 'Select button must reference both description and errorMessage IDs');
+
+  const hasDescriptionId = ids.some((id) =>
+    new RegExp(`<span[^>]*id="${id}"[^>]*>فقط جلسات حضوری فعال است</span>`).test(invalidHtml)
+  );
+  const hasErrorId = ids.some((id) =>
+    new RegExp(`<span[^>]*id="${id}"[^>]*>لطفاً نوع جلسه را انتخاب کنید</span>`).test(invalidHtml)
+  );
+  assert.ok(hasDescriptionId, 'Select description must own a referenced id in aria-describedby');
+  assert.ok(hasErrorId, 'Select errorMessage must own a referenced id in aria-describedby');
+  assert.match(invalidHtml, /data-invalid="true"/, 'Select root must mark data-invalid="true" when errorMessage is present');
+  assert.match(invalidHtml, /<button[^>]*border-error[^>]*aria-haspopup="listbox"/, 'Select trigger must style invalid state');
+
+  const validHtml = renderToString(
+    React.createElement(Select, {
+      name: 'session_kind',
+      label: 'نوع جلسه',
+      description: 'فقط جلسات حضوری فعال است',
+      options: [{ id: 'in_person', label: 'حضوری' }],
+    })
+  );
+  assert.doesNotMatch(validHtml, /data-invalid="true"/);
+  assert.doesNotMatch(validHtml, /react-aria-FieldError/);
+});
+
+test('P6-T03: PersianDatePicker associates description and errorMessage via aria-describedby and sets invalid state', () => {
+  const invalidHtml = renderToString(
+    React.createElement(PersianDatePicker, {
+      name: 'visit_date',
+      label: 'تاریخ مراجعه',
+      description: 'تقویم شمسی کلینیک',
+      errorMessage: 'تاریخ انتخاب‌شده در گذشته است',
+      defaultValue: '2026-11-21',
+    })
+  );
+
+  const groupIds = extractDescribedByIds(invalidHtml, /<div[^>]*role="group"[^>]*>/);
+  assert.ok(groupIds.length >= 2, 'DatePicker group must reference both description and errorMessage IDs');
+
+  const hasDescriptionId = groupIds.some((id) =>
+    new RegExp(`<span[^>]*id="${id}"[^>]*>تقویم شمسی کلینیک</span>`).test(invalidHtml)
+  );
+  const hasErrorId = groupIds.some((id) =>
+    new RegExp(`<span[^>]*id="${id}"[^>]*>تاریخ انتخاب‌شده در گذشته است</span>`).test(invalidHtml)
+  );
+  assert.ok(hasDescriptionId, 'DatePicker description must own a referenced id in aria-describedby');
+  assert.ok(hasErrorId, 'DatePicker errorMessage must own a referenced id in aria-describedby');
+  assert.match(invalidHtml, /data-invalid="true"/, 'DatePicker root must mark data-invalid="true"');
+  assert.match(invalidHtml, /role="spinbutton"[^>]*aria-invalid="true"/, 'DatePicker segments must announce aria-invalid="true"');
+  assert.match(invalidHtml, /<div[^>]*role="group"[^>]*class="[^"]*border-error/, 'DatePicker group must style invalid state');
+
+  const validHtml = renderToString(
+    React.createElement(PersianDatePicker, {
+      name: 'visit_date',
+      label: 'تاریخ مراجعه',
+      description: 'تقویم شمسی کلینیک',
+      defaultValue: '2026-11-21',
+    })
+  );
+  assert.doesNotMatch(validHtml, /data-invalid="true"/);
+  assert.doesNotMatch(validHtml, /aria-invalid="true"/);
+  assert.doesNotMatch(validHtml, /react-aria-FieldError/);
 });

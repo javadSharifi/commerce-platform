@@ -48,6 +48,7 @@ test('PSY-5.16: Connect panel settings to active clinic and verified primary dom
   };
 
   const receivedRequests = [];
+  let denyAppearance = false;
 
   const mockServer = http.createServer((req, res) => {
     const url = new URL(req.url, `http://${req.headers.host}`);
@@ -144,6 +145,11 @@ test('PSY-5.16: Connect panel settings to active clinic and verified primary dom
 
       // 3. Appearance endpoint
       if (pathname === '/v1/admin/site/appearance') {
+        if (denyAppearance) {
+          res.writeHead(403, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ code: 'FORBIDDEN', message: 'شناسه کاربری شما مجاز به مدیریت ظاهر سایت نیست.' }));
+          return;
+        }
         const activeTenantId = tenantIdHeader || tenantA.id;
         const currentTenant = activeTenantId === tenantB.id ? tenantB : tenantA;
 
@@ -355,6 +361,41 @@ test('PSY-5.16: Connect panel settings to active clinic and verified primary dom
     assert.strictEqual(updatedAppearanceB.palette_id, appearancePayloadB.palette_id);
     assert.strictEqual(tenantB.settings.template_id, appearancePayloadB.template_id);
     assert.strictEqual(tenantB.settings.palette_id, appearancePayloadB.palette_id);
+
+    // -------------------------------------------------------------
+    // Test 8: Tampered tenant_id cookie on PUT must resolve verified Clinic A, not tampered tenant
+    // -------------------------------------------------------------
+    const resPutTampered = await fetch(`http://127.0.0.1:${adminPort}/api/admin/site`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: 'session_token=valid-session-token; tenant_id=99999999-9999-9999-9999-999999999999',
+      },
+      body: JSON.stringify({ ...tenantA.settings, title: 'به‌روزرسانی آسا پس از دستکاری کوکی' }),
+    });
+    assert.strictEqual(resPutTampered.status, 200);
+    const lastPut = receivedRequests.findLast((r) => r.method === 'PUT' && r.pathname === '/v1/admin/site');
+    assert.strictEqual(lastPut.headers['x-tenant-id'], tenantA.id, 'Must forward verified membership tenant ID, never tampered cookie');
+
+    // -------------------------------------------------------------
+    // Test 9: Denied appearance access disables appearance controls (no optimistic publish)
+    // -------------------------------------------------------------
+    denyAppearance = true;
+    const resDeniedAppPage = await fetch(`http://127.0.0.1:${adminPort}/settings`, {
+      headers: { Cookie: 'session_token=valid-session-token' },
+    });
+    assert.strictEqual(resDeniedAppPage.status, 200);
+    const htmlDenied = await resDeniedAppPage.text();
+    assert.match(htmlDenied, /id="appearance-denied"/);
+    assert.match(htmlDenied, /id="appearance-fieldset"[^>]*disabled/);
+    assert.match(htmlDenied, /id="save-appearance-btn"[^>]*disabled/);
+    const resDeniedAppPut = await fetch(`http://127.0.0.1:${adminPort}/api/admin/appearance`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: 'session_token=valid-session-token' },
+      body: JSON.stringify(appearancePayloadB),
+    });
+    assert.strictEqual(resDeniedAppPut.status, 403);
+    denyAppearance = false;
   } finally {
     child.kill('SIGTERM');
     await new Promise((resolve) => mockServer.close(resolve));

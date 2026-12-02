@@ -164,6 +164,7 @@ type UpdateLessonInput struct {
 
 type AdminCourseService struct {
 	catalogStore   *db.Store
+	tx             pgx.Tx
 	queries        Querier
 	mediaValidator MediaAssetValidator
 	nowFunc        func() time.Time
@@ -177,15 +178,30 @@ func NewAdminCourseService(q Querier, mv MediaAssetValidator) *AdminCourseServic
 	}
 }
 
+func NewAdminCourseServiceWithStore(store *db.Store) *AdminCourseService {
+	return &AdminCourseService{catalogStore: store, nowFunc: time.Now}
+}
+
+func withAdminCourseTx[T any](ctx context.Context, s *AdminCourseService, tenantID uuid.UUID,
+	run func(*AdminCourseService) (T, error)) (T, error) {
+	return education.WriteCatalog(ctx, s.catalogStore, tenantID, func(tx pgx.Tx) (T, error) {
+		bound := *s
+		bound.catalogStore, bound.tx, bound.queries = nil, tx, coursesdb.New(tx)
+		return run(&bound)
+	})
+}
+
 func (s *AdminCourseService) SetNowFunc(f func() time.Time) {
 	s.nowFunc = f
 }
 
 func (s *AdminCourseService) ListCourses(ctx context.Context, tenantID uuid.UUID, statusFilter string) ([]AdminCourseItem, error) {
-	return db.ReadTenant(ctx, s.catalogStore, tenantID, s.queries,
-		func(tx pgx.Tx) Querier { return coursesdb.New(tx) },
-		func(q Querier) ([]AdminCourseItem, error) { return s.listCourses(ctx, q, tenantID, statusFilter) },
-	)
+	if s.catalogStore != nil {
+		return withAdminCourseTx(ctx, s, tenantID, func(bound *AdminCourseService) ([]AdminCourseItem, error) {
+			return bound.ListCourses(ctx, tenantID, statusFilter)
+		})
+	}
+	return s.listCourses(ctx, s.queries, tenantID, statusFilter)
 }
 
 func (s *AdminCourseService) listCourses(ctx context.Context, q Querier, tenantID uuid.UUID, statusFilter string) ([]AdminCourseItem, error) {
@@ -235,10 +251,12 @@ func (s *AdminCourseService) listCourses(ctx context.Context, q Querier, tenantI
 }
 
 func (s *AdminCourseService) GetCourse(ctx context.Context, tenantID, courseID uuid.UUID) (*AdminCourseItem, error) {
-	return db.ReadTenant(ctx, s.catalogStore, tenantID, s.queries,
-		func(tx pgx.Tx) Querier { return coursesdb.New(tx) },
-		func(q Querier) (*AdminCourseItem, error) { return s.getCourse(ctx, q, tenantID, courseID) },
-	)
+	if s.catalogStore != nil {
+		return withAdminCourseTx(ctx, s, tenantID, func(bound *AdminCourseService) (*AdminCourseItem, error) {
+			return bound.GetCourse(ctx, tenantID, courseID)
+		})
+	}
+	return s.getCourse(ctx, s.queries, tenantID, courseID)
 }
 
 func (s *AdminCourseService) getCourse(ctx context.Context, q Querier, tenantID, courseID uuid.UUID) (*AdminCourseItem, error) {
@@ -431,7 +449,7 @@ func (s *AdminCourseService) updateCourse(ctx context.Context, q Querier, tx pgx
 	}
 
 	if tx != nil && c.Status == "published" {
-		paths := []string{"/", "/courses", "/courses/" + url.PathEscape(c.Slug)}
+		paths := []string{"/", "/courses", "/courses/" + url.PathEscape(c.Slug), "/sitemap.xml"}
 		if existing.Slug != c.Slug {
 			paths = append(paths, "/courses/"+url.PathEscape(existing.Slug))
 		}
@@ -442,18 +460,62 @@ func (s *AdminCourseService) updateCourse(ctx context.Context, q Querier, tx pgx
 	return s.getCourse(ctx, q, tenantID, courseID)
 }
 
+func (s *AdminCourseService) lockCourse(ctx context.Context, tenantID, courseID uuid.UUID) (coursesdb.Course, error) {
+	var course coursesdb.Course
+	var err error
+	if s.tx != nil {
+		course, err = s.queries.GetCourseByIDForUpdate(ctx, coursesdb.GetCourseByIDForUpdateParams{
+			TenantID: toPgUUID(tenantID), ID: toPgUUID(courseID),
+		})
+	} else {
+		course, err = s.queries.GetCourseByID(ctx, coursesdb.GetCourseByIDParams{
+			TenantID: toPgUUID(tenantID), ID: toPgUUID(courseID),
+		})
+	}
+	if errors.Is(err, pgx.ErrNoRows) {
+		return coursesdb.Course{}, ErrCourseNotFound
+	}
+	return course, err
+}
+
+func (s *AdminCourseService) invalidateCourse(ctx context.Context, tenantID uuid.UUID, slug string, visible bool) error {
+	if s.tx == nil || !visible {
+		return nil
+	}
+	return education.InvalidateCatalog(ctx, s.tx, tenantID, "/", "/courses", "/courses/"+url.PathEscape(slug), "/sitemap.xml")
+}
+
 func (s *AdminCourseService) DeleteCourse(ctx context.Context, tenantID, courseID uuid.UUID) error {
-	return s.queries.SoftDeleteCourse(ctx, coursesdb.SoftDeleteCourseParams{
-		TenantID: toPgUUID(tenantID),
-		ID:       toPgUUID(courseID),
-	})
+	if s.catalogStore != nil {
+		_, err := withAdminCourseTx(ctx, s, tenantID, func(bound *AdminCourseService) (struct{}, error) {
+			return struct{}{}, bound.DeleteCourse(ctx, tenantID, courseID)
+		})
+		return err
+	}
+	var course coursesdb.Course
+	if s.tx != nil {
+		var err error
+		course, err = s.lockCourse(ctx, tenantID, courseID)
+		if errors.Is(err, ErrCourseNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
+	if err := s.queries.SoftDeleteCourse(ctx, coursesdb.SoftDeleteCourseParams{TenantID: toPgUUID(tenantID), ID: toPgUUID(courseID)}); err != nil {
+		return err
+	}
+	return s.invalidateCourse(ctx, tenantID, course.Slug, course.Status == "published")
 }
 
 func (s *AdminCourseService) PublishCourse(ctx context.Context, tenantID, courseID uuid.UUID) (*AdminCourseItem, error) {
-	existing, err := s.queries.GetCourseByID(ctx, coursesdb.GetCourseByIDParams{
-		TenantID: toPgUUID(tenantID),
-		ID:       toPgUUID(courseID),
-	})
+	if s.catalogStore != nil {
+		return withAdminCourseTx(ctx, s, tenantID, func(bound *AdminCourseService) (*AdminCourseItem, error) {
+			return bound.PublishCourse(ctx, tenantID, courseID)
+		})
+	}
+	existing, err := s.lockCourse(ctx, tenantID, courseID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrCourseNotFound
@@ -498,14 +560,19 @@ func (s *AdminCourseService) PublishCourse(ctx context.Context, tenantID, course
 		return nil, fmt.Errorf("publish course: %w", err)
 	}
 
+	if err := s.invalidateCourse(ctx, tenantID, c.Slug, true); err != nil {
+		return nil, err
+	}
 	return s.GetCourse(ctx, tenantID, fromPgUUID(c.ID))
 }
 
 func (s *AdminCourseService) ArchiveCourse(ctx context.Context, tenantID, courseID uuid.UUID) (*AdminCourseItem, error) {
-	existing, err := s.queries.GetCourseByID(ctx, coursesdb.GetCourseByIDParams{
-		TenantID: toPgUUID(tenantID),
-		ID:       toPgUUID(courseID),
-	})
+	if s.catalogStore != nil {
+		return withAdminCourseTx(ctx, s, tenantID, func(bound *AdminCourseService) (*AdminCourseItem, error) {
+			return bound.ArchiveCourse(ctx, tenantID, courseID)
+		})
+	}
+	existing, err := s.lockCourse(ctx, tenantID, courseID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrCourseNotFound
@@ -529,10 +596,18 @@ func (s *AdminCourseService) ArchiveCourse(ctx context.Context, tenantID, course
 		return nil, fmt.Errorf("archive course: %w", err)
 	}
 
+	if err := s.invalidateCourse(ctx, tenantID, c.Slug, existing.Status == "published"); err != nil {
+		return nil, err
+	}
 	return s.GetCourse(ctx, tenantID, fromPgUUID(c.ID))
 }
 
 func (s *AdminCourseService) ListLessons(ctx context.Context, tenantID, courseID uuid.UUID) ([]AdminLessonItem, error) {
+	if s.catalogStore != nil {
+		return withAdminCourseTx(ctx, s, tenantID, func(bound *AdminCourseService) ([]AdminLessonItem, error) {
+			return bound.ListLessons(ctx, tenantID, courseID)
+		})
+	}
 	lessons, err := s.queries.ListCourseLessons(ctx, coursesdb.ListCourseLessonsParams{
 		TenantID: toPgUUID(tenantID),
 		CourseID: toPgUUID(courseID),
@@ -561,6 +636,11 @@ func (s *AdminCourseService) ListLessons(ctx context.Context, tenantID, courseID
 }
 
 func (s *AdminCourseService) GetLesson(ctx context.Context, tenantID, courseID, lessonID uuid.UUID) (*AdminLessonItem, error) {
+	if s.catalogStore != nil {
+		return withAdminCourseTx(ctx, s, tenantID, func(bound *AdminCourseService) (*AdminLessonItem, error) {
+			return bound.GetLesson(ctx, tenantID, courseID, lessonID)
+		})
+	}
 	l, err := s.queries.GetCourseLessonByID(ctx, coursesdb.GetCourseLessonByIDParams{
 		TenantID: toPgUUID(tenantID),
 		CourseID: toPgUUID(courseID),
@@ -588,34 +668,51 @@ func (s *AdminCourseService) GetLesson(ctx context.Context, tenantID, courseID, 
 	}, nil
 }
 
-func (s *AdminCourseService) CreateLesson(ctx context.Context, tenantID, courseID uuid.UUID, in CreateLessonInput) (*AdminLessonItem, error) {
-	// Verify course exists
-	_, err := s.queries.GetCourseByID(ctx, coursesdb.GetCourseByIDParams{
-		TenantID: toPgUUID(tenantID),
-		ID:       toPgUUID(courseID),
-	})
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, ErrCourseNotFound
+func (s *AdminCourseService) validateLessonMedia(ctx context.Context, tenantID, mediaID uuid.UUID) error {
+	var info MediaAssetInfo
+	if s.tx != nil {
+		asset, err := media.ReadAssetMetadata(ctx, s.tx, tenantID, mediaID)
+		if errors.Is(err, media.ErrMediaNotFound) {
+			return ErrMediaCrossTenantForbidden
 		}
+		if err != nil {
+			return err
+		}
+		info = MediaAssetInfo(asset)
+	} else if s.mediaValidator != nil {
+		asset, err := s.mediaValidator.GetMediaAsset(ctx, tenantID, mediaID)
+		if err != nil {
+			return err
+		}
+		info = *asset
+	} else {
+		return nil
+	}
+	if info.TenantID != tenantID {
+		return ErrMediaCrossTenantForbidden
+	}
+	if info.AccessClass != "course_private" {
+		return ErrDisallowedMediaAccessClass
+	}
+	if info.ValidationStatus != "verified" {
+		return ErrMediaNotVerified
+	}
+	return nil
+}
+
+func (s *AdminCourseService) CreateLesson(ctx context.Context, tenantID, courseID uuid.UUID, in CreateLessonInput) (*AdminLessonItem, error) {
+	if s.catalogStore != nil {
+		return withAdminCourseTx(ctx, s, tenantID, func(bound *AdminCourseService) (*AdminLessonItem, error) {
+			return bound.CreateLesson(ctx, tenantID, courseID, in)
+		})
+	}
+	course, err := s.lockCourse(ctx, tenantID, courseID)
+	if err != nil {
 		return nil, err
 	}
 
-	// Validate Media Asset separation & access class
-	if s.mediaValidator != nil {
-		media, err := s.mediaValidator.GetMediaAsset(ctx, tenantID, in.MediaAssetID)
-		if err != nil {
-			return nil, err
-		}
-		if media.TenantID != tenantID {
-			return nil, ErrMediaCrossTenantForbidden
-		}
-		if media.AccessClass != "course_private" {
-			return nil, ErrDisallowedMediaAccessClass
-		}
-		if media.ValidationStatus != "verified" {
-			return nil, ErrMediaNotVerified
-		}
+	if err := s.validateLessonMedia(ctx, tenantID, in.MediaAssetID); err != nil {
+		return nil, err
 	}
 
 	order := in.DisplayOrder
@@ -637,6 +734,10 @@ func (s *AdminCourseService) CreateLesson(ctx context.Context, tenantID, courseI
 		return nil, fmt.Errorf("create course lesson: %w", err)
 	}
 
+	if err := s.invalidateCourse(ctx, tenantID, course.Slug, course.Status == "published"); err != nil {
+		return nil, err
+	}
+
 	return &AdminLessonItem{
 		ID:              fromPgUUID(l.ID),
 		TenantID:        fromPgUUID(l.TenantID),
@@ -653,20 +754,29 @@ func (s *AdminCourseService) CreateLesson(ctx context.Context, tenantID, courseI
 }
 
 func (s *AdminCourseService) UpdateLesson(ctx context.Context, tenantID, courseID, lessonID uuid.UUID, in UpdateLessonInput) (*AdminLessonItem, error) {
-	// Validate Media Asset if changing
-	if s.mediaValidator != nil && in.MediaAssetID != uuid.Nil {
-		media, err := s.mediaValidator.GetMediaAsset(ctx, tenantID, in.MediaAssetID)
+	if s.catalogStore != nil {
+		return withAdminCourseTx(ctx, s, tenantID, func(bound *AdminCourseService) (*AdminLessonItem, error) {
+			return bound.UpdateLesson(ctx, tenantID, courseID, lessonID, in)
+		})
+	}
+	var course coursesdb.Course
+	if s.tx != nil {
+		var err error
+		course, err = s.lockCourse(ctx, tenantID, courseID)
 		if err != nil {
 			return nil, err
 		}
-		if media.TenantID != tenantID {
-			return nil, ErrMediaCrossTenantForbidden
+		if in.MediaAssetID == uuid.Nil {
+			lesson, err := s.GetLesson(ctx, tenantID, courseID, lessonID)
+			if err != nil {
+				return nil, err
+			}
+			in.MediaAssetID = lesson.MediaAssetID
 		}
-		if media.AccessClass != "course_private" {
-			return nil, ErrDisallowedMediaAccessClass
-		}
-		if media.ValidationStatus != "verified" {
-			return nil, ErrMediaNotVerified
+	}
+	if in.MediaAssetID != uuid.Nil {
+		if err := s.validateLessonMedia(ctx, tenantID, in.MediaAssetID); err != nil {
+			return nil, err
 		}
 	}
 
@@ -688,6 +798,10 @@ func (s *AdminCourseService) UpdateLesson(ctx context.Context, tenantID, courseI
 		return nil, fmt.Errorf("update course lesson: %w", err)
 	}
 
+	if err := s.invalidateCourse(ctx, tenantID, course.Slug, course.Status == "published"); err != nil {
+		return nil, err
+	}
+
 	return &AdminLessonItem{
 		ID:              fromPgUUID(l.ID),
 		TenantID:        fromPgUUID(l.TenantID),
@@ -704,14 +818,35 @@ func (s *AdminCourseService) UpdateLesson(ctx context.Context, tenantID, courseI
 }
 
 func (s *AdminCourseService) DeleteLesson(ctx context.Context, tenantID, courseID, lessonID uuid.UUID) error {
-	return s.queries.SoftDeleteCourseLesson(ctx, coursesdb.SoftDeleteCourseLessonParams{
-		TenantID: toPgUUID(tenantID),
-		CourseID: toPgUUID(courseID),
-		ID:       toPgUUID(lessonID),
-	})
+	if s.catalogStore != nil {
+		_, err := withAdminCourseTx(ctx, s, tenantID, func(bound *AdminCourseService) (struct{}, error) {
+			return struct{}{}, bound.DeleteLesson(ctx, tenantID, courseID, lessonID)
+		})
+		return err
+	}
+	var course coursesdb.Course
+	if s.tx != nil {
+		var err error
+		course, err = s.lockCourse(ctx, tenantID, courseID)
+		if errors.Is(err, ErrCourseNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
+	if err := s.queries.SoftDeleteCourseLesson(ctx, coursesdb.SoftDeleteCourseLessonParams{TenantID: toPgUUID(tenantID), CourseID: toPgUUID(courseID), ID: toPgUUID(lessonID)}); err != nil {
+		return err
+	}
+	return s.invalidateCourse(ctx, tenantID, course.Slug, course.Status == "published")
 }
 
 func (s *AdminCourseService) ListEntitlements(ctx context.Context, tenantID, courseID uuid.UUID) ([]AdminCourseEntitlementItem, error) {
+	if s.catalogStore != nil {
+		return withAdminCourseTx(ctx, s, tenantID, func(bound *AdminCourseService) ([]AdminCourseEntitlementItem, error) {
+			return bound.ListEntitlements(ctx, tenantID, courseID)
+		})
+	}
 	rows, err := s.queries.ListCourseEntitlementsForAdmin(ctx, coursesdb.ListCourseEntitlementsForAdminParams{
 		TenantID: toPgUUID(tenantID),
 		CourseID: toPgUUID(courseID),
@@ -741,11 +876,6 @@ func (s *AdminCourseService) ListEntitlements(ctx context.Context, tenantID, cou
 		result = append(result, item)
 	}
 	return result, nil
-}
-
-func (s *AdminCourseService) WithCatalogStore(store *db.Store) *AdminCourseService {
-	s.catalogStore = store
-	return s
 }
 
 type publicCatalog struct {

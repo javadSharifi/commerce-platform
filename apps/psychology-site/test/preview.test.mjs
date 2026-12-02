@@ -31,11 +31,11 @@ test('PSY-5.5: Home page / and Preview page /preview verification', async () => 
     assert.match(homeCacheControl, /s-maxage=3600/);
 
     const htmlHome = await resHome.text();
-    assert.match(htmlHome, /data-theme="minimal"/);
-    assert.match(htmlHome, /data-palette="calm-sage"/);
+    assert.match(htmlHome, /data-theme="family-clinic"/);
+    assert.match(htmlHome, /data-palette="teal-emerald"/);
     assert.match(htmlHome, /data-radius="md"/);
     assert.match(htmlHome, /data-scale="md"/);
-    assert.match(htmlHome, /قالب اختصاصی مینیمال/);
+    assert.match(htmlHome, /فضایی امن برای آرامش خانواده/);
     // Home must NOT have noindex, nofollow
     assert.doesNotMatch(htmlHome, /content="noindex,\s*nofollow"/);
 
@@ -43,9 +43,9 @@ test('PSY-5.5: Home page / and Preview page /preview verification', async () => 
     const resHomeWithQuery = await fetch(`http://127.0.0.1:${port}/?template=clinical&palette=royal-plum&radius=lg&scale=sm`);
     assert.strictEqual(resHomeWithQuery.status, 200);
     const htmlHomeWithQuery = await resHomeWithQuery.text();
-    // Still minimal, still calm-sage palette and radius
-    assert.match(htmlHomeWithQuery, /data-theme="minimal"/);
-    assert.match(htmlHomeWithQuery, /data-palette="calm-sage"/);
+    // Still family-clinic, still teal-emerald palette and radius
+    assert.match(htmlHomeWithQuery, /data-theme="family-clinic"/);
+    assert.match(htmlHomeWithQuery, /data-palette="teal-emerald"/);
     assert.doesNotMatch(htmlHomeWithQuery, /data-theme="clinical"/);
     assert.doesNotMatch(htmlHomeWithQuery, /data-palette="royal-plum"/);
 
@@ -84,10 +84,10 @@ test('PSY-5.5: Home page / and Preview page /preview verification', async () => 
     );
     assert.strictEqual(resPreviewInvalid.status, 200);
     const htmlPreviewInvalid = await resPreviewInvalid.text();
-    // Template falls back to minimal, palette falls back to calm-sage
-    assert.match(htmlPreviewInvalid, /data-theme="minimal"/);
-    assert.match(htmlPreviewInvalid, /data-palette="calm-sage"/);
-    assert.match(htmlPreviewInvalid, /قالب اختصاصی مینیمال/);
+    // Template falls back to family-clinic, palette falls back to teal-emerald
+    assert.match(htmlPreviewInvalid, /data-theme="family-clinic"/);
+    assert.match(htmlPreviewInvalid, /data-palette="teal-emerald"/);
+    assert.match(htmlPreviewInvalid, /فضایی امن برای آرامش خانواده/);
     // Invalid radius, scale fall back to published/default
     assert.match(htmlPreviewInvalid, /data-radius="md"/);
     assert.match(htmlPreviewInvalid, /data-scale="md"/);

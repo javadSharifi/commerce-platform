@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -153,8 +155,16 @@ func (s *serverMockStore) UpsertSiteAppearance(ctx context.Context, arg settings
 	st.TemplateID = arg.TemplateID
 	st.TemplateVersion = arg.TemplateVersion
 	st.PaletteID = arg.PaletteID
-	st.ThemeRadius = arg.ThemeRadius
-	st.ThemeScale = arg.ThemeScale
+	if arg.ThemeRadius != "" {
+		st.ThemeRadius = arg.ThemeRadius
+	} else if st.ThemeRadius == "" {
+		st.ThemeRadius = "md"
+	}
+	if arg.ThemeScale != "" {
+		st.ThemeScale = arg.ThemeScale
+	} else if st.ThemeScale == "" {
+		st.ThemeScale = "md"
+	}
 	s.settings[key] = st
 	return settingsdb.UpsertSiteAppearanceRow{
 		TenantID:        st.TenantID,
@@ -543,6 +553,220 @@ func TestServer_SettingsEndToEnd_TwoHostsAndAuth(t *testing.T) {
 	}
 }
 
+func TestServer_AppearanceAuthorizationPolicy_AllowDenyAndRevocation(t *testing.T) {
+	t.Setenv("APPEARANCE_OWNER_USER_ID", "")
+	store := newServerMockStore()
+
+	tenantAID := uuid.New()
+	tenantBID := uuid.New()
+	store.clinics[tenantAID.String()] = "کلینیک امید"
+	store.clinics[tenantBID.String()] = "کلینیک ماهان"
+
+	clinicOwnerID := uuid.New()
+	operatorAID := uuid.New()
+	operatorBID := uuid.New()
+
+	addUser := func(id uuid.UUID, email, token, role string, tenantID uuid.UUID) {
+		store.identities[id.String()] = authdb.PanelIdentity{
+			ID:       toPgUUID(id),
+			Email:    email,
+			FullName: email,
+			Status:   "active",
+		}
+		store.sessions[auth.HashToken(token)] = authdb.PanelSession{
+			ID:        toPgUUID(uuid.New()),
+			UserID:    toPgUUID(id),
+			TokenHash: auth.HashToken(token),
+			ExpiresAt: pgtype.Timestamptz{Time: time.Now().Add(24 * time.Hour), Valid: true},
+		}
+		store.memberships[id.String()+":"+tenantID.String()] = authdb.Membership{
+			ID:       toPgUUID(uuid.New()),
+			TenantID: toPgUUID(tenantID),
+			UserID:   toPgUUID(id),
+			Role:     role,
+		}
+	}
+
+	addUser(clinicOwnerID, "owner@omid.ir", "tok-clinic-owner", "owner", tenantAID)
+	addUser(operatorAID, "ops-a@platform.ir", "tok-ops-a", "owner", tenantAID)
+	addUser(operatorBID, "ops-b@platform.ir", "tok-ops-b", "owner", tenantAID)
+
+	domainResolver := domain.NewResolver(store)
+	authService := auth.NewService(store)
+	authHandler := auth.NewHandler(authService)
+	settingsService := settings.NewService(store)
+	settingsHandler := settings.NewHandler(settingsService, domainResolver, authService)
+	router := setupRouter(authHandler, nil, nil, nil, settingsHandler, nil, nil, nil, nil)
+
+	callAppearance := func(method, token string, tenantID uuid.UUID, body string) *httptest.ResponseRecorder {
+		var bodyReader *bytes.Buffer
+		if body != "" {
+			bodyReader = bytes.NewBufferString(body)
+		} else {
+			bodyReader = bytes.NewBuffer(nil)
+		}
+		req := httptest.NewRequest(method, "/v1/admin/site/appearance", bodyReader)
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		if tenantID != uuid.Nil {
+			req.Header.Set("X-Tenant-ID", tenantID.String())
+		}
+		if method == http.MethodPut {
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Origin", "https://panel.omid.ir")
+		}
+		rr := httptest.NewRecorder()
+		router.ServeHTTP(rr, req)
+		return rr
+	}
+
+	validPut := `{"template_id":"editorial","palette_id":"stitch-editorial"}`
+
+	// 1. Unconfigured operator -> 403 APPEARANCE_NOT_CONFIGURED even for clinic owner
+	if rr := callAppearance(http.MethodGet, "tok-clinic-owner", tenantAID, ""); rr.Code != http.StatusForbidden || !strings.Contains(rr.Body.String(), "APPEARANCE_NOT_CONFIGURED") {
+		t.Fatalf("expected 403 APPEARANCE_NOT_CONFIGURED when unconfigured, got %d: %s", rr.Code, rr.Body.String())
+	}
+
+	// 2. Configured to operatorA: allow operatorA on Clinic A, deny clinic owner, unauth, and Clinic B
+	settingsHandler.SetAppearanceOwnerUserID(operatorAID)
+
+	if rr := callAppearance(http.MethodGet, "", tenantAID, ""); rr.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 unauthenticated, got %d", rr.Code)
+	}
+	if rr := callAppearance(http.MethodGet, "tok-clinic-owner", tenantAID, ""); rr.Code != http.StatusForbidden || !strings.Contains(rr.Body.String(), `"FORBIDDEN"`) {
+		t.Fatalf("expected 403 FORBIDDEN for non-operator clinic owner, got %d: %s", rr.Code, rr.Body.String())
+	}
+	if rr := callAppearance(http.MethodPut, "tok-clinic-owner", tenantAID, validPut); rr.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 FORBIDDEN for non-operator PUT, got %d", rr.Code)
+	}
+	if rr := callAppearance(http.MethodGet, "tok-ops-a", tenantBID, ""); rr.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for non-member Clinic B, got %d", rr.Code)
+	}
+	if rr := callAppearance(http.MethodGet, "tok-ops-a", tenantAID, ""); rr.Code != http.StatusOK || !strings.Contains(rr.Header().Get("Cache-Control"), "no-store") {
+		t.Fatalf("expected 200 no-store for operatorA GET, got %d: %s", rr.Code, rr.Body.String())
+	}
+	if rr := callAppearance(http.MethodPut, "tok-ops-a", tenantAID, validPut); rr.Code != http.StatusOK {
+		t.Fatalf("expected 200 for operatorA PUT, got %d: %s", rr.Code, rr.Body.String())
+	}
+
+	// 3. Revocation (clearing operator to uuid.Nil) immediately denies operatorA
+	settingsHandler.SetAppearanceOwnerUserID(uuid.Nil)
+	if rr := callAppearance(http.MethodGet, "tok-ops-a", tenantAID, ""); rr.Code != http.StatusForbidden || !strings.Contains(rr.Body.String(), "APPEARANCE_NOT_CONFIGURED") {
+		t.Fatalf("expected 403 APPEARANCE_NOT_CONFIGURED after revocation, got %d: %s", rr.Code, rr.Body.String())
+	}
+	if rr := callAppearance(http.MethodPut, "tok-ops-a", tenantAID, validPut); rr.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on PUT after revocation, got %d", rr.Code)
+	}
+
+	// 4. Recovery (rotating to operatorB) denies old operatorA and allows operatorB
+	settingsHandler.SetAppearanceOwnerUserID(operatorBID)
+	if rr := callAppearance(http.MethodGet, "tok-ops-a", tenantAID, ""); rr.Code != http.StatusForbidden || !strings.Contains(rr.Body.String(), `"FORBIDDEN"`) {
+		t.Fatalf("expected 403 FORBIDDEN for revoked operatorA, got %d: %s", rr.Code, rr.Body.String())
+	}
+	if rr := callAppearance(http.MethodGet, "tok-ops-b", tenantAID, ""); rr.Code != http.StatusOK {
+		t.Fatalf("expected 200 for recovered operatorB GET, got %d: %s", rr.Code, rr.Body.String())
+	}
+	if rr := callAppearance(http.MethodPut, "tok-ops-b", tenantAID, validPut); rr.Code != http.StatusOK {
+		t.Fatalf("expected 200 for recovered operatorB PUT, got %d: %s", rr.Code, rr.Body.String())
+	}
+}
+
+func TestServer_PrimaryColorDeprecatedAndIndependentOfPalette(t *testing.T) {
+	store := newServerMockStore()
+	tenantID := uuid.New()
+	store.clinics[tenantID.String()] = "کلینیک امید"
+	store.domains["omid-psych.ir"] = domaindb.Domain{
+		Host:       "omid-psych.ir",
+		TenantID:   toPgUUID(tenantID),
+		IsVerified: true,
+	}
+	store.settings[tenantID.String()] = settingsdb.SiteSetting{
+		TenantID:        toPgUUID(tenantID),
+		Title:           "کلینیک امید",
+		Description:     "توضیحات اولیه",
+		PrimaryColor:    "#0ea5e9",
+		TemplateID:      "editorial",
+		TemplateVersion: "1.0.0",
+		PaletteID:       "stitch-editorial",
+		ThemeRadius:     "lg",
+		ThemeScale:      "md",
+	}
+
+	userID := uuid.New()
+	store.identities[userID.String()] = authdb.PanelIdentity{
+		ID:       toPgUUID(userID),
+		Email:    "owner@omid-psych.ir",
+		FullName: "دکتر علوی",
+		Status:   "active",
+	}
+	token := "tok-p1t03-owner"
+	store.sessions[auth.HashToken(token)] = authdb.PanelSession{
+		ID:        toPgUUID(uuid.New()),
+		UserID:    toPgUUID(userID),
+		TokenHash: auth.HashToken(token),
+		ExpiresAt: pgtype.Timestamptz{Time: time.Now().Add(24 * time.Hour), Valid: true},
+	}
+	store.memberships[userID.String()+":"+tenantID.String()] = authdb.Membership{
+		ID:       toPgUUID(uuid.New()),
+		TenantID: toPgUUID(tenantID),
+		UserID:   toPgUUID(userID),
+		Role:     "owner",
+	}
+
+	domainResolver := domain.NewResolver(store)
+	authService := auth.NewService(store)
+	authHandler := auth.NewHandler(authService)
+	settingsService := settings.NewService(store)
+	settingsHandler := settings.NewHandler(settingsService, domainResolver, authService)
+	settingsHandler.SetAppearanceOwnerUserID(userID)
+	router := setupRouter(authHandler, nil, nil, nil, settingsHandler, nil, nil, nil, nil)
+
+	// Update profile omitting legacy primary_color -> resets legacy field without altering template_id or palette_id
+	body := `{"title":"کلینیک امید (جدید)","description":"توضیحات جدید","phone":"02188881111","address":"تهران"}`
+	reqPut := httptest.NewRequest(http.MethodPut, "/v1/admin/site", bytes.NewBufferString(body))
+	reqPut.Header.Set("Authorization", "Bearer "+token)
+	reqPut.Header.Set("X-Tenant-ID", tenantID.String())
+	reqPut.Header.Set("Content-Type", "application/json")
+	reqPut.Header.Set("Origin", "https://panel.omid-psych.ir")
+	rrPut := httptest.NewRecorder()
+	router.ServeHTTP(rrPut, reqPut)
+	if rrPut.Code != http.StatusOK {
+		t.Fatalf("expected 200 on PUT /v1/admin/site, got %d: %s", rrPut.Code, rrPut.Body.String())
+	}
+
+	reqPub := httptest.NewRequest(http.MethodGet, "/v1/public/site", nil)
+	reqPub.Host = "omid-psych.ir"
+	rrPub := httptest.NewRecorder()
+	router.ServeHTTP(rrPub, reqPub)
+	if rrPub.Code != http.StatusOK {
+		t.Fatalf("expected 200 on GET /v1/public/site, got %d", rrPub.Code)
+	}
+	var pub settings.PublicSiteProfile
+	if err := json.Unmarshal(rrPub.Body.Bytes(), &pub); err != nil {
+		t.Fatal(err)
+	}
+	if pub.Title != "کلینیک امید (جدید)" || pub.TemplateID != "editorial" || pub.PaletteID != "stitch-editorial" {
+		t.Fatalf("content update altered template/palette: %+v", pub)
+	}
+
+	reqApp := httptest.NewRequest(http.MethodGet, "/v1/admin/site/appearance", nil)
+	reqApp.Header.Set("Authorization", "Bearer "+token)
+	reqApp.Header.Set("X-Tenant-ID", tenantID.String())
+	rrApp := httptest.NewRecorder()
+	router.ServeHTTP(rrApp, reqApp)
+	if rrApp.Code != http.StatusOK {
+		t.Fatalf("expected 200 on GET /v1/admin/site/appearance, got %d", rrApp.Code)
+	}
+	var app settings.SiteAppearance
+	if err := json.Unmarshal(rrApp.Body.Bytes(), &app); err != nil {
+		t.Fatal(err)
+	}
+	if app.TemplateID != "editorial" || app.PaletteID != "stitch-editorial" || app.ThemeRadius != "lg" || app.ThemeScale != "md" {
+		t.Fatalf("appearance was altered by content update: %+v", app)
+	}
+}
+
 func TestServer_LiveSettingsWithRealPool(t *testing.T) {
 	ctx := context.Background()
 	pool := dbfixture.Connect(t, dbfixture.AppDSN, "app_user")
@@ -552,6 +776,14 @@ func TestServer_LiveSettingsWithRealPool(t *testing.T) {
 	dbfixture.Connect(t, dbfixture.WorkerDSN, "worker_user")
 	userA := uuid.New()
 	address, serve := startFixtureServer(t, userA.String())
+	t.Run("runtime readiness reports configured fixture capabilities", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/readyz", nil)
+		rec := httptest.NewRecorder()
+		serve(rec, req)
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"database":"ready"`) {
+			t.Errorf("readiness returned %d: %s", rec.Code, rec.Body.String())
+		}
+	})
 
 	// 1. Verify health check works with full setup
 	req := httptest.NewRequest(http.MethodGet, "/v1/health", nil)
@@ -590,10 +822,15 @@ func TestServer_LiveSettingsWithRealPool(t *testing.T) {
 	}()
 
 	userB := uuid.New()
+	emailA, loginPassword := slugA+"@clinic.ir", uuid.NewString()
+	passwordHash, err := auth.HashPassword(loginPassword)
+	if err != nil {
+		t.Fatal(err)
+	}
 	_, err = pool.Exec(ctx, `
 		INSERT INTO panel_identities (id, email, password_hash, full_name, status)
-		VALUES ($1, $2, 'hash', 'دکتر شمس', 'active'), ($3, $4, 'hash', 'دکتر فردوس', 'active')
-	`, userA, slugA+"@clinic.ir", userB, slugB+"@clinic.ir")
+		VALUES ($1, $2, $5, 'دکتر شمس', 'active'), ($3, $4, 'hash', 'دکتر فردوس', 'active')
+	`, userA, emailA, userB, slugB+"@clinic.ir", passwordHash)
 	if err != nil {
 		t.Fatalf("failed to insert live panel identities: %v", err)
 	}
@@ -685,8 +922,12 @@ func TestServer_LiveSettingsWithRealPool(t *testing.T) {
 		}
 	}
 	unverifiedHost := "unverified-" + slugA + ".ir"
+	aliasHost := "alias-" + slugA + ".ir"
 	if err := store.WithTenantTx(ctxA, func(tx pgx.Tx, tid uuid.UUID) error {
-		_, err := tx.Exec(ctx, "INSERT INTO domains (tenant_id, host) VALUES ($1, $2)", tid, unverifiedHost)
+		_, err := tx.Exec(ctx, `
+			INSERT INTO domains (tenant_id, host, is_verified, verified_at)
+			VALUES ($1, $2, false, NULL), ($1, $3, true, now())
+		`, tid, unverifiedHost, aliasHost)
 		return err
 	}); err != nil {
 		t.Fatalf("seed unverified Host: %v", err)
@@ -707,6 +948,33 @@ func TestServer_LiveSettingsWithRealPool(t *testing.T) {
 	}
 	if resA.Title != "کلینیک دکتر شمس" || resA.PrimaryColor != "#0ea5e9" {
 		t.Fatalf("unexpected Host A profile: %+v", resA)
+	}
+
+	canonicalAlias := strings.ToUpper(aliasHost) + ".:443"
+	reqAlias := httptest.NewRequest(http.MethodGet, "/v1/public/site", nil)
+	reqAlias.Host = canonicalAlias
+	reqAlias.Header.Set("X-Forwarded-Host", hostB)
+	rrAlias := httptest.NewRecorder()
+	serve(rrAlias, reqAlias)
+	if rrAlias.Code != http.StatusOK || rrAlias.Body.String() != rrA.Body.String() {
+		t.Fatalf("verified alias did not return the Host A profile: %d %s", rrAlias.Code, rrAlias.Body.String())
+	}
+	for _, test := range []struct {
+		path string
+		host string
+		code int
+	}{
+		{"/callbacks/payments/zarinpal", canonicalAlias, http.StatusBadRequest},
+		{"/v1/callbacks/payments/zarinpal", unverifiedHost, http.StatusNotFound},
+	} {
+		req := httptest.NewRequest(http.MethodGet, test.path, nil)
+		req.Host = test.host
+		req.Header.Set("X-Forwarded-Host", hostB)
+		rec := httptest.NewRecorder()
+		serve(rec, req)
+		if rec.Code != test.code || rec.Header().Get("Cache-Control") != "private, no-store" {
+			t.Errorf("callback %s on %s returned status %d and Cache-Control %q", test.path, test.host, rec.Code, rec.Header().Get("Cache-Control"))
+		}
 	}
 
 	// 5. Verify Host B gets its public profile (200 OK)
@@ -851,9 +1119,188 @@ func TestServer_LiveSettingsWithRealPool(t *testing.T) {
 			t.Fatal("denied write changed Clinic B's persisted outbox records")
 		}
 	})
+	checkMediaScope(t, store, tenantA, tenantB, userA, userB, hostA, hostB, tokenA, serve)
 	checkPublicHome(t, store, serve, tenantA, tenantB, userA, userB, hostA, hostB, tokenA)
+	checkCourseScope(t, store, tenantA, tenantB, userA, userB, hostA, hostB, tokenA, serve)
 	checkPublicBooking(t, store, tenantA, tenantB, hostA, hostB, serve)
-	runFixtureBrowser(t, address, hostA, resAUpdated.Title, hostB, resBCheck.Title, tokenA, tenantA.String())
+	checkAtomicBookingCreation(t, store, tenantA, tenantB, hostA, hostB, address, userA)
+	checkBookingTransitions(t, store, tenantA, tenantB, userA, userB, hostA, address, tokenA)
+	checkBookingSchedule(t, store, tenantA, tenantB, userA, hostA, address, tokenA)
+	checkWorkshopReservations(t, store, tenantA, userA, hostA, hostB, address)
+	checkWorkshopMutations(t, store, tenantA, tenantB, userA, hostA, address, tokenA)
+	checkPerformanceBounds(t)
+	checkOutboxDurability(t, store, tenantA, hostA)
+	checkTenantMerchantBinding(t, store)
+	checkDurablePaymentInitiation(t, store)
+	checkWorkshopCallbackConvergence(t, store)
+	checkCourseCallbackConvergence(t, store)
+	checkRefundAndRevokeAtomicity(t, store)
+	checkRuntimeContract(t, tenantA, userA, hostA)
+	checkPanelSessionLifecycle(t, serve, emailA, loginPassword)
+	checkBuyerSessionLifecycle(t, store, serve, tenantA, hostA, hostB, tokenA)
+	buyerLogin := buyerLoginFixture{phone: "09120001095", code: "853642"}
+	if os.Getenv("PSYCHOLOGY_TEST_BROWSER_SCOPE") == "buyer-session" {
+		seedBuyerLogin(t, store, tenantA, buyerLogin)
+	}
+	runFixtureBrowser(t, address, hostA, resAUpdated.Title, hostB, resBCheck.Title, tokenA, tenantA.String(), emailA, loginPassword, buyerLogin)
+}
+
+func TestServer_LiveAuthenticatedClinicDiscovery(t *testing.T) {
+	ctx := context.Background()
+	pool := dbfixture.Connect(t, dbfixture.AppDSN, "app_user")
+	dbfixture.Connect(t, dbfixture.WorkerDSN, "worker_user")
+	store := db.NewStore(pool)
+	user, otherUser := uuid.New(), uuid.New()
+	clinicA, clinicB, unrelated := uuid.New(), uuid.New(), uuid.New()
+	token := uuid.NewString()
+	sessionID, expiredSessionID := uuid.New(), uuid.New()
+	_, serve := startFixtureServer(t, user.String())
+
+	for _, identity := range []uuid.UUID{user, otherUser} {
+		if _, err := pool.Exec(ctx, `
+			INSERT INTO panel_identities (id, email, password_hash, full_name, status)
+			VALUES ($1, $2, 'fixture', 'Discovery fixture', 'active')
+		`, identity, identity.String()+"@example.test"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() {
+		if _, err := pool.Exec(ctx, "DELETE FROM panel_identities WHERE id IN ($1, $2)", user, otherUser); err != nil {
+			t.Error(err)
+		}
+	})
+	for _, fixture := range []struct {
+		clinic, identity uuid.UUID
+		name, role       string
+	}{
+		{clinicA, user, "Discovery A", "owner"},
+		{clinicB, user, "Discovery B", "content_manager"},
+		{unrelated, otherUser, "Unrelated", "owner"},
+		{clinicA, otherUser, "Discovery A", "therapist"},
+	} {
+		if _, err := pool.Exec(ctx, `
+			INSERT INTO tenants (id, name, slug, status)
+			VALUES ($1, $2, $3, 'active') ON CONFLICT (id) DO NOTHING
+		`, fixture.clinic, fixture.name, fixture.clinic.String()); err != nil {
+			t.Fatal(err)
+		}
+		err := store.WithTenantTx(tenantctx.With(ctx, fixture.clinic), func(tx pgx.Tx, tenantID uuid.UUID) error {
+			_, err := tx.Exec(ctx, "INSERT INTO memberships (tenant_id, user_id, role) VALUES ($1, $2, $3)",
+				tenantID, fixture.identity, fixture.role)
+			return err
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() {
+		if _, err := pool.Exec(ctx, "DELETE FROM tenants WHERE id IN ($1, $2, $3)", clinicA, clinicB, unrelated); err != nil {
+			t.Error(err)
+		}
+	})
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO panel_sessions (id, user_id, token_hash, expires_at)
+		VALUES ($1, $2, $3, now() + interval '1 hour'),
+		       ($4, $2, $5, now() - interval '1 hour')
+	`, sessionID, user, auth.HashToken(token), expiredSessionID, auth.HashToken(uuid.NewString())); err != nil {
+		t.Fatal(err)
+	}
+
+	get := func(path, session string, candidate uuid.UUID, wantStatus int) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.AddCookie(&http.Cookie{Name: "session_token", Value: session})
+		if candidate != uuid.Nil {
+			req.Header.Set("X-Tenant-ID", candidate.String())
+		}
+		response := httptest.NewRecorder()
+		serve(response, req)
+		if response.Code != wantStatus {
+			t.Fatalf("GET %s: status %d, want %d: %s", path, response.Code, wantStatus, response.Body)
+		}
+		return response
+	}
+	assertMemberships := func(candidate uuid.UUID, want map[uuid.UUID]string) {
+		t.Helper()
+		response := get("/v1/admin/auth/me", token, candidate, http.StatusOK)
+		var body struct {
+			User        auth.PanelUser    `json:"user"`
+			Memberships []auth.Membership `json:"memberships"`
+		}
+		if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		if body.User.ID != user || len(body.Memberships) != len(want) {
+			t.Fatalf("want %d memberships for authenticated user, got %+v", len(want), body)
+		}
+		for _, membership := range body.Memberships {
+			if role, ok := want[membership.TenantID]; !ok || membership.UserID != user || membership.Role != role {
+				t.Fatalf("unexpected membership: %+v", membership)
+			}
+			delete(want, membership.TenantID)
+		}
+	}
+	get("/v1/admin/auth/me", "invalid-session", uuid.Nil, http.StatusUnauthorized)
+	assertMemberships(uuid.Nil, map[uuid.UUID]string{clinicA: "owner", clinicB: "content_manager"})
+	assertMemberships(unrelated, map[uuid.UUID]string{clinicA: "owner", clinicB: "content_manager"})
+	get("/v1/admin/site", token, clinicB, http.StatusOK)
+	get("/v1/admin/site", token, unrelated, http.StatusForbidden)
+
+	t.Run("lookup policy is read-only and session scoped", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			session string
+			want    int
+		}{
+			{"missing", "", 0},
+			{"unknown", uuid.NewString(), 0},
+			{"expired", expiredSessionID.String(), 0},
+			{"authenticated", sessionID.String(), 2},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				err := pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+					if _, err := tx.Exec(ctx, "SELECT set_config('app.panel_session_id', $1, true)", tc.session); err != nil {
+						return err
+					}
+					var count, otherCount int
+					if err := tx.QueryRow(ctx, "SELECT count(*), count(*) FILTER (WHERE user_id <> $1) FROM memberships", user).
+						Scan(&count, &otherCount); err != nil {
+						return err
+					}
+					if count != tc.want || otherCount != 0 {
+						t.Errorf("visible memberships = %d, other identities = %d; want %d and 0", count, otherCount, tc.want)
+					}
+					result, err := tx.Exec(ctx, "UPDATE memberships SET role = 'therapist' WHERE user_id = $1", user)
+					if err == nil && result.RowsAffected() != 0 {
+						t.Errorf("identity lookup allowed changing %d memberships", result.RowsAffected())
+					}
+					return err
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+			})
+		}
+	})
+
+	err := store.WithTenantTx(tenantctx.With(ctx, clinicB), func(tx pgx.Tx, tenantID uuid.UUID) error {
+		_, err := tx.Exec(ctx, "DELETE FROM memberships WHERE tenant_id = $1 AND user_id = $2", tenantID, user)
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertMemberships(uuid.Nil, map[uuid.UUID]string{clinicA: "owner"})
+	get("/v1/admin/site", token, clinicB, http.StatusForbidden)
+	for _, session := range []string{token, "invalid-session"} {
+		want := http.StatusOK
+		if session != token {
+			want = http.StatusUnauthorized
+		}
+		if response := get("/v1/admin/auth/me", session, uuid.Nil, want); response.Header().Get("Cache-Control") != "private, no-store" {
+			t.Errorf("private response with status %d must be no-store, got %q", want, response.Header().Get("Cache-Control"))
+		}
+	}
 }
 
 func TestServer_GracefulShutdownAndTimeouts(t *testing.T) {

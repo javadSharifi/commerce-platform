@@ -18,7 +18,8 @@ export const POST: APIRoute = async ({ params, request, cookies }) => {
       !request.headers.get('Content-Type')?.startsWith('application/json')) {
     return response(403, 'درخواست لغو نامعتبر است.');
   }
-  const hash = cookies.get('appointment_lookup')?.value;
+  const scopedCookieName = `appointment_lookup_${encodeURIComponent(params.id || '')}`;
+  const hash = cookies.get(scopedCookieName)?.value || cookies.get('appointment_lookup')?.value;
   if (!hash || !params.id) return response(404, 'نوبت یافت نشد.');
   const api = publicSiteClient(request);
   if (!api) return response(503, 'لغو نوبت موقتاً ممکن نیست.');

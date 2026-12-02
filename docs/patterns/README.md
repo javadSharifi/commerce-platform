@@ -18,7 +18,7 @@
 
 ## کتابخانه‌های پایه (برای Go از قبل تأییدشده)
 
-فقط این‌ها بدون پرسیدن مجازند؛ هر چیز دیگر طبق `AGENTS.md` و `ANTI_PATTERNS.md (AP-20)` تأیید می‌خواهد:
+فقط این‌ها بدون پرسیدن مجازند؛ هر چیز دیگر طبق `AGENTS.md` تأیید می‌خواهد:
 
 | کتابخانه | کاربرد |
 | --- | --- |
@@ -47,7 +47,7 @@
 
 ## قراردادهای مشترک
 
-- **Module path** در مثال‌ها `commerce/api` است؛ با نام واقعی `go.mod` عوض کن.
+- **Module path:** `psychology/api` در `apps/psychology-api/go.mod`.
 - **ساختار ماژول:** `internal/<module>/{service.go, http.go, queries.sql, <module>db/}`؛ پوشه `<module>db/` را sqlc تولید می‌کند و **دستی ویرایش نمی‌شود**.
 - **لایه‌ها:** `http.go` فقط HTTP (decode، validate، status code)؛ `service.go` منطق و تراکنش؛ فقط Service با دیتابیس حرف می‌زند.
 - **Tenant:** فقط از `context` (که middleware پر کرده) و فقط از طریق `Store.WithTenantTx`.

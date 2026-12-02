@@ -5,9 +5,12 @@ import (
 	"errors"
 	"time"
 
+	"psychology/api/internal/platform/db"
+	"psychology/api/internal/platform/tenantctx"
 	"psychology/api/internal/reports/reportsdb"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
@@ -121,6 +124,7 @@ type TenantMetricsReport struct {
 
 type Service struct {
 	queries Querier
+	store   *db.Store
 	nowFunc func() time.Time
 }
 
@@ -131,68 +135,183 @@ func NewService(q Querier) *Service {
 	}
 }
 
+func NewServiceWithStore(store *db.Store) *Service {
+	return &Service{store: store, nowFunc: time.Now}
+}
+
 func (s *Service) GetTenantMetrics(ctx context.Context, tenantID uuid.UUID) (*TenantMetricsReport, error) {
 	if tenantID == uuid.Nil {
 		return nil, ErrNilTenantID
 	}
+	if s.store == nil {
+		return s.readMetrics(ctx, tenantID, s.queries)
+	}
+	if id, ok := tenantctx.ID(ctx); !ok || id != tenantID {
+		return nil, db.ErrNoTenant
+	}
 
-	var pgTenantID pgtype.UUID
-	_ = pgTenantID.Scan(tenantID.String())
-
-	// 1. Workshops & Registrations
-	wsRow, err := s.queries.GetWorkshopMetrics(ctx, pgTenantID)
+	var report *TenantMetricsReport
+	err := s.store.WithTenantReadSnapshot(ctx, func(tx pgx.Tx, id uuid.UUID) error {
+		var err error
+		report, err = s.readConsolidatedMetrics(ctx, id, reportsdb.New(tx))
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
-	regRow, err := s.queries.GetRegistrationMetrics(ctx, pgTenantID)
+	return report, nil
+}
+
+func (s *Service) readConsolidatedMetrics(ctx context.Context, tenantID uuid.UUID, queries *reportsdb.Queries) (*TenantMetricsReport, error) {
+	pgTenantID := pgtype.UUID{Bytes: tenantID, Valid: true}
+
+	sumRow, err := queries.GetTenantSummaryMetrics(ctx, pgTenantID)
+	if err != nil {
+		return nil, err
+	}
+	refRow, err := queries.GetRefundMetrics(ctx, pgTenantID)
+	if err != nil {
+		return nil, err
+	}
+
+	netRev := sumRow.GrossRevenueRials - refRow.TotalRefundedRials
+	if netRev < 0 {
+		netRev = 0
+	}
+	var permille, percent int64
+	if StorageQuotaBytes > 0 {
+		permille = (sumRow.TotalBytes * 1000) / StorageQuotaBytes
+		percent = (sumRow.TotalBytes * 100) / StorageQuotaBytes
+	}
+
+	return &TenantMetricsReport{
+		TenantID:    tenantID,
+		GeneratedAt: s.nowFunc().UTC(),
+		Workshops: WorkshopMetrics{
+			TotalWorkshops:         sumRow.TotalWorkshops,
+			PublishedWorkshops:     sumRow.PublishedWorkshops,
+			DraftWorkshops:         sumRow.DraftWorkshops,
+			ClosedWorkshops:        sumRow.ClosedWorkshops,
+			CancelledWorkshops:     sumRow.CancelledWorkshops,
+			TotalRegistrations:     sumRow.TotalRegistrations,
+			ConfirmedRegistrations: sumRow.ConfirmedRegistrations,
+			PendingRegistrations:   sumRow.PendingRegistrations,
+			CancelledRegistrations: sumRow.CancelledRegistrations,
+		},
+		Booking: BookingMetrics{
+			ActiveTherapists:      sumRow.ActiveTherapists,
+			TotalSlots:            sumRow.TotalSlots,
+			AvailableSlots:        sumRow.AvailableSlots,
+			BookedSlots:           sumRow.BookedSlots,
+			HeldSlots:             sumRow.HeldSlots,
+			TotalAppointments:     sumRow.TotalAppointments,
+			ConfirmedAppointments: sumRow.ConfirmedAppointments,
+			PendingAppointments:   sumRow.PendingAppointments,
+			CompletedAppointments: sumRow.CompletedAppointments,
+			CancelledAppointments: sumRow.CancelledAppointments,
+		},
+		Courses: CourseMetrics{
+			TotalCourses:        sumRow.TotalCourses,
+			PublishedCourses:    sumRow.PublishedCourses,
+			DraftCourses:        sumRow.DraftCourses,
+			ArchivedCourses:     sumRow.ArchivedCourses,
+			TotalLessons:        sumRow.TotalLessons,
+			TotalEntitlements:   sumRow.TotalEntitlements,
+			ActiveEntitlements:  sumRow.ActiveEntitlements,
+			RevokedEntitlements: sumRow.RevokedEntitlements,
+			PendingEntitlements: sumRow.PendingEntitlements,
+		},
+		Financial: FinancialMetrics{
+			TotalPurchases:          sumRow.TotalPurchases,
+			CompletedPurchases:      sumRow.CompletedPurchases,
+			PendingPurchases:        sumRow.PendingPurchases,
+			FailedPurchases:         sumRow.FailedPurchases,
+			RefundRequiredPurchases: sumRow.RefundRequiredPurchases,
+			RefundedPurchases:       sumRow.RefundedPurchases,
+			GrossRevenueRials:       sumRow.GrossRevenueRials,
+			TotalRefundedRials:      refRow.TotalRefundedRials,
+			NetRevenueRials:         netRev,
+			WorkshopRevenueRials:    sumRow.WorkshopRevenueRials,
+			CourseRevenueRials:      sumRow.CourseRevenueRials,
+		},
+		PaymentAttempts: PaymentAttemptMetrics{
+			TotalAttempts:     sumRow.TotalAttempts,
+			InitiatedAttempts: sumRow.InitiatedAttempts,
+			VerifiedAttempts:  sumRow.VerifiedAttempts,
+			FailedAttempts:    sumRow.FailedAttempts,
+		},
+		Media: MediaMetrics{
+			TotalAssets:             sumRow.TotalAssets,
+			TotalBytes:              sumRow.TotalBytes,
+			StorageQuotaBytes:       StorageQuotaBytes,
+			UsagePercentagePermille: permille,
+			UsagePercentage:         percent,
+			PublicBytes:             sumRow.PublicBytes,
+			CoursePrivateBytes:      sumRow.CoursePrivateBytes,
+			VideoCount:              sumRow.VideoCount,
+			AudioCount:              sumRow.AudioCount,
+			ImageCount:              sumRow.ImageCount,
+		},
+	}, nil
+}
+
+func (s *Service) readMetrics(ctx context.Context, tenantID uuid.UUID, queries Querier) (*TenantMetricsReport, error) {
+	pgTenantID := pgtype.UUID{Bytes: tenantID, Valid: true}
+
+	// 1. Workshops & Registrations
+	wsRow, err := queries.GetWorkshopMetrics(ctx, pgTenantID)
+	if err != nil {
+		return nil, err
+	}
+	regRow, err := queries.GetRegistrationMetrics(ctx, pgTenantID)
 	if err != nil {
 		return nil, err
 	}
 
 	// 2. Booking (Therapists, Slots, Appointments)
-	thCount, err := s.queries.GetTherapistCount(ctx, pgTenantID)
+	thCount, err := queries.GetTherapistCount(ctx, pgTenantID)
 	if err != nil {
 		return nil, err
 	}
-	slotRow, err := s.queries.GetSlotMetrics(ctx, pgTenantID)
+	slotRow, err := queries.GetSlotMetrics(ctx, pgTenantID)
 	if err != nil {
 		return nil, err
 	}
-	apptRow, err := s.queries.GetAppointmentMetrics(ctx, pgTenantID)
+	apptRow, err := queries.GetAppointmentMetrics(ctx, pgTenantID)
 	if err != nil {
 		return nil, err
 	}
 
 	// 3. Courses & Lessons & Entitlements
-	cRow, err := s.queries.GetCourseMetrics(ctx, pgTenantID)
+	cRow, err := queries.GetCourseMetrics(ctx, pgTenantID)
 	if err != nil {
 		return nil, err
 	}
-	lCount, err := s.queries.GetLessonCount(ctx, pgTenantID)
+	lCount, err := queries.GetLessonCount(ctx, pgTenantID)
 	if err != nil {
 		return nil, err
 	}
-	entRow, err := s.queries.GetEntitlementMetrics(ctx, pgTenantID)
+	entRow, err := queries.GetEntitlementMetrics(ctx, pgTenantID)
 	if err != nil {
 		return nil, err
 	}
 
 	// 4. Financial & Refunds & Payment Attempts
-	finRow, err := s.queries.GetFinancialMetrics(ctx, pgTenantID)
+	finRow, err := queries.GetFinancialMetrics(ctx, pgTenantID)
 	if err != nil {
 		return nil, err
 	}
-	refRow, err := s.queries.GetRefundMetrics(ctx, pgTenantID)
+	refRow, err := queries.GetRefundMetrics(ctx, pgTenantID)
 	if err != nil {
 		return nil, err
 	}
-	attRow, err := s.queries.GetPaymentAttemptMetrics(ctx, pgTenantID)
+	attRow, err := queries.GetPaymentAttemptMetrics(ctx, pgTenantID)
 	if err != nil {
 		return nil, err
 	}
 
 	// 5. Media & Storage
-	mediaRow, err := s.queries.GetMediaMetrics(ctx, pgTenantID)
+	mediaRow, err := queries.GetMediaMetrics(ctx, pgTenantID)
 	if err != nil {
 		return nil, err
 	}

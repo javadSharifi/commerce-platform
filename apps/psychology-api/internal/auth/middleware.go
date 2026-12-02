@@ -13,6 +13,12 @@ import (
 
 type userContextKey struct{}
 type roleContextKey struct{}
+type credentialContextKey struct{}
+
+type panelCredential struct {
+	token  string
+	cookie bool
+}
 
 func WithUser(ctx context.Context, user *PanelUser) context.Context {
 	return context.WithValue(ctx, userContextKey{}, user)
@@ -45,33 +51,33 @@ func writeJSONError(w http.ResponseWriter, status int, code, message string) {
 func Authenticate(service *Service) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			var token string
+			var credential panelCredential
 
 			// 1. Try Cookie
 			if cookie, err := r.Cookie("session_token"); err == nil {
-				token = cookie.Value
+				credential = panelCredential{token: cookie.Value, cookie: cookie.Value != ""}
 			}
 
 			// 2. Try Authorization header
-			if token == "" {
+			if credential.token == "" {
 				authHeader := r.Header.Get("Authorization")
 				if strings.HasPrefix(authHeader, "Bearer ") {
-					token = strings.TrimPrefix(authHeader, "Bearer ")
+					credential.token = strings.TrimPrefix(authHeader, "Bearer ")
 				}
 			}
 
-			if token == "" {
+			if credential.token == "" {
 				writeJSONError(w, http.StatusUnauthorized, "UNAUTHORIZED", "نشست احراز هویت الزامی است.")
 				return
 			}
 
-			user, err := service.ValidateSession(r.Context(), token)
+			user, err := service.ValidateSession(r.Context(), credential.token)
 			if err != nil {
 				writeJSONError(w, http.StatusUnauthorized, "UNAUTHORIZED", "نشست نامعتبر یا منقضی شده است.")
 				return
 			}
 
-			ctx := WithUser(r.Context(), user)
+			ctx := context.WithValue(WithUser(r.Context(), user), credentialContextKey{}, credential)
 			next.ServeHTTP(w, r.WithContext(ctx))
 		})
 	}

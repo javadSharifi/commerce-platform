@@ -24,24 +24,31 @@ func BuyerFromContext(ctx context.Context) (*BuyerAccount, bool) {
 	return b, ok && b != nil
 }
 
-// ExtractBearerToken extracts token from 'Authorization: Bearer <token>' or fallback cookie.
-func ExtractBearerToken(r *http.Request) string {
-	authHeader := r.Header.Get("Authorization")
-	if strings.HasPrefix(authHeader, "Bearer ") {
-		return strings.TrimPrefix(authHeader, "Bearer ")
+const buyerSessionCookie = "buyer_session_token"
+
+type buyerCredentialKey struct{}
+
+type buyerCredential struct {
+	token  string
+	cookie bool
+}
+
+func resolveBuyerCredential(r *http.Request) buyerCredential {
+	if cookie, err := r.Cookie(buyerSessionCookie); err == nil && cookie.Value != "" {
+		return buyerCredential{token: cookie.Value, cookie: true}
 	}
-	if cookie, err := r.Cookie("buyer_session_token"); err == nil && cookie.Value != "" {
-		return cookie.Value
+	if token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); ok {
+		return buyerCredential{token: token}
 	}
-	return ""
+	return buyerCredential{}
 }
 
 // RequireBuyerAuth ensures a valid tenant-scoped buyer session is present.
 func RequireBuyerAuth(svc *BuyerService, resolver *domain.Resolver) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			token := ExtractBearerToken(r)
-			if token == "" {
+			credential := resolveBuyerCredential(r)
+			if credential.token == "" {
 				writeJSONError(w, http.StatusUnauthorized, "UNAUTHORIZED", "لطفاً ابتدا وارد حساب کاربری خود شوید.")
 				return
 			}
@@ -61,15 +68,14 @@ func RequireBuyerAuth(svc *BuyerService, resolver *domain.Resolver) func(http.Ha
 				tenantID = resolved
 			}
 
-			buyer, err := svc.AuthenticateSession(r.Context(), tenantID, token)
+			ctx := tenantctx.With(r.Context(), tenantID)
+			buyer, err := svc.AuthenticateSession(ctx, tenantID, credential.token)
 			if err != nil {
 				writeJSONError(w, http.StatusUnauthorized, "UNAUTHORIZED", err.Error())
 				return
 			}
 
-			ctx := WithBuyerContext(r.Context(), buyer)
-			// Ensure tenantctx is also attached
-			ctx = tenantctx.With(ctx, tenantID)
+			ctx = context.WithValue(WithBuyerContext(ctx, buyer), buyerCredentialKey{}, credential)
 			next.ServeHTTP(w, r.WithContext(ctx))
 		})
 	}

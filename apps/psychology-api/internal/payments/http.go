@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
 	"time"
 
 	"psychology/api/internal/auth"
@@ -65,6 +66,11 @@ func (h *Handler) MountRoutes(r chi.Router) {
 }
 
 func (h *Handler) handleZarinpalCallback(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "private, no-store")
+	if !h.service.HasPaymentSupport() {
+		writeJSONError(w, http.StatusServiceUnavailable, "PAYMENT_UNAVAILABLE", "درگاه پرداخت در حال حاضر در دسترس نیست.")
+		return
+	}
 	tenantID, err := h.domainResolver.Resolve(r.Context(), r.Host)
 	if err != nil {
 		http.Error(w, "Clinic domain not found", http.StatusNotFound)
@@ -78,9 +84,22 @@ func (h *Handler) handleZarinpalCallback(w http.ResponseWriter, r *http.Request)
 	}
 
 	status := r.URL.Query().Get("Status")
+	ctx := tenantctx.With(r.Context(), tenantID)
 
-	res, err := h.service.HandleCallbackAndVerify(r.Context(), tenantID, authority, status, time.Now())
+	res, err := h.service.HandleCallbackAndVerify(ctx, tenantID, authority, status, time.Now())
 	if err != nil {
+		if errors.Is(err, ErrMerchantUnavailable) {
+			writeJSONError(w, http.StatusServiceUnavailable, "MERCHANT_UNAVAILABLE", "پذیرندهٔ پرداخت برای این مطب پیکربندی نشده است.")
+			return
+		}
+		if errors.Is(err, ErrLegacyMerchantBindingMissing) {
+			writeJSONError(w, http.StatusUnprocessableEntity, "LEGACY_PAYMENT_UNBOUND", "تراکنش قدیمی فاقد شناسهٔ اتصال پذیرنده است و به‌صورت خودکار تأیید نمی‌شود.")
+			return
+		}
+		if errors.Is(err, ErrMerchantBindingMismatch) {
+			writeJSONError(w, http.StatusConflict, "MERCHANT_BINDING_MISMATCH", "پذیرندهٔ ثبت‌شدهٔ این تراکنش با مطب فعلی هم‌خوانی ندارد.")
+			return
+		}
 		if errors.Is(err, ErrPaymentAttemptNotFound) {
 			http.Error(w, "Payment attempt not found", http.StatusNotFound)
 			return
@@ -89,8 +108,42 @@ func (h *Handler) handleZarinpalCallback(w http.ResponseWriter, r *http.Request)
 			http.Error(w, "Payment amount mismatch", http.StatusBadRequest)
 			return
 		}
+		if errors.Is(err, ErrGatewayTimeout) || errors.Is(err, ErrGatewayUnavailable) || errors.Is(err, ErrInitiationUncertain) {
+			// Safe resume outcome for transient gateway outages or uncertain initiation.
+			// Background jobs.Supervisor authoritatively reconciles the attempt.
+			regID, rErr := h.service.ResolveRegistrationIDByAuthority(ctx, tenantID, authority)
+			if rErr == nil && regID != uuid.Nil {
+				if c, cErr := r.Cookie("workshop_reg_" + regID.String()); cErr == nil && c.Value != "" {
+					http.SetCookie(w, &http.Cookie{
+						Name:     c.Name,
+						Value:    c.Value,
+						Path:     "/",
+						SameSite: http.SameSiteLaxMode,
+						HttpOnly: true,
+						Secure:   r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https",
+						MaxAge:   86400 * 30,
+					})
+				}
+				http.Redirect(w, r, "/workshops/registrations/"+regID.String(), http.StatusFound)
+				return
+			}
+		}
 		http.Error(w, "Internal payment processing error", http.StatusInternalServerError)
 		return
+	}
+
+	if res.RegistrationID != uuid.Nil {
+		if c, cErr := r.Cookie("workshop_reg_" + res.RegistrationID.String()); cErr == nil && c.Value != "" {
+			http.SetCookie(w, &http.Cookie{
+				Name:     c.Name,
+				Value:    c.Value,
+				Path:     "/",
+				SameSite: http.SameSiteLaxMode,
+				HttpOnly: true,
+				Secure:   r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https",
+				MaxAge:   86400 * 30,
+			})
+		}
 	}
 
 	redirectURL := "/workshops/registrations/" + res.RegistrationID.String() + "?payment_status=" + res.Status
@@ -105,6 +158,7 @@ func (h *Handler) handleZarinpalCallback(w http.ResponseWriter, r *http.Request)
 }
 
 func (h *Handler) handleListAdminPayments(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "private, no-store")
 	tenantID, ok := tenantctx.ID(r.Context())
 	if !ok {
 		writeJSONError(w, http.StatusBadRequest, "NO_TENANT", "شناسه کلینیک یافت نشد.")
@@ -132,6 +186,7 @@ type recordRefundReq struct {
 }
 
 func (h *Handler) handleRecordAdminRefund(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "private, no-store")
 	tenantID, ok := tenantctx.ID(r.Context())
 	if !ok {
 		writeJSONError(w, http.StatusBadRequest, "NO_TENANT", "شناسه کلینیک یافت نشد.")
@@ -157,8 +212,12 @@ func (h *Handler) handleRecordAdminRefund(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	if req.ReferenceNumber == "" {
-		writeJSONError(w, http.StatusBadRequest, "VALIDATION_ERROR", "شماره مرجع بازپرداخت الزامی است.")
+	if len(strings.TrimSpace(req.ReferenceNumber)) < 3 {
+		writeJSONError(w, http.StatusBadRequest, "VALIDATION_ERROR", "شماره مرجع بازپرداخت باید حداقل ۳ کاراکتر باشد.")
+		return
+	}
+	if strings.TrimSpace(req.Reason) == "" {
+		writeJSONError(w, http.StatusBadRequest, "VALIDATION_ERROR", "دلیل ثبت بازپرداخت الزامی است.")
 		return
 	}
 	if req.AmountRials <= 0 {
@@ -180,11 +239,15 @@ func (h *Handler) handleRecordAdminRefund(w http.ResponseWriter, r *http.Request
 			writeJSONError(w, http.StatusNotFound, "NOT_FOUND", "خرید مورد نظر یافت نشد.")
 			return
 		}
-		if errors.Is(err, ErrInvalidPurchaseStatusForRefund) {
-			writeJSONError(w, http.StatusBadRequest, "INVALID_STATUS", "تنها خریدهای با وضعیت refund_required قابل بازپرداخت هستند.")
+		if errors.Is(err, ErrPurchaseAlreadyRefunded) {
+			writeJSONError(w, http.StatusConflict, "ALREADY_REFUNDED", "این خرید قبلاً با شماره مرجع دیگری بازپرداخت شده است.")
 			return
 		}
-		if errors.Is(err, ErrAmountMismatch) {
+		if errors.Is(err, ErrInvalidPurchaseStatusForRefund) {
+			writeJSONError(w, http.StatusBadRequest, "INVALID_STATUS", "این خرید در وضعیت مجاز برای ثبت بازپرداخت نیست.")
+			return
+		}
+		if errors.Is(err, ErrAmountMismatch) || errors.Is(err, ErrInvalidAmount) {
 			writeJSONError(w, http.StatusBadRequest, "AMOUNT_MISMATCH", "مبلغ بازپرداخت با مبلغ خرید همخوانی ندارد.")
 			return
 		}

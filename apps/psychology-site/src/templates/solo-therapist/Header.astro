@@ -1,0 +1,108 @@
+---
+import type { SiteHeaderVM } from '../view-models.js';
+
+interface Props extends SiteHeaderVM {}
+
+const { clinicTitle, navItems, primaryAction } = Astro.props;
+const bookingHref = primaryAction?.href || '/booking';
+const links = navItems.filter((item) => item.href !== bookingHref && item.href !== '/therapists');
+const desktopLinks = links.slice(0, 7);
+---
+
+<header class="fc-sticky-header sticky top-0 z-40 w-full border-b border-base-300/70">
+  <div class="site-container flex min-h-[4.25rem] md:min-h-[5rem] items-center justify-between gap-3">
+    <div class="flex items-center gap-2.5 min-w-0">
+      <div class="lg:hidden shrink-0">
+        <details class="fc-mobile-details">
+          <summary
+            class="inline-flex items-center justify-center w-10 h-10 rounded-full bg-base-200 text-base-content hover:bg-base-300"
+            aria-label="باز کردن منو"
+          >
+            <svg xmlns="http://www.w3.org/2000/svg" class="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true">
+              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16" />
+            </svg>
+          </summary>
+
+          <div class="fc-drawer-backdrop hidden">
+            <div class="fc-drawer-panel p-6 flex flex-col justify-between shadow-2xl border-e border-base-300">
+              <div class="flex flex-col gap-5">
+                <div class="border-b border-base-200 pb-4">
+                  <span class="block font-bold text-base text-primary truncate">{clinicTitle}</span>
+                  <span class="block text-xs fc-muted mt-1">مطب تخصصی روان‌شناسی</span>
+                </div>
+                <nav class="flex flex-col gap-2" aria-label="ناوبری موبایل">
+                  {links.map((item) => (
+                    <a
+                      href={item.href}
+                      class:list={[
+                        'rounded-xl px-3.5 py-2.5 text-sm font-semibold block',
+                        item.isActive ? 'bg-primary/10 text-primary' : 'text-base-content hover:bg-base-200',
+                      ]}
+                      aria-current={item.isActive ? 'page' : undefined}
+                    >
+                      {item.label}
+                    </a>
+                  ))}
+                </nav>
+              </div>
+
+              <div class="pt-4 border-t border-base-200">
+                <a
+                  href={bookingHref}
+                  class="btn btn-secondary w-full rounded-full text-sm font-semibold"
+                >
+                  {primaryAction?.label || 'رزرو آنلاین نوبت'}
+                </a>
+              </div>
+            </div>
+          </div>
+        </details>
+      </div>
+
+      <a href="/" class="flex items-center gap-2.5 min-w-0 rounded-xl py-1">
+        <span class="inline-flex items-center justify-center w-9 h-9 md:w-10 md:h-10 rounded-full bg-primary text-primary-content shrink-0 shadow-xs">
+          <svg xmlns="http://www.w3.org/2000/svg" class="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true">
+            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" d="M12 4.5a6.5 6.5 0 0 0-6.5 6.5c0 2.15 1.04 4.06 2.65 5.25.55.41.85 1.08.85 1.77V19.5h6v-1.48c0-.69.3-1.36.85-1.77A6.49 6.49 0 0 0 18.5 11 6.5 6.5 0 0 0 12 4.5Z" />
+            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" d="M9.5 19.5h5M12 8.5v4m-2-2h4" />
+          </svg>
+        </span>
+        <span class="flex flex-col min-w-0">
+          <span class="font-bold text-base md:text-lg text-base-content truncate leading-tight">{clinicTitle}</span>
+          <span class="hidden sm:block text-xs fc-muted truncate">روان‌درمانگر و مشاور تخصصی</span>
+        </span>
+      </a>
+    </div>
+
+    <nav class="hidden lg:flex items-center gap-0.5 xl:gap-1 rounded-full bg-base-200 p-1 shrink-0" aria-label="ناوبری اصلی">
+      {desktopLinks.map((item) => (
+        <a
+          href={item.href}
+          class:list={[
+            'px-2.5 xl:px-3.5 py-1.5 rounded-full text-xs xl:text-sm font-semibold whitespace-nowrap',
+            item.isActive ? 'fc-surface-card text-primary shadow-xs' : 'fc-muted hover:text-base-content',
+          ]}
+          aria-current={item.isActive ? 'page' : undefined}
+        >
+          {item.label}
+        </a>
+      ))}
+    </nav>
+
+    <div class="flex items-center gap-2.5 shrink-0">
+      <a
+        href={bookingHref}
+        class="btn btn-secondary btn-sm md:btn-md rounded-full px-4 md:px-6 text-xs md:text-sm font-semibold shadow-xs inline-flex items-center gap-1.5"
+        aria-current={navItems.some((i) => i.href === bookingHref && i.isActive) ? 'page' : undefined}
+      >
+        <svg xmlns="http://www.w3.org/2000/svg" class="w-4 h-4 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true">
+          <rect width="18" height="18" x="3" y="4" rx="2" ry="2" stroke-width="2" />
+          <line x1="16" x2="16" y1="2" y2="6" stroke-width="2" />
+          <line x1="8" x2="8" y1="2" y2="6" stroke-width="2" />
+          <line x1="3" x2="21" y1="10" y2="10" stroke-width="2" />
+        </svg>
+        <span class="sm:hidden">رزرو نوبت</span>
+        <span class="hidden sm:inline">{primaryAction?.label || 'رزرو آنلاین نوبت'}</span>
+      </a>
+    </div>
+  </div>
+</header>

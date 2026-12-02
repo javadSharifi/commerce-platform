@@ -1,6 +1,80 @@
 import { test, describe } from 'node:test';
 import assert from 'node:assert';
+import { readFileSync } from 'node:fs';
 import { PsychologyApiClient, ApiClientError } from '../dist/index.js';
+
+test('OpenAPI describes the mounted blog, buyer, course and media contracts', () => {
+  const spec = readFileSync(new URL('../../contracts/psychology/openapi.yaml', import.meta.url), 'utf8');
+  const section = (heading) => {
+    const lines = spec.split('\n');
+    const start = lines.indexOf(heading);
+    assert.notStrictEqual(start, -1, heading);
+    const indent = heading.length - heading.trimStart().length;
+    const end = lines.findIndex((line, index) =>
+      index > start && line.trim() && !line.trimStart().startsWith('#') &&
+      line.length - line.trimStart().length <= indent
+    );
+    return lines.slice(start + 1, end < 0 ? undefined : end).join('\n');
+  };
+
+  const blog = section('  /public/blog:');
+  assert.match(blog, /type: array\s+items:\s+\$ref: '#\/components\/schemas\/PublicBlogPostItem'/);
+  assert.match(blog, /'404':[\s\S]+ErrorResponse/);
+  assert.match(section('  /public/blog/{slug}:'), /PublicBlogPostDetail/);
+  const buyer = section('  /account/auth/me:');
+  assert.match(buyer, /'200':[\s\S]+private, no-store[\s\S]+BuyerAccountMe/);
+  assert.match(buyer, /'401':[\s\S]+ErrorResponse[\s\S]+'404':[\s\S]+ErrorResponse/);
+  assert.doesNotMatch(spec, /^  \/account\/(me|profile):/m);
+
+  const courseItem = section('    PublicCourseItem:');
+  const courseDetail = section('    PublicCourseDetail:');
+  assert.match(courseItem, /required:[\s\S]+- lessons_count\s+properties:/);
+  for (const course of [courseItem, courseDetail]) {
+    assert.match(course, /cover_media_id:\s+type: string\s+format: uuid/);
+    assert.match(course, /enum: \[published\]/);
+    assert.doesNotMatch(course, /cover_url|nullable: true|total_lessons_count|total_duration_seconds/);
+  }
+  assert.match(section('  /public/media/{id}/image:'), /'302':[\s\S]+Location:[\s\S]+'404':[\s\S]+text\/plain/);
+  const stream = section('  /public/media/{id}/stream-url:');
+  assert.match(stream, /'200':[\s\S]+StreamUrlResponse[\s\S]+'400':[\s\S]+ErrorResponse/);
+  assert.match(section('    StreamUrlResponse:'), /mime_type:[\s\S]+size_bytes:/);
+});
+
+describe('PsychologyApiClient - response handling', () => {
+  const clientWith = (respond) => new PsychologyApiClient({
+    baseUrl: 'http://localhost:8080',
+    fetch: async () => respond(),
+  });
+
+  test('an endpoint that declares no body can return 204, 205 or an empty 200', async () => {
+    for (const status of [204, 205, 200]) {
+      const client = clientWith(() => new Response(null, { status }));
+      assert.strictEqual(await client.request('/fixture', { method: 'DELETE' }, 'empty'), undefined);
+    }
+  });
+
+  test('JSON endpoints report an invalid response for an absent or malformed success body', async () => {
+    for (const [body, status] of [[null, 204], [null, 200], ['<html>error</html>', 200]]) {
+      const client = clientWith(() => new Response(body, { status }));
+      await assert.rejects(() => client.getBuyerMe(), { name: 'ApiClientError', status, code: 'INVALID_RESPONSE' });
+    }
+  });
+
+  test('JSON errors preserve their details and reject unstructured error payloads', async () => {
+    const details = { source: 'fixture' };
+    const structured = clientWith(() => Response.json({ code: 'UNAUTHORIZED', message: 'نشست معتبر نیست', details }, { status: 401 }));
+    await assert.rejects(() => structured.getBuyerMe(), {
+      name: 'ApiClientError', status: 401, code: 'UNAUTHORIZED', message: 'نشست معتبر نیست', details,
+    });
+    await assert.rejects(() => structured.request('/fixture', {}, 'empty'), { status: 401, code: 'UNAUTHORIZED' });
+    for (const body of [null, 'null', '[]', '{"code":"UNAUTHORIZED"}', 'origin unavailable']) {
+      const client = clientWith(() => new Response(body, { status: 404 }));
+      await assert.rejects(() => client.getBuyerMe(), {
+        name: 'ApiClientError', status: 404, code: 'HTTP_ERROR', message: 'Request failed with status 404',
+      });
+    }
+  });
+});
 
 describe('PsychologyApiClient - Blog & Media Endpoints', () => {
   test('listPublicBlogPosts calls correct endpoint and returns published posts', async () => {
@@ -10,6 +84,7 @@ describe('PsychologyApiClient - Blog & Media Endpoints', () => {
         title: 'مقاله ۱',
         slug: 'post-1',
         seo_description: 'توضیحات ۱',
+        is_featured: false,
         published_at: '2026-11-15T10:00:00Z',
       },
     ];
@@ -78,6 +153,8 @@ describe('PsychologyApiClient - Blog & Media Endpoints', () => {
           JSON.stringify({
             stream_url: 'https://storage.parspack.com/assets/video.mp4?X-Amz-Expires=300',
             expires_in_seconds: 300,
+            mime_type: 'video/mp4',
+            size_bytes: 128000,
           }),
           { status: 200 }
         );
@@ -86,6 +163,8 @@ describe('PsychologyApiClient - Blog & Media Endpoints', () => {
 
     const stream = await client.getPublicMediaStreamUrl('med-123');
     assert.strictEqual(stream.expires_in_seconds, 300);
+    assert.strictEqual(stream.mime_type, 'video/mp4');
+    assert.strictEqual(stream.size_bytes, 128000);
     assert.ok(stream.stream_url.includes('X-Amz-Expires=300'));
   });
 
@@ -511,6 +590,7 @@ describe('PsychologyApiClient - Booking & Therapist Endpoints (PSY-2.1)', () => 
 
 describe('PsychologyApiClient - Courses & Buyer Endpoints (Phase 3 - PSY-3.1)', () => {
   test('public courses listing, detail, and free preview stream', async () => {
+    const cover = 'b58e9fea-6465-40e2-a459-a9111a19b686';
     const mockCourses = [
       {
         id: 'c-1',
@@ -521,13 +601,14 @@ describe('PsychologyApiClient - Courses & Buyer Endpoints (Phase 3 - PSY-3.1)', 
         price_rials: 15000000,
         status: 'published',
         published_at: '2026-11-20T10:00:00Z',
-        total_lessons_count: 5,
-        total_duration_seconds: 3600,
+        cover_media_id: cover,
+        lessons_count: 2,
       },
     ];
 
+    const { lessons_count, ...course } = mockCourses[0];
     const mockDetail = {
-      ...mockCourses[0],
+      ...course,
       lessons: [
         {
           id: 'l-1',
@@ -575,9 +656,12 @@ describe('PsychologyApiClient - Courses & Buyer Endpoints (Phase 3 - PSY-3.1)', 
     const courses = await client.listPublicCourses();
     assert.strictEqual(courses.length, 1);
     assert.strictEqual(courses[0].slug, 'anxiety-management');
+    assert.strictEqual(courses[0].cover_media_id, cover);
+    assert.strictEqual(courses[0].lessons_count, lessons_count);
 
     const detail = await client.getPublicCourse('anxiety-management');
     assert.strictEqual(detail.lessons.length, 2);
+    assert.strictEqual(detail.cover_media_id, cover);
     assert.strictEqual(detail.lessons[0].is_free_preview, true);
 
     const stream = await client.getPublicLessonPreviewStream('anxiety-management', 'l-1');
@@ -586,7 +670,13 @@ describe('PsychologyApiClient - Courses & Buyer Endpoints (Phase 3 - PSY-3.1)', 
   });
 
   test('buyer OTP auth, entitlements, and private lesson stream', async () => {
-    let verifiedSessionToken = '';
+    const buyerCookie = 'buyer_session_token=fixture-buyer-session';
+    const account = {
+      id: 'buyer-1',
+      phone: '09123456789',
+      full_name: 'سارا رضایی',
+      status: 'active',
+    };
 
     const mockFetch = async (url, init) => {
       const u = url.toString();
@@ -608,24 +698,21 @@ describe('PsychologyApiClient - Courses & Buyer Endpoints (Phase 3 - PSY-3.1)', 
       if (u.endsWith('/account/auth/otp/verify')) {
         const body = JSON.parse(init.body);
         assert.strictEqual(body.code, '123456');
-        verifiedSessionToken = 'buyer-sess-token-xyz';
         return new Response(
           JSON.stringify({
-            session_token: verifiedSessionToken,
             expires_at: '2026-11-27T10:00:00Z',
-            account: {
-              id: 'buyer-1',
-              phone: '09123456789',
-              full_name: 'سارا رضایی',
-              status: 'active',
-            },
+            account,
           }),
-          { status: 200 }
+          { status: 200, headers: { 'Set-Cookie': buyerCookie } }
         );
       }
 
+      if (u.endsWith('/v1/account/auth/me')) {
+        assert.strictEqual(headers.Cookie, buyerCookie);
+        return Response.json(account, { headers: { 'Cache-Control': 'private, no-store' } });
+      }
       if (u.endsWith('/account/courses')) {
-        assert.strictEqual(headers['Authorization'], 'Bearer buyer-sess-token-xyz');
+        assert.strictEqual(headers.Cookie, buyerCookie);
         return new Response(
           JSON.stringify([
             {
@@ -642,7 +729,7 @@ describe('PsychologyApiClient - Courses & Buyer Endpoints (Phase 3 - PSY-3.1)', 
       }
 
       if (u.endsWith('/lessons/l-2/stream')) {
-        assert.strictEqual(headers['Authorization'], 'Bearer buyer-sess-token-xyz');
+        assert.strictEqual(headers.Cookie, buyerCookie);
         return new Response(
           JSON.stringify({
             stream_url: 'https://storage.parspack.com/courses/private/l-2.mp4?signed=true',
@@ -653,7 +740,7 @@ describe('PsychologyApiClient - Courses & Buyer Endpoints (Phase 3 - PSY-3.1)', 
         );
       }
 
-      return new Response(JSON.stringify({ code: 'UNAUTHORIZED' }), { status: 401 });
+      return Response.json({ code: 'UNAUTHORIZED', message: 'نشست معتبر نیست' }, { status: 401 });
     };
 
     const client = new PsychologyApiClient({
@@ -667,18 +754,19 @@ describe('PsychologyApiClient - Courses & Buyer Endpoints (Phase 3 - PSY-3.1)', 
 
     // 2. Verify OTP
     const verifyRes = await client.verifyBuyerOTP({ phone: '09123456789', code: '123456' });
-    assert.strictEqual(verifyRes.session_token, 'buyer-sess-token-xyz');
+    assert.strictEqual('session_token' in verifyRes, false);
     assert.strictEqual(verifyRes.account.full_name, 'سارا رضایی');
 
-    // 3. Buyer Client with token
+    // 3. Buyer client with its session cookie
     const buyerClient = new PsychologyApiClient({
       baseUrl: 'http://localhost:8080',
       headers: {
-        Authorization: `Bearer ${verifyRes.session_token}`,
+        Cookie: buyerCookie,
       },
       fetch: mockFetch,
     });
 
+    assert.deepStrictEqual(await buyerClient.getBuyerMe(), account);
     const myCourses = await buyerClient.listMyCourses();
     assert.strictEqual(myCourses.length, 1);
     assert.strictEqual(myCourses[0].course_title_snapshot, 'مدیریت اضطراب فراگیر');
@@ -876,6 +964,52 @@ describe('PsychologyApiClient - Courses & Buyer Endpoints (Phase 3 - PSY-3.1)', 
     assert.strictEqual(checkout.authority, 'A00001234');
     assert.strictEqual(checkout.amount_rials, 15000000);
     assert.strictEqual(checkout.status, 'initiated');
+  });
+
+  test('Buyer Course detail returns archived course syllabus for entitled buyer', async () => {
+    const client = new PsychologyApiClient({
+      baseUrl: 'https://test-clinic.ir',
+      fetch: async (url, init = {}) => {
+        const u = url.toString();
+        const method = init.method || 'GET';
+
+        if (u.endsWith('/v1/account/courses/c-archived') && method === 'GET') {
+          return new Response(
+            JSON.stringify({
+              id: 'c-archived',
+              title: 'دوره آرشیوشده',
+              slug: 'archived-course',
+              description: 'توضیحات دوره',
+              instructor_name: 'دکتر محمدی',
+              price_rials: 15000000,
+              status: 'archived',
+              entitlement_status: 'active',
+              granted_at: '2026-01-01T10:00:00Z',
+              lessons: [
+                {
+                  id: 'les-1',
+                  title: 'جلسه اول',
+                  description: 'شرح',
+                  display_order: 1,
+                  duration_seconds: 900,
+                  is_free_preview: false,
+                },
+              ],
+            }),
+            { status: 200 }
+          );
+        }
+
+        return new Response(JSON.stringify({ code: 'NOT_FOUND' }), { status: 404 });
+      },
+    });
+
+    const detail = await client.getMyCourseDetail('c-archived');
+    assert.strictEqual(detail.id, 'c-archived');
+    assert.strictEqual(detail.status, 'archived');
+    assert.strictEqual(detail.entitlement_status, 'active');
+    assert.strictEqual(detail.lessons.length, 1);
+    assert.strictEqual(detail.lessons[0].id, 'les-1');
   });
 
   test('reports: getAdminReportsMetrics aggregates non-PII metrics', async () => {

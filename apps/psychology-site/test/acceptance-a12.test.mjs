@@ -262,22 +262,21 @@ test('PSY-A12 Acceptance Test: Comprehensive Regression, RTL, Mobile, Zero Clien
     // =========================================================================
     // Step 3: Fallback & Security on Preview
     // =========================================================================
-    // Fallback to minimal when unknown template ID is requested
+    // Fallback to family-clinic when unknown template ID is requested
     const resPrevFallback = await fetchOnHost(`http://127.0.0.1:${sitePort}/preview?template=unregistered_template_999`, {
       headers: { Host: hostA, 'X-Forwarded-Host': hostA },
     });
     assert.strictEqual(resPrevFallback.status, 200);
     const htmlPrevFallback = await resPrevFallback.text();
-    assert.match(htmlPrevFallback, /data-theme="minimal"/);
-    assert.match(htmlPrevFallback, /قالب اختصاصی مینیمال/);
+    assert.match(htmlPrevFallback, /data-theme="family-clinic"/);
 
-    // Fallback to calm-sage when invalid palette ID is requested
+    // Fallback to teal-emerald when invalid palette ID is requested
     const resPrevInvalidPal = await fetchOnHost(`http://127.0.0.1:${sitePort}/preview?palette=unregistered_palette_xyz`, {
       headers: { Host: hostA, 'X-Forwarded-Host': hostA },
     });
     assert.strictEqual(resPrevInvalidPal.status, 200);
     const htmlPrevInvalidPal = await resPrevInvalidPal.text();
-    assert.match(htmlPrevInvalidPal, /data-palette="calm-sage"/);
+    assert.match(htmlPrevInvalidPal, /data-palette="teal-emerald"/);
 
     // =========================================================================
     // Step 4: Appearance Save and Outbox Processing Simulation

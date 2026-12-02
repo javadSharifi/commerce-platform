@@ -28,6 +28,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 // TestSiteSettings_SchemaRLSGuard verifies that the database schema mandates
@@ -548,8 +549,8 @@ func TestSiteSettings_PaletteIdMigrationAndSeedIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("palette_id column missing from site_settings: %v", err)
 	}
-	if !strings.Contains(colDefault, "calm-sage") {
-		t.Fatalf("expected palette_id default to contain 'calm-sage', got %q", colDefault)
+	if !strings.Contains(colDefault, "teal-emerald") {
+		t.Fatalf("expected palette_id default to contain 'teal-emerald', got %q", colDefault)
 	}
 	if isNullable != "NO" {
 		t.Fatalf("palette_id must be NOT NULL, got is_nullable=%q", isNullable)
@@ -1146,5 +1147,243 @@ func TestAdminAppearance_LiveHttpGuardAndIsolation(t *testing.T) {
 	router.ServeHTTP(recBadField, reqBadField)
 	if recBadField.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 when sending template_version, got %d: %s", recBadField.Code, recBadField.Body.String())
+	}
+}
+
+// TestSiteSettings_AtomicPartialAppearancePreservation verifies P6-T08 on live PostgreSQL
+// under app_user + FORCE RLS:
+// 1. First write with omitted radius/scale establishes explicit ('md', 'md') defaults.
+// 2. Two-connection serialized disjoint updates (one sets radius='lg', one sets scale='sm')
+//    preserve both fields without clobbering across lock acquisition.
+// 3. Concurrent goroutines running UpdateAppearance with disjoint fields preserve both.
+// 4. Content (UpdateProfile) and partial appearance (UpdateAppearance) overlap cleanly.
+// 5. DB rollback on outbox failure reverts both appearance changes and outbox event.
+func TestSiteSettings_AtomicPartialAppearancePreservation(t *testing.T) {
+	ctx := context.Background()
+	pool := dbfixture.Connect(t, dbfixture.AppDSN, "app_user")
+	store := db.NewStore(pool)
+	svc := settings.NewServiceWithStore(store)
+
+	tenantA := uuid.New()
+	tenantB := uuid.New()
+	slugA := "p6t08-a-" + tenantA.String()[:8]
+	slugB := "p6t08-b-" + tenantB.String()[:8]
+	hostA := slugA + ".psychology.ir"
+	hostB := slugB + ".psychology.ir"
+
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO tenants (id, name, slug, status)
+		VALUES ($1, $2, $3, 'active'), ($4, $5, $6, 'active')
+	`, tenantA, "کلینیک اول", slugA, tenantB, "کلینیک دوم", slugB); err != nil {
+		t.Fatalf("insert test tenants: %v", err)
+	}
+	defer func() {
+		_, _ = pool.Exec(context.Background(), "DELETE FROM tenants WHERE id IN ($1, $2)", tenantA, tenantB)
+	}()
+
+	ctxA := tenantctx.With(ctx, tenantA)
+	ctxB := tenantctx.With(ctx, tenantB)
+
+	for _, pair := range []struct {
+		c    context.Context
+		host string
+	}{{ctxA, hostA}, {ctxB, hostB}} {
+		if err := store.WithTenantTx(pair.c, func(tx pgx.Tx, tid uuid.UUID) error {
+			_, err := tx.Exec(ctx, `
+				INSERT INTO domains (id, tenant_id, host, is_primary, is_verified, verified_at)
+				VALUES ($1, $2, $3, true, true, now())
+			`, uuid.New(), tid, pair.host)
+			return err
+		}); err != nil {
+			t.Fatalf("seed domain %s: %v", pair.host, err)
+		}
+	}
+
+	// 1. First write on a brand-new tenant with no site_settings row yet and omitted radius/scale.
+	first, err := svc.UpdateAppearance(ctxA, tenantA, settings.UpdateAppearanceParams{
+		TemplateID: "clinical",
+		PaletteID:  "calm-sage",
+	})
+	if err != nil {
+		t.Fatalf("first UpdateAppearance failed: %v", err)
+	}
+	if first.ThemeRadius != "md" || first.ThemeScale != "md" {
+		t.Fatalf("expected explicit defaults md/md on first write, got %+v", first)
+	}
+
+	// 2. Deterministic two-connection disjoint updates across PostgreSQL row locks:
+	// Tx1 writes radius='lg' (omits scale) and holds row lock until Tx2 is blocked on UpsertSiteAppearance.
+	// Tx2 writes scale='sm' (omits radius). Once Tx1 commits, Tx2 must observe and preserve radius='lg'.
+	tx1Locked := make(chan struct{})
+	releaseTx1 := make(chan struct{})
+	tx1ErrCh := make(chan error, 1)
+	tx2ResCh := make(chan settingsdb.UpsertSiteAppearanceRow, 1)
+	tx2ErrCh := make(chan error, 1)
+
+	go func() {
+		tx1ErrCh <- store.WithTenantTx(ctxA, func(tx pgx.Tx, tid uuid.UUID) error {
+			_, err := settingsdb.New(tx).UpsertSiteAppearance(ctx, settingsdb.UpsertSiteAppearanceParams{
+				TenantID:        pgtype.UUID{Bytes: tid, Valid: true},
+				TemplateID:      "clinical",
+				TemplateVersion: "1.0.0",
+				PaletteID:       "calm-sage",
+				ThemeRadius:     "lg",
+				ThemeScale:      "",
+			})
+			if err != nil {
+				return err
+			}
+			close(tx1Locked)
+			<-releaseTx1
+			return nil
+		})
+	}()
+
+	<-tx1Locked
+	go func() {
+		var row settingsdb.UpsertSiteAppearanceRow
+		err := store.WithTenantTx(ctxA, func(tx pgx.Tx, tid uuid.UUID) error {
+			var err error
+			row, err = settingsdb.New(tx).UpsertSiteAppearance(ctx, settingsdb.UpsertSiteAppearanceParams{
+				TenantID:        pgtype.UUID{Bytes: tid, Valid: true},
+				TemplateID:      "clinical",
+				TemplateVersion: "1.0.0",
+				PaletteID:       "ocean-trust",
+				ThemeRadius:     "",
+				ThemeScale:      "sm",
+			})
+			return err
+		})
+		tx2ResCh <- row
+		tx2ErrCh <- err
+	}()
+
+	// Give tx2 a moment to block on PostgreSQL's row lock, then release tx1.
+	time.Sleep(50 * time.Millisecond)
+	close(releaseTx1)
+
+	if err := <-tx1ErrCh; err != nil {
+		t.Fatalf("tx1 disjoint update failed: %v", err)
+	}
+	if err := <-tx2ErrCh; err != nil {
+		t.Fatalf("tx2 disjoint update failed: %v", err)
+	}
+	tx2Row := <-tx2ResCh
+	if tx2Row.ThemeRadius != "lg" || tx2Row.ThemeScale != "sm" {
+		t.Fatalf("disjoint two-connection update clobbered omitted field: got radius=%q scale=%q, want lg/sm",
+			tx2Row.ThemeRadius, tx2Row.ThemeScale)
+	}
+
+	// 3. Concurrent service-level disjoint updates (plus concurrent first writes on tenantB) preserve both fields.
+	var wg sync.WaitGroup
+	var errB1, errB2 error
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_, errB1 = svc.UpdateAppearance(ctxB, tenantB, settings.UpdateAppearanceParams{
+			TemplateID:  "editorial",
+			PaletteID:   "stitch-editorial",
+			ThemeRadius: "sm",
+		})
+	}()
+	go func() {
+		defer wg.Done()
+		_, errB2 = svc.UpdateAppearance(ctxB, tenantB, settings.UpdateAppearanceParams{
+			TemplateID: "editorial",
+			PaletteID:  "stitch-editorial",
+			ThemeScale: "lg",
+		})
+	}()
+	wg.Wait()
+	if errB1 != nil || errB2 != nil {
+		t.Fatalf("concurrent first-write UpdateAppearance failed: err1=%v err2=%v", errB1, errB2)
+	}
+	appB, err := svc.GetAppearance(ctxB, tenantB)
+	if err != nil {
+		t.Fatalf("GetAppearance tenantB: %v", err)
+	}
+	if appB.ThemeRadius != "sm" || appB.ThemeScale != "lg" {
+		t.Fatalf("concurrent first-write disjoint updates lost field: %+v", appB)
+	}
+
+	// 4. Content and partial appearance overlap: profile fields and omitted appearance fields both survive.
+	var errProf, errApp error
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_, errProf = svc.UpdateProfile(ctxA, tenantA, settings.UpdateProfileParams{
+			Title:       "کلینیک اول هم‌زمان",
+			Description: "توضیحات جدید",
+			Phone:       "02133333333",
+			Address:     "تهران",
+		})
+	}()
+	go func() {
+		defer wg.Done()
+		_, errApp = svc.UpdateAppearance(ctxA, tenantA, settings.UpdateAppearanceParams{
+			TemplateID: "editorial",
+			PaletteID:  "stitch-editorial",
+			// Omit both ThemeRadius ('lg') and ThemeScale ('sm').
+		})
+	}()
+	wg.Wait()
+	if errProf != nil || errApp != nil {
+		t.Fatalf("concurrent profile/appearance overlap failed: errProf=%v errApp=%v", errProf, errApp)
+	}
+	mergedA, err := svc.GetSettings(ctxA, tenantA)
+	if err != nil {
+		t.Fatalf("GetSettings tenantA: %v", err)
+	}
+	if mergedA.Title != "کلینیک اول هم‌زمان" || mergedA.Phone != "02133333333" {
+		t.Fatalf("profile update lost during appearance overlap: %+v", mergedA)
+	}
+	if mergedA.TemplateID != "editorial" || mergedA.PaletteID != "stitch-editorial" || mergedA.ThemeRadius != "lg" || mergedA.ThemeScale != "sm" {
+		t.Fatalf("omitted appearance fields lost during profile overlap: %+v", mergedA)
+	}
+
+	// 5. DB rollback: failed transaction after UpsertSiteAppearance rolls back both appearance and outbox.
+	var outboxBefore int
+	if err := store.WithTenantTx(ctxA, func(tx pgx.Tx, tid uuid.UUID) error {
+		return tx.QueryRow(ctx, "SELECT count(*) FROM outbox_events WHERE tenant_id = $1", tid).Scan(&outboxBefore)
+	}); err != nil {
+		t.Fatalf("count outbox before rollback: %v", err)
+	}
+
+	rollbackErr := errors.New("simulated outbox failure")
+	err = store.WithTenantTx(ctxA, func(tx pgx.Tx, tid uuid.UUID) error {
+		if _, err := settingsdb.New(tx).UpsertSiteAppearance(ctx, settingsdb.UpsertSiteAppearanceParams{
+			TenantID:        pgtype.UUID{Bytes: tid, Valid: true},
+			TemplateID:      "minimal",
+			TemplateVersion: "1.0.0",
+			PaletteID:       "warm-sand",
+			ThemeRadius:     "sm",
+			ThemeScale:      "",
+		}); err != nil {
+			return err
+		}
+		if err := cache.InsertCacheInvalidationEvent(ctx, tx, tid, "site.updated", hostA, []string{"/"}); err != nil {
+			return err
+		}
+		return rollbackErr
+	})
+	if !errors.Is(err, rollbackErr) {
+		t.Fatalf("expected rollbackErr, got %v", err)
+	}
+
+	afterRollback, err := svc.GetAppearance(ctxA, tenantA)
+	if err != nil {
+		t.Fatalf("GetAppearance after rollback: %v", err)
+	}
+	if afterRollback.TemplateID != "editorial" || afterRollback.PaletteID != "stitch-editorial" || afterRollback.ThemeRadius != "lg" || afterRollback.ThemeScale != "sm" {
+		t.Fatalf("rollback leaked partial appearance mutation: %+v", afterRollback)
+	}
+	var outboxAfter int
+	if err := store.WithTenantTx(ctxA, func(tx pgx.Tx, tid uuid.UUID) error {
+		return tx.QueryRow(ctx, "SELECT count(*) FROM outbox_events WHERE tenant_id = $1", tid).Scan(&outboxAfter)
+	}); err != nil {
+		t.Fatalf("count outbox after rollback: %v", err)
+	}
+	if outboxAfter != outboxBefore {
+		t.Fatalf("rollback leaked outbox event: before=%d after=%d", outboxBefore, outboxAfter)
 	}
 }

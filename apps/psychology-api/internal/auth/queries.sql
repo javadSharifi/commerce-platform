@@ -27,6 +27,9 @@ WHERE token_hash = $1 AND expires_at > now();
 DELETE FROM panel_sessions
 WHERE token_hash = $1;
 
+-- name: SetPanelMembershipDiscoverySession :exec
+SELECT set_config('app.panel_session_id', sqlc.arg(session_id)::text, true);
+
 -- name: ListMembershipsByUserID :many
 SELECT m.id, m.tenant_id, m.user_id, m.role, m.created_at, m.updated_at,
        t.name as tenant_name, t.slug as tenant_slug

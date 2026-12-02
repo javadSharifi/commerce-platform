@@ -8,10 +8,10 @@ html[data-palette="calm-sage"] {
   --color-base-content: #1f2937;
   --color-primary: #3b7a57;
   --color-primary-content: #ffffff;
-  --color-secondary: #5c8374;
+  --color-secondary: #4e7566;
   --color-secondary-content: #ffffff;
   --color-accent: #84a98c;
-  --color-accent-content: #ffffff;
+  --color-accent-content: #1f2937;
   --color-neutral: #2d3748;
   --color-neutral-content: #f7fafc;
 }
@@ -26,7 +26,7 @@ html[data-palette="ocean-trust"] {
   --color-primary-content: #ffffff;
   --color-secondary: #38bdf8;
   --color-secondary-content: #0f172a;
-  --color-accent: #0284c7;
+  --color-accent: #0369a1;
   --color-accent-content: #ffffff;
   --color-neutral: #1e293b;
   --color-neutral-content: #f8fafc;
@@ -41,9 +41,9 @@ html[data-palette="warm-sand"] {
   --color-primary: #b45309;
   --color-primary-content: #ffffff;
   --color-secondary: #d97706;
-  --color-secondary-content: #ffffff;
+  --color-secondary-content: #292524;
   --color-accent: #f59e0b;
-  --color-accent-content: #ffffff;
+  --color-accent-content: #292524;
   --color-neutral: #451a03;
   --color-neutral-content: #fef3c7;
 }
@@ -56,10 +56,10 @@ html[data-palette="royal-plum"] {
   --color-base-content: #1e1b4b;
   --color-primary: #7e22ce;
   --color-primary-content: #ffffff;
-  --color-secondary: #a855f7;
+  --color-secondary: #9333ea;
   --color-secondary-content: #ffffff;
   --color-accent: #c084fc;
-  --color-accent-content: #ffffff;
+  --color-accent-content: #1e1b4b;
   --color-neutral: #3b0764;
   --color-neutral-content: #faf5ff;
 }
@@ -84,5 +84,33 @@ html[data-palette="stitch-editorial"] {
 }
 
 html[data-palette="stitch-editorial"] .card.bg-base-100 {
+  background-color: var(--color-surface-card);
+}
+
+html[data-palette="teal-emerald"] {
+  color-scheme: light;
+  --color-base-100: #F7FAFC;
+  --color-base-200: #F1F4F6;
+  --color-base-300: #DAE4E9;
+  --color-surface-card: #FFFFFF;
+  --color-base-content: #181C1E;
+  --color-content-muted: #3F484C;
+  --color-outline-variant: #BEC8CC;
+  --color-primary: #005C70;
+  --color-primary-hover: #004757;
+  --color-primary-content: #FFFFFF;
+  --color-secondary: #006C52;
+  --color-secondary-content: #FFFFFF;
+  --color-secondary-tint: #8FF3CE;
+  --color-secondary-tint-content: #004D3B;
+  --color-tertiary-tint: #FFECDE;
+  --color-tertiary-tint-content: #7C4709;
+  --color-accent: #0F768E;
+  --color-accent-content: #FFFFFF;
+  --color-neutral: #2D3133;
+  --color-neutral-content: #EEF1F3;
+}
+
+html[data-palette="teal-emerald"] .card.bg-base-100 {
   background-color: var(--color-surface-card);
 }

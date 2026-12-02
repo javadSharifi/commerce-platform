@@ -7,7 +7,8 @@ const { badgeText, title, description, primaryCta, secondaryCta } = Astro.props;
 ---
 
 <section class="py-16 md:py-24 bg-base-100 text-center transition-colors">
-  <div class="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8">
+  <div class="site-container">
+    <div class="max-w-3xl mx-auto">
     {badgeText && (
       <div class="inline-flex items-center px-4 py-1.5 rounded-full text-xs font-semibold bg-base-200 text-primary mb-6">
         {badgeText}
@@ -31,6 +32,7 @@ const { badgeText, title, description, primaryCta, secondaryCta } = Astro.props;
           {secondaryCta.label}
         </a>
       )}
+    </div>
     </div>
   </div>
 </section>

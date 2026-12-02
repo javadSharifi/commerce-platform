@@ -1,49 +1,48 @@
 ---
-import type { CourseCardVM } from '../view-models.js';
+import ContentCard from '../shared/ContentCard.astro';
+import { safeInternalHref, safeMediaUrl, type CourseCardVM } from '../view-models.js';
 
 interface Props extends CourseCardVM {}
 
-const { slug, title, instructorName, priceLabel, lessonsCountLabel, coverUrl } = Astro.props;
+const { slug, href, ctaLabel, title, instructorName, priceLabel, lessonsCountLabel, coverUrl } = Astro.props;
+const targetHref = safeInternalHref(href ?? (slug ? `/courses/${slug}` : undefined), '/courses');
+const hasCover = Boolean(safeMediaUrl(coverUrl));
 ---
 
-<div class="card bg-base-100 border border-base-300 hover:border-primary/60 transition-all duration-200 overflow-hidden shadow-xs rounded-xl flex flex-col h-full">
-  {coverUrl ? (
-    <figure class="aspect-video w-full bg-base-200 overflow-hidden relative">
-      <img src={coverUrl} alt={title} class="w-full h-full object-cover" loading="lazy" />
-      {lessonsCountLabel && (
-        <span class="absolute top-2 start-2 badge badge-sm bg-neutral text-neutral-content border-none shadow-xs">
-          {lessonsCountLabel}
-        </span>
-      )}
-    </figure>
-  ) : (
-    <div class="aspect-video w-full bg-base-200 flex items-center justify-center text-base-content/40 text-sm">
-      بدون تصویر
-    </div>
+<ContentCard
+  title={title}
+  href={targetHref}
+  coverUrl={coverUrl}
+  cardClass="card bg-base-100 border border-base-300 hover:border-primary/60 transition-all duration-200 overflow-hidden shadow-xs rounded-xl flex flex-col h-full"
+  bodyClass="card-body p-5 flex flex-col flex-1 justify-between"
+  footerClass="pt-4 border-t border-base-200 flex items-center justify-between mt-auto"
+>
+  {hasCover && lessonsCountLabel && (
+    <span slot="media-overlay" class="absolute top-2 start-2 badge badge-sm bg-neutral text-neutral-content border-none shadow-xs">
+      {lessonsCountLabel}
+    </span>
   )}
 
-  <div class="card-body p-5 flex flex-col flex-1 justify-between">
-    <div>
-      <div class="flex items-center gap-2 mb-2 text-xs text-base-content/70">
-        <span class="w-1.5 h-1.5 rounded-full bg-secondary inline-block"></span>
-        <span>مدرس: {instructorName}</span>
-      </div>
-
-      <h3 class="card-title text-base sm:text-lg font-bold text-base-content mb-3 line-clamp-2">
-        <a href={`/courses/${slug}`} class="hover:text-primary transition-colors">
-          {title}
-        </a>
-      </h3>
+  <div slot="meta" class="flex items-center justify-between gap-2 mb-2 text-xs text-base-content/70">
+    <div class="flex items-center gap-2">
+      <span class="w-1.5 h-1.5 rounded-full bg-secondary inline-block" aria-hidden="true"></span>
+      <span>مدرس: {instructorName}</span>
     </div>
-
-    <div class="pt-4 border-t border-base-200 flex items-center justify-between mt-auto">
-      <div class="flex flex-col">
-        <span class="text-[11px] text-base-content/60">هزینه دوره:</span>
-        <span class="font-bold text-primary text-base">{priceLabel}</span>
-      </div>
-      <a href={`/courses/${slug}`} class="btn btn-sm btn-primary rounded-lg font-medium">
-        مشاهده سرفصل‌ها
-      </a>
-    </div>
+    {!hasCover && lessonsCountLabel && (
+      <span class="badge badge-sm badge-ghost text-xs">{lessonsCountLabel}</span>
+    )}
   </div>
-</div>
+
+  <Fragment slot="footer">
+    <div class="flex flex-col">
+      <span class="text-[11px] text-base-content/65">هزینه دوره:</span>
+      <span class="font-bold text-primary text-base">{priceLabel}</span>
+    </div>
+    <a
+      href={targetHref}
+      class="btn btn-sm btn-primary rounded-lg font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+    >
+      {ctaLabel || 'مشاهده سرفصل‌ها'}
+    </a>
+  </Fragment>
+</ContentCard>

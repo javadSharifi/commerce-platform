@@ -11,6 +11,47 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const completePaymentAttemptInitiation = `-- name: CompletePaymentAttemptInitiation :one
+UPDATE payment_attempts
+SET status = 'initiated',
+    authority = $3::text,
+    error_message = NULL,
+    updated_at = now()
+WHERE tenant_id = $1
+  AND id = $2
+  AND status IN ('initiating', 'initiation_uncertain')
+  AND authority IS NULL
+RETURNING id, tenant_id, purchase_id, provider, authority, amount_rials, status, tracking_code, gateway_ref_id, idempotency_key, error_message, created_at, updated_at, merchant_binding
+`
+
+type CompletePaymentAttemptInitiationParams struct {
+	TenantID  pgtype.UUID
+	ID        pgtype.UUID
+	Authority string
+}
+
+func (q *Queries) CompletePaymentAttemptInitiation(ctx context.Context, arg CompletePaymentAttemptInitiationParams) (PaymentAttempt, error) {
+	row := q.db.QueryRow(ctx, completePaymentAttemptInitiation, arg.TenantID, arg.ID, arg.Authority)
+	var i PaymentAttempt
+	err := row.Scan(
+		&i.ID,
+		&i.TenantID,
+		&i.PurchaseID,
+		&i.Provider,
+		&i.Authority,
+		&i.AmountRials,
+		&i.Status,
+		&i.TrackingCode,
+		&i.GatewayRefID,
+		&i.IdempotencyKey,
+		&i.ErrorMessage,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.MerchantBinding,
+	)
+	return i, err
+}
+
 const createPaymentAttempt = `-- name: CreatePaymentAttempt :one
 INSERT INTO payment_attempts (
     tenant_id,
@@ -19,21 +60,23 @@ INSERT INTO payment_attempts (
     authority,
     amount_rials,
     status,
-    idempotency_key
+    idempotency_key,
+    merchant_binding
 ) VALUES (
-    $1, $2, $3, $4, $5, $6, $7
+    $1, $2, $3, $4, $5, $6, $7, $8
 )
-RETURNING id, tenant_id, purchase_id, provider, authority, amount_rials, status, tracking_code, gateway_ref_id, idempotency_key, error_message, created_at, updated_at
+RETURNING id, tenant_id, purchase_id, provider, authority, amount_rials, status, tracking_code, gateway_ref_id, idempotency_key, error_message, created_at, updated_at, merchant_binding
 `
 
 type CreatePaymentAttemptParams struct {
-	TenantID       pgtype.UUID
-	PurchaseID     pgtype.UUID
-	Provider       string
-	Authority      string
-	AmountRials    int64
-	Status         string
-	IdempotencyKey string
+	TenantID        pgtype.UUID
+	PurchaseID      pgtype.UUID
+	Provider        string
+	Authority       pgtype.Text
+	AmountRials     int64
+	Status          string
+	IdempotencyKey  string
+	MerchantBinding pgtype.Text
 }
 
 func (q *Queries) CreatePaymentAttempt(ctx context.Context, arg CreatePaymentAttemptParams) (PaymentAttempt, error) {
@@ -45,6 +88,7 @@ func (q *Queries) CreatePaymentAttempt(ctx context.Context, arg CreatePaymentAtt
 		arg.AmountRials,
 		arg.Status,
 		arg.IdempotencyKey,
+		arg.MerchantBinding,
 	)
 	var i PaymentAttempt
 	err := row.Scan(
@@ -61,6 +105,7 @@ func (q *Queries) CreatePaymentAttempt(ctx context.Context, arg CreatePaymentAtt
 		&i.ErrorMessage,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.MerchantBinding,
 	)
 	return i, err
 }
@@ -164,8 +209,10 @@ func (q *Queries) CreateRefund(ctx context.Context, arg CreateRefundParams) (Ref
 }
 
 const getActivePaymentAttemptByPurchase = `-- name: GetActivePaymentAttemptByPurchase :one
-SELECT id, tenant_id, purchase_id, provider, authority, amount_rials, status, tracking_code, gateway_ref_id, idempotency_key, error_message, created_at, updated_at FROM payment_attempts
-WHERE tenant_id = $1 AND purchase_id = $2 AND status = 'initiated'
+SELECT id, tenant_id, purchase_id, provider, authority, amount_rials, status, tracking_code, gateway_ref_id, idempotency_key, error_message, created_at, updated_at, merchant_binding FROM payment_attempts
+WHERE tenant_id = $1
+  AND purchase_id = $2
+  AND status IN ('initiating', 'initiated', 'initiation_uncertain')
 ORDER BY created_at DESC
 LIMIT 1
 `
@@ -192,13 +239,14 @@ func (q *Queries) GetActivePaymentAttemptByPurchase(ctx context.Context, arg Get
 		&i.ErrorMessage,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.MerchantBinding,
 	)
 	return i, err
 }
 
 const getPaymentAttemptByAuthority = `-- name: GetPaymentAttemptByAuthority :one
-SELECT id, tenant_id, purchase_id, provider, authority, amount_rials, status, tracking_code, gateway_ref_id, idempotency_key, error_message, created_at, updated_at FROM payment_attempts
-WHERE tenant_id = $1 AND authority = $2
+SELECT id, tenant_id, purchase_id, provider, authority, amount_rials, status, tracking_code, gateway_ref_id, idempotency_key, error_message, created_at, updated_at, merchant_binding FROM payment_attempts
+WHERE tenant_id = $1 AND authority = $2::text
 `
 
 type GetPaymentAttemptByAuthorityParams struct {
@@ -223,12 +271,78 @@ func (q *Queries) GetPaymentAttemptByAuthority(ctx context.Context, arg GetPayme
 		&i.ErrorMessage,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.MerchantBinding,
+	)
+	return i, err
+}
+
+const getPaymentAttemptByID = `-- name: GetPaymentAttemptByID :one
+SELECT id, tenant_id, purchase_id, provider, authority, amount_rials, status, tracking_code, gateway_ref_id, idempotency_key, error_message, created_at, updated_at, merchant_binding FROM payment_attempts
+WHERE tenant_id = $1 AND id = $2
+`
+
+type GetPaymentAttemptByIDParams struct {
+	TenantID pgtype.UUID
+	ID       pgtype.UUID
+}
+
+func (q *Queries) GetPaymentAttemptByID(ctx context.Context, arg GetPaymentAttemptByIDParams) (PaymentAttempt, error) {
+	row := q.db.QueryRow(ctx, getPaymentAttemptByID, arg.TenantID, arg.ID)
+	var i PaymentAttempt
+	err := row.Scan(
+		&i.ID,
+		&i.TenantID,
+		&i.PurchaseID,
+		&i.Provider,
+		&i.Authority,
+		&i.AmountRials,
+		&i.Status,
+		&i.TrackingCode,
+		&i.GatewayRefID,
+		&i.IdempotencyKey,
+		&i.ErrorMessage,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.MerchantBinding,
+	)
+	return i, err
+}
+
+const getPaymentAttemptByIDForUpdate = `-- name: GetPaymentAttemptByIDForUpdate :one
+SELECT id, tenant_id, purchase_id, provider, authority, amount_rials, status, tracking_code, gateway_ref_id, idempotency_key, error_message, created_at, updated_at, merchant_binding FROM payment_attempts
+WHERE tenant_id = $1 AND id = $2
+FOR UPDATE
+`
+
+type GetPaymentAttemptByIDForUpdateParams struct {
+	TenantID pgtype.UUID
+	ID       pgtype.UUID
+}
+
+func (q *Queries) GetPaymentAttemptByIDForUpdate(ctx context.Context, arg GetPaymentAttemptByIDForUpdateParams) (PaymentAttempt, error) {
+	row := q.db.QueryRow(ctx, getPaymentAttemptByIDForUpdate, arg.TenantID, arg.ID)
+	var i PaymentAttempt
+	err := row.Scan(
+		&i.ID,
+		&i.TenantID,
+		&i.PurchaseID,
+		&i.Provider,
+		&i.Authority,
+		&i.AmountRials,
+		&i.Status,
+		&i.TrackingCode,
+		&i.GatewayRefID,
+		&i.IdempotencyKey,
+		&i.ErrorMessage,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.MerchantBinding,
 	)
 	return i, err
 }
 
 const getPaymentAttemptByIdempotencyKey = `-- name: GetPaymentAttemptByIdempotencyKey :one
-SELECT id, tenant_id, purchase_id, provider, authority, amount_rials, status, tracking_code, gateway_ref_id, idempotency_key, error_message, created_at, updated_at FROM payment_attempts
+SELECT id, tenant_id, purchase_id, provider, authority, amount_rials, status, tracking_code, gateway_ref_id, idempotency_key, error_message, created_at, updated_at, merchant_binding FROM payment_attempts
 WHERE tenant_id = $1 AND idempotency_key = $2
 `
 
@@ -254,6 +368,7 @@ func (q *Queries) GetPaymentAttemptByIdempotencyKey(ctx context.Context, arg Get
 		&i.ErrorMessage,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.MerchantBinding,
 	)
 	return i, err
 }
@@ -342,7 +457,7 @@ func (q *Queries) GetRefundByReference(ctx context.Context, arg GetRefundByRefer
 }
 
 const getVerifiedPaymentAttemptByPurchase = `-- name: GetVerifiedPaymentAttemptByPurchase :one
-SELECT id, tenant_id, purchase_id, provider, authority, amount_rials, status, tracking_code, gateway_ref_id, idempotency_key, error_message, created_at, updated_at FROM payment_attempts
+SELECT id, tenant_id, purchase_id, provider, authority, amount_rials, status, tracking_code, gateway_ref_id, idempotency_key, error_message, created_at, updated_at, merchant_binding FROM payment_attempts
 WHERE tenant_id = $1 AND purchase_id = $2 AND status = 'verified'
 ORDER BY created_at DESC
 LIMIT 1
@@ -370,12 +485,13 @@ func (q *Queries) GetVerifiedPaymentAttemptByPurchase(ctx context.Context, arg G
 		&i.ErrorMessage,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.MerchantBinding,
 	)
 	return i, err
 }
 
 const listPaymentAttemptsByPurchase = `-- name: ListPaymentAttemptsByPurchase :many
-SELECT id, tenant_id, purchase_id, provider, authority, amount_rials, status, tracking_code, gateway_ref_id, idempotency_key, error_message, created_at, updated_at FROM payment_attempts
+SELECT id, tenant_id, purchase_id, provider, authority, amount_rials, status, tracking_code, gateway_ref_id, idempotency_key, error_message, created_at, updated_at, merchant_binding FROM payment_attempts
 WHERE tenant_id = $1 AND purchase_id = $2
 ORDER BY created_at DESC
 `
@@ -408,6 +524,7 @@ func (q *Queries) ListPaymentAttemptsByPurchase(ctx context.Context, arg ListPay
 			&i.ErrorMessage,
 			&i.CreatedAt,
 			&i.UpdatedAt,
+			&i.MerchantBinding,
 		); err != nil {
 			return nil, err
 		}
@@ -504,9 +621,9 @@ func (q *Queries) ListRefundsByPurchase(ctx context.Context, arg ListRefundsByPu
 }
 
 const listStalePaymentAttempts = `-- name: ListStalePaymentAttempts :many
-SELECT id, tenant_id, purchase_id, provider, authority, amount_rials, status, tracking_code, gateway_ref_id, idempotency_key, error_message, created_at, updated_at FROM payment_attempts
+SELECT id, tenant_id, purchase_id, provider, authority, amount_rials, status, tracking_code, gateway_ref_id, idempotency_key, error_message, created_at, updated_at, merchant_binding FROM payment_attempts
 WHERE tenant_id = $1
-  AND status = 'initiated'
+  AND status IN ('initiating', 'initiated')
   AND created_at <= $2
 ORDER BY created_at ASC
 LIMIT $3
@@ -541,6 +658,7 @@ func (q *Queries) ListStalePaymentAttempts(ctx context.Context, arg ListStalePay
 			&i.ErrorMessage,
 			&i.CreatedAt,
 			&i.UpdatedAt,
+			&i.MerchantBinding,
 		); err != nil {
 			return nil, err
 		}
@@ -552,6 +670,118 @@ func (q *Queries) ListStalePaymentAttempts(ctx context.Context, arg ListStalePay
 	return items, nil
 }
 
+const markPaymentAttemptInitiationFailed = `-- name: MarkPaymentAttemptInitiationFailed :one
+UPDATE payment_attempts
+SET status = 'failed',
+    error_message = COALESCE($3, error_message),
+    updated_at = now()
+WHERE tenant_id = $1
+  AND id = $2
+  AND status IN ('initiating', 'initiation_uncertain')
+  AND authority IS NULL
+RETURNING id, tenant_id, purchase_id, provider, authority, amount_rials, status, tracking_code, gateway_ref_id, idempotency_key, error_message, created_at, updated_at, merchant_binding
+`
+
+type MarkPaymentAttemptInitiationFailedParams struct {
+	TenantID     pgtype.UUID
+	ID           pgtype.UUID
+	ErrorMessage pgtype.Text
+}
+
+func (q *Queries) MarkPaymentAttemptInitiationFailed(ctx context.Context, arg MarkPaymentAttemptInitiationFailedParams) (PaymentAttempt, error) {
+	row := q.db.QueryRow(ctx, markPaymentAttemptInitiationFailed, arg.TenantID, arg.ID, arg.ErrorMessage)
+	var i PaymentAttempt
+	err := row.Scan(
+		&i.ID,
+		&i.TenantID,
+		&i.PurchaseID,
+		&i.Provider,
+		&i.Authority,
+		&i.AmountRials,
+		&i.Status,
+		&i.TrackingCode,
+		&i.GatewayRefID,
+		&i.IdempotencyKey,
+		&i.ErrorMessage,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.MerchantBinding,
+	)
+	return i, err
+}
+
+const markPaymentAttemptInitiationUncertain = `-- name: MarkPaymentAttemptInitiationUncertain :one
+UPDATE payment_attempts
+SET status = 'initiation_uncertain',
+    error_message = COALESCE($3, error_message),
+    updated_at = now()
+WHERE tenant_id = $1
+  AND id = $2
+  AND status = 'initiating'
+  AND authority IS NULL
+RETURNING id, tenant_id, purchase_id, provider, authority, amount_rials, status, tracking_code, gateway_ref_id, idempotency_key, error_message, created_at, updated_at, merchant_binding
+`
+
+type MarkPaymentAttemptInitiationUncertainParams struct {
+	TenantID     pgtype.UUID
+	ID           pgtype.UUID
+	ErrorMessage pgtype.Text
+}
+
+func (q *Queries) MarkPaymentAttemptInitiationUncertain(ctx context.Context, arg MarkPaymentAttemptInitiationUncertainParams) (PaymentAttempt, error) {
+	row := q.db.QueryRow(ctx, markPaymentAttemptInitiationUncertain, arg.TenantID, arg.ID, arg.ErrorMessage)
+	var i PaymentAttempt
+	err := row.Scan(
+		&i.ID,
+		&i.TenantID,
+		&i.PurchaseID,
+		&i.Provider,
+		&i.Authority,
+		&i.AmountRials,
+		&i.Status,
+		&i.TrackingCode,
+		&i.GatewayRefID,
+		&i.IdempotencyKey,
+		&i.ErrorMessage,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.MerchantBinding,
+	)
+	return i, err
+}
+
+const markPurchaseRefunded = `-- name: MarkPurchaseRefunded :one
+UPDATE purchases
+SET status = 'refunded',
+    updated_at = now()
+WHERE tenant_id = $1
+  AND id = $2
+  AND status IN ('refund_required', 'completed')
+RETURNING id, tenant_id, item_type, item_id, amount_rials, title_snapshot, status, created_at, updated_at
+`
+
+type MarkPurchaseRefundedParams struct {
+	TenantID pgtype.UUID
+	ID       pgtype.UUID
+}
+
+func (q *Queries) MarkPurchaseRefunded(ctx context.Context, arg MarkPurchaseRefundedParams) (Purchase, error) {
+	row := q.db.QueryRow(ctx, markPurchaseRefunded, arg.TenantID, arg.ID)
+	var i Purchase
+	err := row.Scan(
+		&i.ID,
+		&i.TenantID,
+		&i.ItemType,
+		&i.ItemID,
+		&i.AmountRials,
+		&i.TitleSnapshot,
+		&i.Status,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
 const updatePaymentAttemptStatus = `-- name: UpdatePaymentAttemptStatus :one
 UPDATE payment_attempts
 SET status = $3,
@@ -560,7 +790,7 @@ SET status = $3,
     error_message = COALESCE($6, error_message),
     updated_at = now()
 WHERE tenant_id = $1 AND id = $2
-RETURNING id, tenant_id, purchase_id, provider, authority, amount_rials, status, tracking_code, gateway_ref_id, idempotency_key, error_message, created_at, updated_at
+RETURNING id, tenant_id, purchase_id, provider, authority, amount_rials, status, tracking_code, gateway_ref_id, idempotency_key, error_message, created_at, updated_at, merchant_binding
 `
 
 type UpdatePaymentAttemptStatusParams struct {
@@ -596,6 +826,7 @@ func (q *Queries) UpdatePaymentAttemptStatus(ctx context.Context, arg UpdatePaym
 		&i.ErrorMessage,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.MerchantBinding,
 	)
 	return i, err
 }

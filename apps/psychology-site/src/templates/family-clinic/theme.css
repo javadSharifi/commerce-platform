@@ -1,0 +1,145 @@
+@font-face {
+  font-family: "Vazirmatn";
+  src: url("/assets/fonts/vazirmatn-33.003.woff2") format("woff2");
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+}
+
+[data-theme="family-clinic"] {
+  color-scheme: light;
+  --font-sans: "Vazirmatn", system-ui, sans-serif;
+}
+
+.family-clinic-shell {
+  --shell-max-width: 80rem;
+  --shell-gutter: 1rem;
+  --fc-card: var(--color-surface-card, var(--color-base-100));
+  --fc-muted: var(--color-content-muted, color-mix(in oklab, var(--color-base-content) 74%, var(--color-base-100)));
+  --fc-outline-variant: var(--color-outline-variant, var(--color-base-300));
+  --fc-secondary-tint: var(--color-secondary-tint, color-mix(in oklab, var(--color-secondary) 16%, var(--color-base-100)));
+  --fc-secondary-tint-content: var(--color-secondary-tint-content, var(--color-secondary));
+  --fc-primary-hover: var(--color-primary-hover, color-mix(in oklab, var(--color-primary) 86%, var(--color-base-content)));
+  font-family: var(--font-sans);
+}
+
+@media (width >= 48rem) {
+  .family-clinic-shell {
+    --shell-gutter: 1.5rem;
+  }
+}
+
+.fc-surface-card {
+  background-color: var(--fc-card);
+  border-color: color-mix(in oklab, var(--fc-outline-variant) 55%, transparent);
+}
+
+.fc-muted {
+  color: var(--fc-muted);
+}
+
+.fc-badge-tint {
+  background-color: var(--fc-secondary-tint);
+  color: var(--fc-secondary-tint-content);
+}
+
+.fc-soft-banner {
+  background-color: var(--color-base-300);
+}
+
+.fc-hero-booking {
+  background-color: var(--fc-card);
+  border: 1px solid color-mix(in oklab, var(--fc-outline-variant) 65%, transparent);
+  box-shadow: 0 18px 40px -14px color-mix(in oklab, var(--color-base-content) 14%, transparent);
+}
+
+/* Sticky Header + Mobile drawer (zero-JS <details>) */
+.fc-sticky-header {
+  background-color: var(--color-surface-card, var(--color-base-100));
+}
+
+.fc-mobile-details > summary {
+  list-style: none;
+  cursor: pointer;
+}
+
+.fc-mobile-details > summary::-webkit-details-marker {
+  display: none;
+}
+
+.fc-mobile-details[open] .fc-drawer-backdrop {
+  display: block;
+  position: fixed;
+  inset-block-start: 4.25rem;
+  inset-block-end: 0;
+  inset-inline: 0;
+  z-index: 50;
+  background-color: color-mix(in oklab, var(--color-base-content) 45%, transparent);
+}
+
+.fc-drawer-panel {
+  position: fixed;
+  inset-block-start: 4.25rem;
+  inset-block-end: 0;
+  inset-inline-start: 0;
+  inline-size: min(18rem, 85vw);
+  block-size: calc(100dvh - 4.25rem);
+  overflow-y: auto;
+  z-index: 51;
+  background-color: var(--color-surface-card, var(--color-base-100));
+}
+
+/* Zero-JS CSS radio filter for therapists directory */
+.fc-therapist-radio {
+  position: absolute;
+  inline-size: 1px;
+  block-size: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border-width: 0;
+}
+
+.fc-filter-pill {
+  background-color: var(--fc-card);
+  color: var(--fc-muted);
+  border: 1px solid color-mix(in oklab, var(--fc-outline-variant) 60%, transparent);
+  transition: background-color 150ms ease-out, color 150ms ease-out, border-color 150ms ease-out;
+  cursor: pointer;
+}
+
+.fc-filter-pill:hover {
+  border-color: var(--color-primary);
+  color: var(--color-base-content);
+}
+
+#fc-cat-all:checked ~ .fc-filter-header .fc-filter-pills label[for="fc-cat-all"],
+#fc-cat-family:checked ~ .fc-filter-header .fc-filter-pills label[for="fc-cat-family"],
+#fc-cat-child:checked ~ .fc-filter-header .fc-filter-pills label[for="fc-cat-child"],
+#fc-cat-individual:checked ~ .fc-filter-header .fc-filter-pills label[for="fc-cat-individual"] {
+  background-color: var(--color-primary);
+  color: var(--color-primary-content);
+  border-color: var(--color-primary);
+}
+
+#fc-cat-all:focus-visible ~ .fc-filter-header .fc-filter-pills label[for="fc-cat-all"],
+#fc-cat-family:focus-visible ~ .fc-filter-header .fc-filter-pills label[for="fc-cat-family"],
+#fc-cat-child:focus-visible ~ .fc-filter-header .fc-filter-pills label[for="fc-cat-child"],
+#fc-cat-individual:focus-visible ~ .fc-filter-header .fc-filter-pills label[for="fc-cat-individual"] {
+  outline: 2px solid var(--color-primary);
+  outline-offset: 2px;
+}
+
+#fc-cat-family:checked ~ .fc-therapist-grid > [data-category]:not([data-category="family"]),
+#fc-cat-child:checked ~ .fc-therapist-grid > [data-category]:not([data-category="child"]),
+#fc-cat-individual:checked ~ .fc-therapist-grid > [data-category]:not([data-category="individual"]) {
+  display: none;
+}
+
+.family-clinic-shell :is(a, button, summary, input, select, label):focus-visible {
+  outline: 2px solid var(--color-primary);
+  outline-offset: 2px;
+  transition-property: none;
+}

@@ -3,131 +3,561 @@ import type { PublicSiteResponse } from '@psychology/api-client';
 import { Button } from '@psychology/ui';
 import { publicImagePath } from '../lib/home.js';
 import { resolveTemplate } from '../templates/registry.js';
-import type { BlogCardVM, CourseCardVM, HomeHeroVM, WorkshopCardVM } from '../templates/view-models.js';
+import SpecialtyIcon from '../templates/family-clinic/SpecialtyIcon.astro';
+import type {
+  BlogCardVM,
+  CourseCardVM,
+  HomeHeroVM,
+  HomeSpecialtyCardVM,
+  HomeStatItemVM,
+  TherapistCardVM,
+  WorkshopCardVM,
+} from '../templates/view-models.js';
 
 interface Props {
   site: PublicSiteResponse;
   templateId?: string;
+  therapists?: TherapistCardVM[];
   courses: CourseCardVM[];
   workshops: WorkshopCardVM[];
   articles: BlogCardVM[];
+  availableSlotsCount?: number;
   unavailable: boolean;
 }
 
-const { site, templateId, courses, workshops, articles, unavailable } = Astro.props;
-const { HomeHero, CourseCard, WorkshopCard, BlogCard } = resolveTemplate(templateId || site.template_id).components;
+const {
+  site,
+  templateId,
+  therapists = [],
+  courses,
+  workshops,
+  articles,
+  availableSlotsCount,
+  unavailable,
+} = Astro.props;
+
+const activeTemplate = resolveTemplate(templateId || site.template_id);
+const activeTemplateId = activeTemplate.meta.id;
+const { HomeHero, CourseCard, WorkshopCard, BlogCard } = activeTemplate.components;
+
 const profile = site.home_profile;
 const specialties = profile?.specialties ?? [];
 const credentials = profile?.credentials ?? [];
+const stats: HomeStatItemVM[] = profile?.stats ?? [];
 const hasContact = Boolean(site.phone || site.address || profile?.office_hours);
+const isFamilyClinic = activeTemplateId === 'family-clinic';
+const isSoloTherapist = activeTemplateId === 'solo-therapist';
+const isModernClinicOrSolo = isFamilyClinic || isSoloTherapist;
+
+const specialtyCards: HomeSpecialtyCardVM[] =
+  profile?.specialty_cards && profile.specialty_cards.length > 0
+    ? profile.specialty_cards.map((card) => ({
+        title: card.title,
+        description: card.description,
+        icon: card.icon || 'psychology',
+        badge: card.badge,
+        tags: card.tags,
+        topic: card.topic,
+        featured: card.featured,
+      }))
+    : specialties.map((label, idx) => ({
+        title: label,
+        icon: idx === 0 ? 'couple' : idx === 1 ? 'individual' : idx === 2 ? 'child' : 'psychology',
+        topic: idx === 0 ? 'family' : idx === 1 ? 'individual' : idx === 2 ? 'child' : undefined,
+        featured: idx < 2,
+      }));
+
+const featuredCards = specialtyCards.filter((card) => card.featured).slice(0, 2);
+const regularCards = specialtyCards.filter((card) => !featuredCards.includes(card));
+const aboutMediaUrl = publicImagePath(profile?.about_media_id) || publicImagePath(profile?.portrait_media_id);
+const aboutHeading = profile?.about_heading || `چرا ${site.name} امن‌ترین انتخاب برای شماست؟`;
+const ctaHeading = profile?.cta_heading || 'آماده برداشتن اولین قدم هستید؟';
+const ctaDescription =
+  profile?.cta_description ||
+  'زمان مشاوره حضوری یا آنلاین خود را در کمتر از چند دقیقه انتخاب و ثبت کنید.';
+const telHref = site.phone ? `tel:${site.phone.replace(/[^+\d]/g, '')}` : undefined;
 
 const hero: HomeHeroVM = {
-  badgeText: site.name,
+  badgeText: isModernClinicOrSolo ? (profile?.hero_badge || site.name) : site.name,
   title: site.title,
   description: site.description,
   portraitUrl: publicImagePath(profile?.portrait_media_id),
   portraitAlt: site.name,
+  highlights: profile?.hero_highlights,
+  availableSlotsCount,
   primaryCta: { label: 'رزرو نوبت مشاوره', href: '/booking' },
   secondaryCta: courses.length ? { label: 'مشاهده دوره‌ها', href: '/courses' } : undefined,
 };
 ---
 
-<HomeHero {...hero} />
+{isModernClinicOrSolo ? (
+  <>
+    <HomeHero {...hero} />
 
-{specialties.length > 0 && (
-  <section class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-10 md:py-16" aria-labelledby="specialties-heading">
-    <h2 id="specialties-heading" class="mb-8 text-2xl sm:text-3xl font-bold">حوزه‌های تخصصی</h2>
-    <ul class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6">
-      {specialties.map(item => (
-        <li class="card bg-base-100 rounded-2xl border border-base-300 p-6">
-          <h3 class="text-base font-semibold">{item}</h3>
-        </li>
-      ))}
-    </ul>
-  </section>
-)}
+    {unavailable && (
+      <p class="site-container py-3 text-sm fc-muted">
+        نمایش برخی محتواها موقتاً در دسترس نیست.
+      </p>
+    )}
 
-{unavailable && (
-  <p class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-4 text-sm text-base-content/75">
-    نمایش برخی محتواها موقتاً در دسترس نیست.
-  </p>
-)}
-
-{courses.length > 0 && (
-  <section class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-10 md:py-16" aria-labelledby="courses-heading">
-    <div class="mb-8 flex flex-wrap items-center justify-between gap-4">
-      <h2 id="courses-heading" class="text-2xl sm:text-3xl font-bold">دوره‌های آموزشی</h2>
-      <a class="link link-primary" href="/courses">همه دوره‌ها</a>
-    </div>
-    <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-      {courses.map(course => <CourseCard {...course} />)}
-    </div>
-  </section>
-)}
-
-{workshops.length > 0 && (
-  <section class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-10 md:py-16" aria-labelledby="workshops-heading">
-    <div class="rounded-3xl border border-base-300 bg-base-200 p-6 md:p-10">
-      <div class="mb-8 flex flex-wrap items-center justify-between gap-4">
-        <h2 id="workshops-heading" class="text-2xl sm:text-3xl font-bold">کارگاه‌های پیش‌رو</h2>
-        <a class="link link-primary" href="/workshops">همه کارگاه‌ها</a>
-      </div>
-      <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-        {workshops.map(workshop => <WorkshopCard {...workshop} />)}
-      </div>
-    </div>
-  </section>
-)}
-
-{(profile?.introduction || credentials.length > 0) && (
-  <section class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-10 md:py-16" aria-labelledby="about-heading">
-    <div class:list={['grid items-start gap-8', profile?.introduction && credentials.length ? 'md:grid-cols-2' : '']}>
-      {profile?.introduction && (
-        <div>
-          <h2 id="about-heading" class="mb-4 text-2xl sm:text-3xl font-bold">درباره {site.name}</h2>
-          <p class="whitespace-pre-line text-base leading-loose text-base-content/75">{profile.introduction}</p>
+    {specialtyCards.length > 0 && (
+      <section class="site-container py-12 md:py-16" aria-labelledby="specialties-heading">
+        <div class="mb-8 md:mb-10 flex flex-col md:flex-row md:items-end justify-between gap-4">
+          <div>
+            <span class="block text-xs font-bold text-primary mb-2">
+              {isSoloTherapist ? 'حوزه‌های تخصصی و درمانی' : 'حوزه‌های تخصصی کلینیک'}
+            </span>
+            <h2 id="specialties-heading" class="text-2xl sm:text-3xl font-extrabold text-base-content">
+              {isSoloTherapist ? 'چگونه می‌توانم همراه شما باشم؟' : 'چگونه می‌توانیم همراه شما باشیم؟'}
+            </h2>
+          </div>
+          <a
+            href="/booking"
+            class="text-sm font-semibold text-primary hover:underline inline-flex items-center gap-1.5 self-start md:self-auto"
+          >
+            <span>رزرو نوبت بر اساس تخصص</span>
+            <svg xmlns="http://www.w3.org/2000/svg" class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true">
+              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10.5 19.5 3 12m0 0 7.5-7.5M3 12h18" />
+            </svg>
+          </a>
         </div>
-      )}
-      {credentials.length > 0 && (
-        <div class="card bg-base-100 rounded-2xl border border-base-300 p-6">
-          <h2 id={profile?.introduction ? undefined : 'about-heading'} class="mb-3 text-lg font-semibold">مدارک و سوابق حرفه‌ای</h2>
-          <ul class="list-disc space-y-2 ps-5 text-sm text-base-content/75">
-            {credentials.map(item => <li>{item}</li>)}
-          </ul>
+
+        <div class="grid grid-cols-1 md:grid-cols-12 gap-5">
+          {featuredCards.map((card, idx) => {
+            const bookingTarget = card.topic ? `/booking?topic=${encodeURIComponent(card.topic)}` : '/booking';
+            return (
+              <div
+                class:list={[
+                  'md:col-span-6 rounded-3xl p-6 md:p-8 flex flex-col justify-between gap-6 border transition-shadow hover:shadow-md',
+                  idx === 0
+                    ? 'bg-primary/5 border-primary/15'
+                    : 'bg-secondary/10 border-secondary/20',
+                ]}
+              >
+                <div class="flex flex-col gap-4">
+                  <div class="flex items-start justify-between gap-3">
+                    <span
+                      class:list={[
+                        'inline-flex items-center justify-center w-12 h-12 rounded-2xl fc-surface-card shadow-xs border',
+                        idx === 0 ? 'text-primary' : 'text-secondary',
+                      ]}
+                    >
+                      <SpecialtyIcon name={card.icon} class="w-6 h-6" />
+                    </span>
+                    {card.badge && (
+                      <span class="badge badge-sm fc-badge-tint border-0 font-semibold">{card.badge}</span>
+                    )}
+                  </div>
+                  <h3 class="text-xl font-bold text-base-content">{card.title}</h3>
+                  {card.description && (
+                    <p class="text-sm fc-muted leading-relaxed">{card.description}</p>
+                  )}
+                </div>
+
+                <div class="flex flex-col gap-4">
+                  {card.tags && card.tags.length > 0 && (
+                    <div class="flex flex-wrap gap-2">
+                      {card.tags.map((tag) => (
+                        <span class="rounded-full fc-surface-card border px-3 py-1 text-xs font-medium text-base-content/85">
+                          {tag}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                  <a
+                    href={bookingTarget}
+                    class:list={[
+                      'inline-flex items-center gap-2 text-sm font-bold hover:underline self-start',
+                      idx === 0 ? 'text-primary' : 'text-secondary',
+                    ]}
+                  >
+                    <span>شروع مشاوره</span>
+                    <svg xmlns="http://www.w3.org/2000/svg" class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true">
+                      <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10.5 19.5 3 12m0 0 7.5-7.5M3 12h18" />
+                    </svg>
+                  </a>
+                </div>
+              </div>
+            );
+          })}
+
+          {regularCards.map((card) => {
+            const bookingTarget = card.topic ? `/booking?topic=${encodeURIComponent(card.topic)}` : '/booking';
+            return (
+              <a
+                href={bookingTarget}
+                class:list={[
+                  'fc-surface-card rounded-2xl p-6 border shadow-xs hover:shadow-md transition-all flex flex-col justify-between gap-4 group',
+                  regularCards.length === 4 ? 'md:col-span-6 lg:col-span-3' : regularCards.length === 3 ? 'md:col-span-4' : 'md:col-span-6',
+                ]}
+              >
+                <div class="flex flex-col gap-3">
+                  <span class="inline-flex items-center justify-center w-11 h-11 rounded-2xl bg-base-200 text-primary group-hover:bg-primary group-hover:text-primary-content transition-colors">
+                    <SpecialtyIcon name={card.icon} class="w-5 h-5" />
+                  </span>
+                  <h3 class="text-base sm:text-lg font-bold text-base-content group-hover:text-primary transition-colors">
+                    {card.title}
+                  </h3>
+                  {card.description && (
+                    <p class="text-xs sm:text-sm fc-muted leading-relaxed">{card.description}</p>
+                  )}
+                </div>
+                <span class="text-xs font-bold text-primary inline-flex items-center gap-1">
+                  <span>مشاهده و نوبت</span>
+                  <svg xmlns="http://www.w3.org/2000/svg" class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true">
+                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10.5 19.5 3 12m0 0 7.5-7.5M3 12h18" />
+                  </svg>
+                </span>
+              </a>
+            );
+          })}
         </div>
-      )}
-    </div>
-  </section>
-)}
+      </section>
+    )}
 
-{articles.length > 0 && (
-  <section class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-10 md:py-16" aria-labelledby="blog-heading">
-    <div class="mb-8 flex flex-wrap items-center justify-between gap-4">
-      <h2 id="blog-heading" class="text-2xl sm:text-3xl font-bold">تازه‌ترین نوشته‌ها</h2>
-      <a class="link link-primary" href="/blog">همه نوشته‌ها</a>
-    </div>
-    <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-      {articles.map(article => <BlogCard {...article} />)}
-    </div>
-  </section>
-)}
+    {isFamilyClinic && therapists.length > 0 && (
+      <section class="w-full bg-base-200 py-14 md:py-20" aria-labelledby="therapists-heading">
+        <div class="site-container fc-therapist-directory">
+          <input type="radio" name="therapist-category" id="fc-cat-all" class="fc-therapist-radio" checked />
+          <input type="radio" name="therapist-category" id="fc-cat-family" class="fc-therapist-radio" />
+          <input type="radio" name="therapist-category" id="fc-cat-child" class="fc-therapist-radio" />
+          <input type="radio" name="therapist-category" id="fc-cat-individual" class="fc-therapist-radio" />
 
-<section class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-10 md:py-16" aria-labelledby="booking-cta-heading">
-  <div class="rounded-3xl bg-primary text-primary-content px-6 py-10 md:py-14 text-center">
-    <h2 id="booking-cta-heading" class="mb-5 text-2xl sm:text-3xl font-bold">درخواست نوبت مشاورهٔ حضوری</h2>
-    <form action="/booking" method="get">
-      <Button type="submit" className="rounded-full border-0 bg-primary-content text-primary hover:bg-base-200">
-        مشاهدهٔ نوبت‌ها
-      </Button>
-    </form>
-  </div>
-  {hasContact && (
-    <dl class="mt-6 grid gap-5 rounded-2xl border border-base-300 bg-base-200 p-6 sm:grid-cols-3">
-      {site.phone && <div><dt class="font-semibold">تلفن مطب</dt><dd class="mt-1"><bdi dir="ltr">{site.phone}</bdi></dd></div>}
-      {site.address && <div><dt class="font-semibold">نشانی</dt><dd class="mt-1">{site.address}</dd></div>}
-      {profile?.office_hours && (
-        <div><dt class="font-semibold">ساعت کاری مطب</dt><dd class="mt-1 whitespace-pre-line">{profile.office_hours}</dd></div>
+          <div class="fc-filter-header mb-8 md:mb-10 flex flex-col lg:flex-row lg:items-end justify-between gap-5">
+            <div>
+              <span class="block text-xs font-bold text-secondary mb-2">تیم متخصصین و درمانگران</span>
+              <h2 id="therapists-heading" class="text-2xl sm:text-3xl font-extrabold text-base-content">
+                انتخاب درمانگر بر اساس تخصص
+              </h2>
+            </div>
+
+            <div class="fc-filter-pills flex flex-wrap gap-2" role="group" aria-label="فیلتر تخصص درمانگران">
+              <label for="fc-cat-all" class="fc-filter-pill rounded-full px-4 py-2 text-xs sm:text-sm font-semibold">
+                همه درمانگران
+              </label>
+              <label for="fc-cat-family" class="fc-filter-pill rounded-full px-4 py-2 text-xs sm:text-sm font-semibold">
+                خانواده و زوج
+              </label>
+              <label for="fc-cat-child" class="fc-filter-pill rounded-full px-4 py-2 text-xs sm:text-sm font-semibold">
+                کودک و نوجوان
+              </label>
+              <label for="fc-cat-individual" class="fc-filter-pill rounded-full px-4 py-2 text-xs sm:text-sm font-semibold">
+                روان‌درمانی فردی
+              </label>
+            </div>
+          </div>
+
+          <div class="fc-therapist-grid grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-5">
+            {therapists.map((therapist) => (
+              <div
+                class="clinic-therapist-card fc-surface-card rounded-2xl p-5 border shadow-xs hover:shadow-md transition-all flex flex-col justify-between gap-4"
+                data-category={therapist.category}
+              >
+                <div class="flex flex-col gap-4">
+                  <div class="flex items-start justify-between gap-3">
+                    <div class="w-16 h-16 rounded-2xl overflow-hidden bg-base-200 shrink-0 border border-base-300/60">
+                      <img
+                        src={therapist.avatarUrl || '/assets/images/therapist-avatar.svg'}
+                        alt={therapist.name}
+                        class="w-full h-full object-cover"
+                      />
+                    </div>
+                    {therapist.nextSlotLabel ? (
+                      <span class="rounded-full fc-badge-tint px-2.5 py-1 text-[11px] font-bold">
+                        {therapist.nextSlotLabel}
+                      </span>
+                    ) : (
+                      <span class="rounded-full bg-base-200 px-2.5 py-1 text-[11px] font-semibold fc-muted">
+                        تعیین وقت آنلاین
+                      </span>
+                    )}
+                  </div>
+
+                  <div>
+                    <h3 class="text-base sm:text-lg font-bold text-base-content">
+                      <a href={therapist.profileHref || therapist.bookingHref} class="hover:text-primary transition-colors">
+                        {therapist.name}
+                      </a>
+                    </h3>
+                    <p class="text-xs sm:text-sm fc-muted mt-1 leading-relaxed">{therapist.title}</p>
+                  </div>
+
+                  <div class="flex flex-wrap items-center gap-2 text-xs fc-muted">
+                    <span class="rounded-lg bg-base-200 px-2.5 py-1">{therapist.sessionDurationLabel}</span>
+                    <span class="rounded-lg bg-base-200 px-2.5 py-1">
+                      {therapist.supportsOnline ? 'حضوری و آنلاین' : 'حضوری'}
+                    </span>
+                  </div>
+                </div>
+
+                <a
+                  href={therapist.bookingHref}
+                  class="btn btn-sm rounded-full bg-primary/10 text-primary hover:bg-primary hover:text-primary-content border-0 font-bold w-full"
+                >
+                  رزرو نوبت
+                </a>
+              </div>
+            ))}
+          </div>
+        </div>
+      </section>
+    )}
+
+    {courses.length > 0 && (
+      <section class="site-container py-12 md:py-16" aria-labelledby="courses-heading">
+        <div class="mb-8 flex flex-wrap items-end justify-between gap-4">
+          <div>
+            <span class="block text-xs font-bold text-primary mb-2">آموزش‌های تخصصی کلینیک</span>
+            <h2 id="courses-heading" class="text-2xl sm:text-3xl font-extrabold text-base-content">دوره‌های آموزشی</h2>
+          </div>
+          <a class="text-sm font-bold text-primary hover:underline" href="/courses">همه دوره‌ها</a>
+        </div>
+        <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+          {courses.map((course) => <CourseCard {...course} />)}
+        </div>
+      </section>
+    )}
+
+    {workshops.length > 0 && (
+      <section class="site-container py-12 md:py-16" aria-labelledby="workshops-heading">
+        <div class="rounded-3xl bg-base-200 p-6 md:p-10">
+          <div class="mb-8 flex flex-wrap items-end justify-between gap-4">
+            <div>
+              <span class="block text-xs font-bold text-secondary mb-2">رویدادهای گروهی و مهارتی</span>
+              <h2 id="workshops-heading" class="text-2xl sm:text-3xl font-extrabold text-base-content">کارگاه‌های پیش‌رو</h2>
+            </div>
+            <a class="text-sm font-bold text-primary hover:underline" href="/workshops">همه کارگاه‌ها</a>
+          </div>
+          <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+            {workshops.map((workshop) => <WorkshopCard {...workshop} />)}
+          </div>
+        </div>
+      </section>
+    )}
+
+    {(profile?.introduction || credentials.length > 0 || stats.length > 0 || profile?.about_media_id) && (
+      <section class="site-container py-12 md:py-16" aria-labelledby="about-heading">
+        <div class="grid grid-cols-1 lg:grid-cols-12 gap-8 lg:gap-12 items-center">
+          <div class="lg:col-span-5">
+            <div class="rounded-3xl overflow-hidden bg-base-200 aspect-[4/3] shadow-sm border border-base-300/60">
+              <img
+                src={aboutMediaUrl || '/assets/images/about-clinic.jpg'}
+                alt={`درباره ${site.name}`}
+                class="w-full h-full object-cover"
+              />
+            </div>
+          </div>
+
+          <div class="lg:col-span-7 flex flex-col gap-6">
+            <div>
+              <span class="block text-xs font-bold text-secondary mb-2">درباره کلینیک</span>
+              <h2 id="about-heading" class="text-2xl sm:text-3xl font-extrabold text-base-content leading-snug">
+                {aboutHeading}
+              </h2>
+            </div>
+
+            {profile?.introduction && (
+              <p class="whitespace-pre-line text-sm sm:text-base fc-muted leading-loose">
+                {profile.introduction}
+              </p>
+            )}
+
+            {credentials.length > 0 && (
+              <ul class="flex flex-col gap-2.5 text-sm text-base-content/90">
+                {credentials.map((item) => (
+                  <li class="flex items-start gap-2.5">
+                    <span class="inline-flex items-center justify-center w-5 h-5 rounded-full fc-badge-tint shrink-0 mt-0.5">
+                      <svg xmlns="http://www.w3.org/2000/svg" class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="m4.5 12.75 6 6 9-13.5" />
+                      </svg>
+                    </span>
+                    <span>{item}</span>
+                  </li>
+                ))}
+              </ul>
+            )}
+
+            {stats.length > 0 && (
+              <dl class="grid grid-cols-3 gap-3 sm:gap-6 pt-6 border-t border-base-300">
+                {stats.map((stat, idx) => (
+                  <div class:list={[idx > 0 ? 'border-s border-base-300 ps-3 sm:ps-6' : '']}>
+                    <dt class="text-xl sm:text-3xl font-extrabold text-primary">{stat.value}</dt>
+                    <dd class="text-xs sm:text-sm fc-muted mt-1 leading-snug">{stat.label}</dd>
+                  </div>
+                ))}
+              </dl>
+            )}
+          </div>
+        </div>
+      </section>
+    )}
+
+    {articles.length > 0 && (
+      <section class="site-container py-12 md:py-16" aria-labelledby="blog-heading">
+        <div class="mb-8 flex flex-wrap items-end justify-between gap-4">
+          <div>
+            <span class="block text-xs font-bold text-primary mb-2">دانش‌نامه و محتوای علمی</span>
+            <h2 id="blog-heading" class="text-2xl sm:text-3xl font-extrabold text-base-content">
+              تازه‌ترین نوشته‌ها و مقالات
+            </h2>
+          </div>
+          <a class="text-sm font-bold text-primary hover:underline" href="/blog">همه نوشته‌ها</a>
+        </div>
+        <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+          {articles.map((article) => <BlogCard {...article} />)}
+        </div>
+      </section>
+    )}
+
+    <section class="site-container py-10 md:py-16" aria-labelledby="booking-cta-heading">
+      <div class="fc-soft-banner rounded-3xl px-6 py-10 md:p-14 text-center flex flex-col items-center gap-5">
+        <h2 id="booking-cta-heading" class="text-2xl sm:text-3xl font-extrabold text-base-content">
+          {ctaHeading}
+        </h2>
+        <p class="text-sm sm:text-base fc-muted max-w-xl leading-relaxed">
+          {ctaDescription}
+        </p>
+        <div class="flex flex-wrap items-center justify-center gap-3 pt-2">
+          <form action="/booking" method="get">
+            <Button type="submit" className="btn-primary rounded-full px-8 h-12 text-sm sm:text-base font-bold shadow-xs">
+              رزرو نوبت مشاوره آنلاین
+            </Button>
+          </form>
+          {telHref && site.phone && (
+            <a
+              href={telHref}
+              class="btn fc-surface-card text-base-content hover:border-primary border rounded-full px-6 h-12 text-sm font-semibold inline-flex items-center gap-2"
+            >
+              <span>تماس: <bdi dir="ltr">{site.phone}</bdi></span>
+            </a>
+          )}
+        </div>
+      </div>
+
+      {hasContact && (
+        <dl class="mt-6 grid gap-5 rounded-2xl fc-surface-card border p-6 sm:grid-cols-3">
+          {site.phone && (
+            <div>
+              <dt class="text-xs font-semibold fc-muted">تلفن پذیرش</dt>
+              <dd class="mt-1 font-bold text-base-content"><bdi dir="ltr">{site.phone}</bdi></dd>
+            </div>
+          )}
+          {site.address && (
+            <div>
+              <dt class="text-xs font-semibold fc-muted">نشانی کلینیک</dt>
+              <dd class="mt-1 text-sm font-medium text-base-content">{site.address}</dd>
+            </div>
+          )}
+          {profile?.office_hours && (
+            <div>
+              <dt class="text-xs font-semibold fc-muted">ساعت کاری</dt>
+              <dd class="mt-1 text-sm font-medium text-base-content whitespace-pre-line">{profile.office_hours}</dd>
+            </div>
+          )}
+        </dl>
       )}
-    </dl>
-  )}
-</section>
+    </section>
+  </>
+) : (
+  <>
+    <HomeHero {...hero} />
+
+    {specialties.length > 0 && (
+      <section class="site-container py-10 md:py-16" aria-labelledby="specialties-heading">
+        <h2 id="specialties-heading" class="mb-8 text-2xl sm:text-3xl font-bold">حوزه‌های تخصصی</h2>
+        <ul class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6">
+          {specialties.map(item => (
+            <li class="card bg-base-100 rounded-2xl border border-base-300 p-6">
+              <h3 class="text-base font-semibold">{item}</h3>
+            </li>
+          ))}
+        </ul>
+      </section>
+    )}
+
+    {unavailable && (
+      <p class="site-container py-4 text-sm text-base-content/75">
+        نمایش برخی محتواها موقتاً در دسترس نیست.
+      </p>
+    )}
+
+    {courses.length > 0 && (
+      <section class="site-container py-10 md:py-16" aria-labelledby="courses-heading">
+        <div class="mb-8 flex flex-wrap items-center justify-between gap-4">
+          <h2 id="courses-heading" class="text-2xl sm:text-3xl font-bold">دوره‌های آموزشی</h2>
+          <a class="link link-primary" href="/courses">همه دوره‌ها</a>
+        </div>
+        <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+          {courses.map(course => <CourseCard {...course} />)}
+        </div>
+      </section>
+    )}
+
+    {workshops.length > 0 && (
+      <section class="site-container py-10 md:py-16" aria-labelledby="workshops-heading">
+        <div class="rounded-3xl border border-base-300 bg-base-200 p-6 md:p-10">
+          <div class="mb-8 flex flex-wrap items-center justify-between gap-4">
+            <h2 id="workshops-heading" class="text-2xl sm:text-3xl font-bold">کارگاه‌های پیش‌رو</h2>
+            <a class="link link-primary" href="/workshops">همه کارگاه‌ها</a>
+          </div>
+          <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+            {workshops.map(workshop => <WorkshopCard {...workshop} />)}
+          </div>
+        </div>
+      </section>
+    )}
+
+    {(profile?.introduction || credentials.length > 0) && (
+      <section class="site-container py-10 md:py-16" aria-labelledby="about-heading">
+        <div class:list={['grid items-start gap-8', profile?.introduction && credentials.length ? 'md:grid-cols-2' : '']}>
+          {profile?.introduction && (
+            <div>
+              <h2 id="about-heading" class="mb-4 text-2xl sm:text-3xl font-bold">درباره {site.name}</h2>
+              <p class="whitespace-pre-line text-base leading-loose text-base-content/75">{profile.introduction}</p>
+            </div>
+          )}
+          {credentials.length > 0 && (
+            <div class="card bg-base-100 rounded-2xl border border-base-300 p-6">
+              <h2 id={profile?.introduction ? undefined : 'about-heading'} class="mb-3 text-lg font-semibold">مدارک و سوابق حرفه‌ای</h2>
+              <ul class="list-disc space-y-2 ps-5 text-sm text-base-content/75">
+                {credentials.map(item => <li>{item}</li>)}
+              </ul>
+            </div>
+          )}
+        </div>
+      </section>
+    )}
+
+    {articles.length > 0 && (
+      <section class="site-container py-10 md:py-16" aria-labelledby="blog-heading">
+        <div class="mb-8 flex flex-wrap items-center justify-between gap-4">
+          <h2 id="blog-heading" class="text-2xl sm:text-3xl font-bold">تازه‌ترین نوشته‌ها</h2>
+          <a class="link link-primary" href="/blog">همه نوشته‌ها</a>
+        </div>
+        <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+          {articles.map(article => <BlogCard {...article} />)}
+        </div>
+      </section>
+    )}
+
+    <section class="site-container py-10 md:py-16" aria-labelledby="booking-cta-heading">
+      <div class="rounded-3xl bg-primary text-primary-content px-6 py-10 md:py-14 text-center">
+        <h2 id="booking-cta-heading" class="mb-5 text-2xl sm:text-3xl font-bold">درخواست نوبت مشاورهٔ حضوری</h2>
+        <form action="/booking" method="get">
+          <Button type="submit" className="rounded-full border-0 bg-primary-content text-primary hover:bg-base-200">
+            مشاهدهٔ نوبت‌ها
+          </Button>
+        </form>
+      </div>
+      {hasContact && (
+        <dl class="mt-6 grid gap-5 rounded-2xl border border-base-300 bg-base-200 p-6 sm:grid-cols-3">
+          {site.phone && <div><dt class="font-semibold">تلفن مطب</dt><dd class="mt-1"><bdi dir="ltr">{site.phone}</bdi></dd></div>}
+          {site.address && <div><dt class="font-semibold">نشانی</dt><dd class="mt-1">{site.address}</dd></div>}
+          {profile?.office_hours && (
+            <div><dt class="font-semibold">ساعت کاری مطب</dt><dd class="mt-1 whitespace-pre-line">{profile.office_hours}</dd></div>
+          )}
+        </dl>
+      )}
+    </section>
+  </>
+)}

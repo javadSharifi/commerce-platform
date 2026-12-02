@@ -9,11 +9,12 @@
     "preview": "astro preview",
     "lint": "node ../../scripts/lint.mjs",
     "typecheck": "astro check && tsc --noEmit",
-    "test": "node --test --test-concurrency=1 test/ssr-render.test.mjs test/templates.test.mjs test/preview.test.mjs test/editorial-template.test.mjs test/home-preview-redesign.test.mjs test/education-pages-redesign.test.mjs test/blog-pages-redesign.test.mjs test/booking-redesign.test.mjs test/acceptance-a12.test.mjs test/acceptance-a13.test.mjs test/acceptance-a14.test.mjs test/content-pages.test.mjs test/interactive-pages.test.mjs test/ssr-api-runtime.test.mjs"
+    "test": "node --test --test-concurrency=1 test/ssr-render.test.mjs test/templates.test.mjs test/preview.test.mjs test/editorial-template.test.mjs test/home-preview-redesign.test.mjs test/education-pages-redesign.test.mjs test/blog-pages-redesign.test.mjs test/booking-redesign.test.mjs test/acceptance-a12.test.mjs test/acceptance-a13.test.mjs test/acceptance-a14.test.mjs test/content-pages.test.mjs test/interactive-pages.test.mjs test/ssr-api-runtime.test.mjs test/course-viewer.test.mjs"
   },
   "dependencies": {
     "@astrojs/node": "^9.1.2",
     "@astrojs/react": "^4.4.2",
+    "@lucide/astro": "^1.84.0",
     "@psychology/api-client": "workspace:*",
     "@psychology/ui": "workspace:*",
     "astro": "^5.4.2",

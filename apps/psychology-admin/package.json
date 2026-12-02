@@ -9,11 +9,12 @@
     "preview": "astro preview",
     "lint": "node ../../scripts/lint.mjs",
     "typecheck": "astro check && tsc --noEmit",
-    "test": "node --test test/ssr-render.test.mjs test/settings.test.mjs test/settings-two-clinics.test.mjs test/admin-pages.test.mjs"
+    "test": "node --test test/ssr-render.test.mjs test/settings.test.mjs test/settings-two-clinics.test.mjs test/admin-pages.test.mjs test/workshops.test.mjs test/appointments.test.mjs test/payments-dashboard.test.mjs test/courses.test.mjs test/media.test.mjs test/blog.test.mjs"
   },
   "dependencies": {
     "@astrojs/node": "^9.1.2",
     "@astrojs/react": "^4.4.2",
+    "@lucide/astro": "^1.84.0",
     "@psychology/api-client": "workspace:*",
     "@psychology/ui": "workspace:*",
     "astro": "^5.4.2",

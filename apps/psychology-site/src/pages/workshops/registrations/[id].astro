@@ -1,73 +1,101 @@
 ---
+import { Check, Clock, TriangleAlert, RotateCcw, X, CircleDot } from '@lucide/astro';
 import BaseLayout from '../../../layouts/BaseLayout.astro';
-import { fetchPublicSite, getApiBaseUrl } from '../../../lib/site.js';
+import { ApiClientError, type RegistrationStatusResponse } from '@psychology/api-client';
+import { publicSiteClient } from '../../../lib/site.js';
 
-// Private user data: no-store
+// Private user data: no-store on all outcomes
 Astro.response.headers.set('Cache-Control', 'private, no-store');
 
 const { id } = Astro.params;
-const site = Astro.locals.site || (await fetchPublicSite(Astro.request));
+const site = Astro.locals.site!;
 
 const url = new URL(Astro.request.url);
-const lookupToken = url.searchParams.get('lookup_token') || '';
-const paymentStatus = url.searchParams.get('payment_status') || '';
-const refId = url.searchParams.get('ref_id') || '';
+const queryLookupToken = url.searchParams.get('lookup_token')?.trim() || '';
+const rawRefId = url.searchParams.get('ref_id')?.trim() || '';
+const refId = /^[a-zA-Z0-9_\-\.]+$/.test(rawRefId) ? rawRefId : '';
 
-// Fallback registration status for preview
-const fallbackStatus = {
-  registration_id: id || '',
-  workshop_id: 'f47ac10b-58cc-4372-a567-0e02b2c3d479',
-  workshop_title: 'کارگاه روان‌درمانی تحلیلی و تنظیم هیجان',
-  guest_name: 'سارا محمدی',
-  status: paymentStatus || 'confirmed',
-  expires_at: null,
-};
-
-let statusData = fallbackStatus;
-let fetchError = '';
-
-const apiBase = getApiBaseUrl() || 'http://localhost:8080';
-if (lookupToken) {
-  try {
-    const host = Astro.request.headers.get('x-forwarded-host') || Astro.request.headers.get('host') || 'localhost:3000';
-    const res = await fetch(`${apiBase}/v1/public/workshops/registrations/${id}?lookup_token=${encodeURIComponent(lookupToken)}`, {
-      headers: { Host: host, 'X-Forwarded-Host': host },
-      signal: AbortSignal.timeout(1000),
-    });
-    if (res.ok) {
-      const data = await res.json();
-      if (data && (data.registration_id || data.workshop_title || data.guest_name)) {
-        statusData = data;
-      }
-    } else if (res.status === 404) {
-      fetchError = 'اطلاعات ثبت‌نام با توکن ارسالی یافت نشد.';
+// 1. Resolve lookup token from query string or first-party continuation cookie
+let lookupToken = queryLookupToken;
+const cookieHeader = Astro.request.headers.get('cookie') || '';
+if (!lookupToken && cookieHeader && id) {
+  const match = cookieHeader.match(new RegExp(`(?:^|;\\s*)workshop_reg_${id}=([^;]+)`)) ||
+                cookieHeader.match(/(?:^|;\s*)workshop_token=([^;]+)/);
+  if (match) {
+    try {
+      lookupToken = decodeURIComponent(match[1]);
+    } catch {
+      lookupToken = match[1];
     }
-  } catch {
-    // Fallback
   }
 }
 
-// Override or reconcile status with payment callback query if present
-const finalStatus = paymentStatus || statusData.status;
+// 2. Set first-party continuation cookie if provided via query string
+if (queryLookupToken && id) {
+  const secureFlag = Astro.url.protocol === 'https:' ? '; Secure' : '';
+  Astro.response.headers.append(
+    'Set-Cookie',
+    `workshop_reg_${encodeURIComponent(id)}=${encodeURIComponent(queryLookupToken)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000${secureFlag}`
+  );
+}
+
+let statusData: RegistrationStatusResponse | null = null;
+let fetchError = '';
+let isUnauthorized = false;
+
+if (!id) {
+  fetchError = 'شناسه ثبت‌نام مشخص نشده است.';
+} else if (!lookupToken) {
+  // Authorization context missing: do not render fake sample records!
+  isUnauthorized = true;
+  fetchError = 'اطلاعات ثبت‌نام یافت نشد یا دسترسی به آن از این مرورگر مجاز نیست.';
+} else {
+  const api = publicSiteClient(Astro.request);
+  if (api) {
+    try {
+      const data = await api.getPublicRegistrationStatus(encodeURIComponent(id), lookupToken);
+      if (data && data.registration_id) {
+        statusData = data;
+      } else {
+        fetchError = 'اطلاعات ثبت‌نام یافت نشد.';
+      }
+    } catch (err) {
+      if (err instanceof ApiClientError && err.status === 404) {
+        fetchError = 'اطلاعات ثبت‌نام با مشخصات ارسالی یافت نشد.';
+      } else {
+        fetchError = 'دریافت وضعیت ثبت‌نام موقتاً با خطا مواجه شد. لطفاً صفحه را بازخوانی فرمایید.';
+        console.error('Public workshop registration status unavailable', err instanceof Error ? err.name : 'UnknownError');
+      }
+    }
+  } else {
+    fetchError = 'ارتباط با سامانه موقتاً برقرار نیست.';
+  }
+}
+
+// Status is derived exclusively from backend response - never trust query string
+const finalStatus: string = statusData?.status || '';
 
 function getStatusBadge(st: string) {
   switch (st) {
     case 'confirmed':
-      return { text: 'تأییدشده و قطعی', badgeClass: 'badge-success', icon: '✓' };
+      return { text: 'تأییدشده و قطعی', badgeClass: 'badge-success', Icon: Check };
     case 'pending_payment':
-      return { text: 'در انتظار پرداخت (رزرو موقت)', badgeClass: 'badge-info', icon: '⏳' };
+      return { text: 'در انتظار پرداخت (رزرو موقت)', badgeClass: 'badge-info', Icon: Clock };
     case 'refund_required':
-      return { text: 'نیازمند استرداد وجه', badgeClass: 'badge-warning', icon: '⚠️' };
+      return { text: 'نیازمند استرداد وجه', badgeClass: 'badge-warning', Icon: TriangleAlert };
+    case 'refunded':
+      return { text: 'مبلغ مسترد شد', badgeClass: 'badge-neutral', Icon: RotateCcw };
     case 'expired':
-      return { text: 'منقضی‌شده', badgeClass: 'badge-ghost', icon: '✕' };
+      return { text: 'منقضی‌شده', badgeClass: 'badge-ghost', Icon: X };
     case 'cancelled':
-      return { text: 'لغو شده', badgeClass: 'badge-error', icon: '✕' };
+      return { text: 'لغو شده', badgeClass: 'badge-error', Icon: X };
     default:
-      return { text: st, badgeClass: 'badge-neutral', icon: '•' };
+      return { text: st || 'نامشخص', badgeClass: 'badge-neutral', Icon: CircleDot };
   }
 }
 
 const badge = getStatusBadge(finalStatus);
+const BadgeIcon = badge.Icon;
 ---
 
 <BaseLayout
@@ -80,25 +108,35 @@ const badge = getStatusBadge(finalStatus);
   <div class="max-w-xl mx-auto px-4 py-10">
     <div class="card bg-base-100 border border-base-200 rounded-box p-6 sm:p-8 shadow-xs">
       <div class="text-center mb-6">
-        <div class="inline-flex items-center justify-center w-16 h-16 rounded-full bg-base-200 text-2xl mb-3">
-          {badge.icon}
+        <div class="inline-flex items-center justify-center w-16 h-16 rounded-full bg-base-200 text-base-content mb-3">
+          <BadgeIcon class="w-7 h-7" aria-hidden="true" />
         </div>
         <h1 class="text-xl sm:text-2xl font-extrabold text-base-content mb-2">
           وضعیت ثبت‌نام کارگاه
         </h1>
-        <div class={`badge ${badge.badgeClass} text-xs font-bold py-2.5 px-4`}>
-          {badge.text}
-        </div>
+        {statusData && (
+          <div class={`badge ${badge.badgeClass} text-xs font-bold py-2.5 px-4`}>
+            {badge.text}
+          </div>
+        )}
       </div>
 
       {fetchError && (
-        <div class="alert alert-error text-xs mb-6 text-center">
-          {fetchError}
+        <div class="alert alert-error text-xs mb-6 text-center leading-relaxed">
+          <span>{fetchError}</span>
         </div>
       )}
 
-      <!-- Notice Alert by Status -->
-      {finalStatus === 'confirmed' && (
+      {isUnauthorized && (
+        <div class="alert alert-info text-xs mb-6 leading-relaxed">
+          <span>
+            پیگیری وضعیت ثبت‌نام مهمان به همان مرورگر آغازکننده متصل است. در صورت ثبت‌نام از دستگاه دیگر یا حذف داده‌های مرورگر، لطفاً با پذیرش کلینیک تماس حاصل فرمایید.
+          </span>
+        </div>
+      )}
+
+      <!-- Authoritative Notice Alerts by Status -->
+      {statusData && finalStatus === 'confirmed' && (
         <div class="alert alert-success text-xs mb-6 leading-relaxed">
           <span>
             <strong>تبریک!</strong> ثبت‌نام شما در کارگاه با موفقیت تایید و صندلی شما رزرو قطعی شد. جزئیات برگزاری از طریق پیامک به شماره همراه شما ارسال خواهد شد.
@@ -111,7 +149,7 @@ const badge = getStatusBadge(finalStatus);
         </div>
       )}
 
-      {finalStatus === 'refund_required' && (
+      {statusData && finalStatus === 'refund_required' && (
         <div class="alert alert-warning text-xs mb-6 leading-relaxed">
           <span>
             <strong>توجه مهم:</strong> مبلغ شهریه توسط درگاه بانکی کسر گردید، اما به دلیل پایان مهلت ۱۵ دقیقه‌ای یا تکمیل هم‌زمان ظرفیت، امکان قطعی شدن صندلی وجود نداشت.
@@ -125,7 +163,15 @@ const badge = getStatusBadge(finalStatus);
         </div>
       )}
 
-      {finalStatus === 'pending_payment' && (
+      {statusData && finalStatus === 'refunded' && (
+        <div class="alert alert-neutral text-xs mb-6 leading-relaxed">
+          <span>
+            مبلغ پرداختی این سفارش توسط امور مالی کلینیک مسترد شد و وضعیت نهایی آن ثبت گردید.
+          </span>
+        </div>
+      )}
+
+      {statusData && finalStatus === 'pending_payment' && (
         <div class="alert alert-info text-xs mb-6 leading-relaxed">
           <span>
             صندلی شما به مدت ۱۵ دقیقه رزرو موقت شده است. لطفاً جهت قطعی شدن ثبت‌نام، پرداخت خود را از طریق درگاه بانکی تکمیل فرمایید.
@@ -134,33 +180,35 @@ const badge = getStatusBadge(finalStatus);
         </div>
       )}
 
-      {finalStatus === 'expired' && (
+      {statusData && finalStatus === 'expired' && (
         <div class="alert alert-neutral text-xs mb-6 leading-relaxed">
           مهلت پرداخت رزرو موقت به پایان رسیده و صندلی آزاد شده است. در صورت تمایل می‌توانید از صفحه کارگاه مجدداً ثبت‌نام نمایید.
         </div>
       )}
 
-      {finalStatus === 'cancelled' && (
+      {statusData && finalStatus === 'cancelled' && (
         <div class="alert alert-error text-xs mb-6 leading-relaxed">
           این ثبت‌نام بنا به درخواست یا لغو کارگاه باطل شده است.
         </div>
       )}
 
-      <!-- Details List -->
-      <div class="border-t border-base-200 pt-5 flex flex-col gap-3 text-xs sm:text-sm">
-        <div class="flex justify-between items-center">
-          <span class="text-base-content/60">عنوان کارگاه:</span>
-          <strong class="text-base-content text-start">{statusData.workshop_title}</strong>
+      <!-- Details List: Rendered only when authenticated backend statusData exists -->
+      {statusData && (
+        <div id="registration-details" class="border-t border-base-200 pt-5 flex flex-col gap-3 text-xs sm:text-sm">
+          <div class="flex justify-between items-center">
+            <span class="text-base-content/60">عنوان کارگاه:</span>
+            <strong class="text-base-content text-start">{statusData.workshop_title}</strong>
+          </div>
+          <div class="flex justify-between items-center">
+            <span class="text-base-content/60">نام شرکت‌کننده:</span>
+            <strong class="text-base-content">{statusData.guest_name}</strong>
+          </div>
+          <div class="flex justify-between items-center">
+            <span class="text-base-content/60">کد پیگیری ثبت‌نام:</span>
+            <span class="font-mono text-xs text-base-content/70" dir="ltr">{id}</span>
+          </div>
         </div>
-        <div class="flex justify-between items-center">
-          <span class="text-base-content/60">نام شرکت‌کننده:</span>
-          <strong class="text-base-content">{statusData.guest_name}</strong>
-        </div>
-        <div class="flex justify-between items-center">
-          <span class="text-base-content/60">کد پیگیری ثبت‌نام:</span>
-          <span class="font-mono text-xs text-base-content/70" dir="ltr">{id}</span>
-        </div>
-      </div>
+      )}
 
       <div class="mt-6 flex justify-center">
         <a href="/workshops" class="btn btn-ghost btn-sm">
@@ -170,7 +218,44 @@ const badge = getStatusBadge(finalStatus);
     </div>
   </div>
 
-  <script define:vars={{ expiresAt: statusData.expires_at }}>
+  <script define:vars={{ regId: id, expiresAt: statusData?.expires_at }}>
+    // 1. Redact credentials/status parameters from browser URL address bar without reloading
+    if (typeof window !== 'undefined' && window.history && window.history.replaceState) {
+      try {
+        const cleanUrl = new URL(window.location.href);
+        let dirty = false;
+        if (cleanUrl.searchParams.has('lookup_token')) {
+          cleanUrl.searchParams.delete('lookup_token');
+          dirty = true;
+        }
+        if (cleanUrl.searchParams.has('payment_status')) {
+          cleanUrl.searchParams.delete('payment_status');
+          dirty = true;
+        }
+        if (dirty) {
+          window.history.replaceState({}, document.title, cleanUrl.pathname + cleanUrl.search);
+        }
+      } catch (err) {
+        console.warn('Could not redact tracking parameters from URL', err);
+      }
+    }
+
+    // 2. Recovery check: if server rendered unauthorized but localStorage has the token, restore cookie and reload once
+    if (typeof window !== 'undefined' && regId && !document.getElementById('registration-details')) {
+      try {
+        const savedToken = localStorage.getItem('reg_' + regId);
+        if (savedToken && !sessionStorage.getItem('workshop_retried_' + regId)) {
+          sessionStorage.setItem('workshop_retried_' + regId, '1');
+          const secureFlag = window.location.protocol === 'https:' ? '; Secure' : '';
+          document.cookie = `workshop_reg_${encodeURIComponent(regId)}=${encodeURIComponent(savedToken)}; Path=/; SameSite=Lax; Max-Age=2592000${secureFlag}`;
+          window.location.reload();
+        }
+      } catch (err) {
+        console.warn('Could not restore tracking cookie from storage', err);
+      }
+    }
+
+    // 3. Countdown timer for pending holds
     if (expiresAt) {
       const targetTime = new Date(expiresAt).getTime();
       const timerEl = document.getElementById('countdown-timer');

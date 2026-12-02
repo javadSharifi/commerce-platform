@@ -1,4 +1,5 @@
 import React from 'react';
+import { X } from 'lucide-react';
 import {
   DialogTrigger,
   ModalOverlay as RACModalOverlay,
@@ -98,7 +99,7 @@ export const Modal: React.FC<ModalProps> = ({
                     aria-label="بستن دیالوگ"
                     className="btn btn-ghost btn-xs btn-circle text-base-content/60 hover:text-base-content"
                   >
-                    ✕
+                    <X className="w-4 h-4" aria-hidden="true" />
                   </button>
                 )}
               </div>

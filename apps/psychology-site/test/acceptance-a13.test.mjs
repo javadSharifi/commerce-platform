@@ -317,14 +317,14 @@ test('PSY-A13 Acceptance Test: Multi-Tenant Appearance Selection, Preview, Publi
     });
     assert.strictEqual(resFallbackTpl.status, 200);
     const htmlFallbackTpl = await resFallbackTpl.text();
-    assert.match(htmlFallbackTpl, /data-theme="minimal"/);
+    assert.match(htmlFallbackTpl, /data-theme="family-clinic"/);
 
     const resFallbackPal = await fetchOnHost(`http://127.0.0.1:${sitePort}/preview?palette=unregistered_palette_xyz`, {
       headers: { Host: hostA, 'X-Forwarded-Host': hostA },
     });
     assert.strictEqual(resFallbackPal.status, 200);
     const htmlFallbackPal = await resFallbackPal.text();
-    assert.match(htmlFallbackPal, /data-palette="calm-sage"/);
+    assert.match(htmlFallbackPal, /data-palette="teal-emerald"/);
 
     // =========================================================================
     // Step 5: Mobile App Template & 390px Mobile Navigation

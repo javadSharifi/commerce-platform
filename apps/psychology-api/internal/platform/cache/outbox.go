@@ -3,12 +3,29 @@ package cache
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"strings"
 	"time"
+
+	"psychology/api/internal/platform/cache/cachedb"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
+)
+
+const (
+	DefaultClaimLease    = 30 * time.Second
+	DefaultRetryCooldown = 15 * time.Second
+	DefaultMaxRetries    = 3
+)
+
+var (
+	ErrClaimLost      = errors.New("outbox event claim ownership lost or lease expired")
+	ErrMissingPurger  = errors.New("outbox cdn purger is not configured")
+	ErrInvalidClaimID = errors.New("outbox claim owner cannot be empty")
 )
 
 type OutboxPayload struct {
@@ -18,21 +35,144 @@ type OutboxPayload struct {
 }
 
 type OutboxEvent struct {
-	ID          uuid.UUID
-	TenantID    uuid.UUID
-	EventType   string
-	Payload     OutboxPayload
-	Status      string
-	RetryCount  int
-	LastError   *string
-	CreatedAt   time.Time
-	ProcessedAt *time.Time
+	ID             uuid.UUID
+	TenantID       uuid.UUID
+	EventType      string
+	Payload        OutboxPayload
+	Status         string
+	RetryCount     int
+	LastError      *string
+	CreatedAt      time.Time
+	ProcessedAt    *time.Time
+	ClaimedBy      *string
+	LeaseExpiresAt *time.Time
+	NextRetryAt    *time.Time
+}
+
+type OutboxMetrics struct {
+	PendingCount                int64
+	ProcessingCount             int64
+	FailedCount                 int64
+	OldestUnprocessedAgeSeconds int64
 }
 
 type OutboxDBTX interface {
 	Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error)
 	Query(ctx context.Context, sql string, arguments ...any) (pgx.Rows, error)
 	QueryRow(ctx context.Context, sql string, arguments ...any) pgx.Row
+}
+
+func toPgUUID(id uuid.UUID) pgtype.UUID {
+	return pgtype.UUID{Bytes: id, Valid: id != uuid.Nil}
+}
+
+func fromPgUUID(id pgtype.UUID) uuid.UUID {
+	if !id.Valid {
+		return uuid.Nil
+	}
+	return uuid.UUID(id.Bytes)
+}
+
+func toPgTimestamptz(t *time.Time) pgtype.Timestamptz {
+	if t == nil {
+		return pgtype.Timestamptz{}
+	}
+	return pgtype.Timestamptz{Time: t.UTC(), Valid: true}
+}
+
+func toOutboxEvent(row cachedb.OutboxEvent) (OutboxEvent, error) {
+	e := OutboxEvent{
+		ID:         fromPgUUID(row.ID),
+		TenantID:   fromPgUUID(row.TenantID),
+		EventType:  row.EventType,
+		Status:     row.Status,
+		RetryCount: int(row.RetryCount),
+	}
+	if row.LastError.Valid {
+		s := row.LastError.String
+		e.LastError = &s
+	}
+	if row.CreatedAt.Valid {
+		e.CreatedAt = row.CreatedAt.Time
+	}
+	if row.ProcessedAt.Valid {
+		t := row.ProcessedAt.Time
+		e.ProcessedAt = &t
+	}
+	if row.ClaimedBy.Valid {
+		s := row.ClaimedBy.String
+		e.ClaimedBy = &s
+	}
+	if row.LeaseExpiresAt.Valid {
+		t := row.LeaseExpiresAt.Time
+		e.LeaseExpiresAt = &t
+	}
+	if row.NextRetryAt.Valid {
+		t := row.NextRetryAt.Time
+		e.NextRetryAt = &t
+	}
+	if len(row.Payload) > 0 {
+		if err := json.Unmarshal(row.Payload, &e.Payload); err != nil {
+			return OutboxEvent{}, fmt.Errorf("failed to unmarshal payload for event %s: %w", e.ID, err)
+		}
+	}
+	return e, nil
+}
+
+// NormalizeInvalidationPaths canonicalizes and deduplicates route paths while preserving order.
+func NormalizeInvalidationPaths(paths []string) []string {
+	out := make([]string, 0, len(paths))
+	seen := make(map[string]struct{}, len(paths))
+	for _, p := range paths {
+		clean := strings.TrimSpace(p)
+		if clean == "" {
+			continue
+		}
+		if clean != "*" {
+			if !strings.HasPrefix(clean, "/") {
+				clean = "/" + clean
+			}
+			if len(clean) > 1 {
+				clean = strings.TrimSuffix(clean, "/")
+			}
+		}
+		if _, dup := seen[clean]; dup {
+			continue
+		}
+		seen[clean] = struct{}{}
+		out = append(out, clean)
+	}
+	if len(out) == 0 {
+		return []string{"/"}
+	}
+	return out
+}
+
+// NormalizeInvalidationHosts canonicalizes and deduplicates host names while preserving order.
+func NormalizeInvalidationHosts(hosts []string) []string {
+	out := make([]string, 0, len(hosts))
+	seen := make(map[string]struct{}, len(hosts))
+	for _, h := range hosts {
+		clean := strings.TrimSpace(strings.ToLower(h))
+		if clean == "" {
+			continue
+		}
+		if _, dup := seen[clean]; dup {
+			continue
+		}
+		seen[clean] = struct{}{}
+		out = append(out, clean)
+	}
+	return out
+}
+
+// SiteRouteFamilyPaths returns the complete clinic-wide public route family combined with optional detail paths.
+func SiteRouteFamilyPaths(detailPaths ...string) []string {
+	base := []string{"/", "/about", "/contact", "/courses", "/workshops", "/blog", "/booking", "/therapists", "/sitemap.xml"}
+	combined := make([]string, 0, len(base)+len(detailPaths))
+	combined = append(combined, base...)
+	combined = append(combined, detailPaths...)
+	return NormalizeInvalidationPaths(combined)
 }
 
 // InsertCacheInvalidationEvent inserts an outbox event in the SAME transaction that modified the data (AP-11).
@@ -42,139 +182,155 @@ func InsertCacheInvalidationEvent(ctx context.Context, tx pgx.Tx, tenantID uuid.
 	if tenantID == uuid.Nil {
 		return fmt.Errorf("tenant_id cannot be nil")
 	}
-	if host == "" {
+	cleanHost := strings.TrimSpace(strings.ToLower(host))
+	if cleanHost == "" {
 		return fmt.Errorf("host cannot be empty")
 	}
-	if len(paths) == 0 {
-		paths = []string{"/"}
-	}
+	normalizedPaths := NormalizeInvalidationPaths(paths)
 
 	payload := OutboxPayload{
-		Host:  host,
-		Paths: paths,
+		Host:  cleanHost,
+		Paths: normalizedPaths,
 	}
 	payloadBytes, err := json.Marshal(payload)
 	if err != nil {
 		return fmt.Errorf("failed to marshal outbox payload: %w", err)
 	}
 
-	query := `
-INSERT INTO outbox_events (
-    tenant_id,
-    event_type,
-    payload,
-    status,
-    retry_count,
-    created_at
-) VALUES ($1, $2, $3, 'pending', 0, now());`
-
-	_, err = tx.Exec(ctx, query, tenantID, eventType, payloadBytes)
-	if err != nil {
+	q := cachedb.New(tx)
+	if err := q.InsertOutboxEvent(ctx, cachedb.InsertOutboxEventParams{
+		TenantID:  toPgUUID(tenantID),
+		EventType: eventType,
+		Payload:   payloadBytes,
+	}); err != nil {
 		return fmt.Errorf("failed to insert outbox event: %w", err)
 	}
-
 	return nil
 }
 
-// FetchPendingEvents retrieves up to limit pending outbox events for asynchronous processing.
-// In production PostgreSQL, SELECT ... FOR UPDATE SKIP LOCKED is used to prevent concurrent worker collisions.
-func FetchPendingEvents(ctx context.Context, db OutboxDBTX, limit int) ([]OutboxEvent, error) {
+// InsertCacheInvalidationEventsForHosts inserts one outbox event per unique verified host in the SAME transaction.
+func InsertCacheInvalidationEventsForHosts(ctx context.Context, tx pgx.Tx, tenantID uuid.UUID, eventType string, hosts []string, paths []string) error {
+	for _, h := range hosts {
+		if strings.TrimSpace(h) == "" {
+			return fmt.Errorf("host cannot be empty")
+		}
+	}
+	cleanHosts := NormalizeInvalidationHosts(hosts)
+	if len(cleanHosts) == 0 {
+		return nil
+	}
+	normalizedPaths := NormalizeInvalidationPaths(paths)
+	for _, host := range cleanHosts {
+		if err := InsertCacheInvalidationEvent(ctx, tx, tenantID, eventType, host, normalizedPaths); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ClaimPendingEvents atomically claims up to limit claimable outbox events with a lease owned by claimOwner.
+func ClaimPendingEvents(ctx context.Context, db OutboxDBTX, limit int, claimOwner string, leaseDuration time.Duration) ([]OutboxEvent, error) {
 	if limit <= 0 {
 		limit = 50
 	}
-
-	query := `
-SELECT 
-    id,
-    tenant_id,
-    event_type,
-    payload,
-    status,
-    retry_count,
-    last_error,
-    created_at,
-    processed_at
-FROM outbox_events
-WHERE status = 'pending'
-ORDER BY created_at ASC
-LIMIT $1
-FOR UPDATE SKIP LOCKED;`
-
-	rows, err := db.Query(ctx, query, limit)
-	if err != nil {
-		return nil, fmt.Errorf("failed to query pending outbox events: %w", err)
+	claimOwner = strings.TrimSpace(claimOwner)
+	if claimOwner == "" {
+		return nil, ErrInvalidClaimID
 	}
-	defer rows.Close()
+	if leaseDuration <= 0 {
+		leaseDuration = DefaultClaimLease
+	}
 
-	var events []OutboxEvent
-	for rows.Next() {
-		var e OutboxEvent
-		var rawPayload []byte
-		err := rows.Scan(
-			&e.ID,
-			&e.TenantID,
-			&e.EventType,
-			&rawPayload,
-			&e.Status,
-			&e.RetryCount,
-			&e.LastError,
-			&e.CreatedAt,
-			&e.ProcessedAt,
-		)
+	leaseUntil := time.Now().UTC().Add(leaseDuration)
+	rows, err := cachedb.New(db).ClaimOutboxEvents(ctx, cachedb.ClaimOutboxEventsParams{
+		Limit:          int32(limit),
+		ClaimedBy:      claimOwner,
+		LeaseExpiresAt: pgtype.Timestamptz{Time: leaseUntil, Valid: true},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to claim pending outbox events: %w", err)
+	}
+
+	events := make([]OutboxEvent, 0, len(rows))
+	for _, row := range rows {
+		e, err := toOutboxEvent(row)
 		if err != nil {
-			return nil, fmt.Errorf("failed to scan outbox event: %w", err)
+			return nil, err
 		}
-
-		if len(rawPayload) > 0 {
-			if err := json.Unmarshal(rawPayload, &e.Payload); err != nil {
-				return nil, fmt.Errorf("failed to unmarshal payload for event %s: %w", e.ID, err)
-			}
-		}
-
 		events = append(events, e)
 	}
-
-	return events, rows.Err()
+	return events, nil
 }
 
-// MarkEventCompleted marks the outbox event as completed after successful CDN purge.
-func MarkEventCompleted(ctx context.Context, db OutboxDBTX, eventID uuid.UUID) error {
-	query := `
-UPDATE outbox_events
-SET 
-    status = 'completed',
-    processed_at = now()
-WHERE id = $1;`
+// FetchPendingEvents claims up to limit pending outbox events with a default transient lease.
+func FetchPendingEvents(ctx context.Context, db OutboxDBTX, limit int) ([]OutboxEvent, error) {
+	return ClaimPendingEvents(ctx, db, limit, "fetch:"+uuid.NewString(), DefaultClaimLease)
+}
 
-	tag, err := db.Exec(ctx, query, eventID)
+// MarkClaimedEventCompleted marks the claimed outbox event completed only if claimOwner still owns the active lease.
+func MarkClaimedEventCompleted(ctx context.Context, db OutboxDBTX, eventID uuid.UUID, claimOwner string) error {
+	rows, err := cachedb.New(db).CompleteClaimedOutboxEvent(ctx, cachedb.CompleteClaimedOutboxEventParams{
+		ID:        toPgUUID(eventID),
+		ClaimedBy: strings.TrimSpace(claimOwner),
+	})
 	if err != nil {
 		return fmt.Errorf("failed to mark outbox event %s completed: %w", eventID, err)
 	}
-	if tag.RowsAffected() == 0 {
-		return fmt.Errorf("outbox event %s not found", eventID)
+	if rows == 0 {
+		return ErrClaimLost
 	}
 	return nil
 }
 
-// MarkEventFailed updates the outbox event with error details and increments retry count.
-// If retryCount exceeds maxRetries (3), status is set to 'failed'.
-func MarkEventFailed(ctx context.Context, db OutboxDBTX, eventID uuid.UUID, lastErr string, retryCount int, maxRetries int) error {
-	status := "pending"
+// MarkClaimedEventFailed updates a claimed outbox event with error details, retry count, and cooldown or permanent failure.
+func MarkClaimedEventFailed(
+	ctx context.Context,
+	db OutboxDBTX,
+	eventID uuid.UUID,
+	claimOwner string,
+	lastErr string,
+	retryCount int,
+	maxRetries int,
+	nextRetryAt *time.Time,
+) error {
+	nextStatus := "pending"
+	var nextRetry pgtype.Timestamptz
 	if retryCount >= maxRetries {
-		status = "failed"
+		nextStatus = "failed"
+	} else if nextRetryAt != nil {
+		nextRetry = toPgTimestamptz(nextRetryAt)
+	}
+	if len(lastErr) > 512 {
+		lastErr = lastErr[:512]
 	}
 
-	query := `
-UPDATE outbox_events
-SET 
-    status = $2,
-    retry_count = $3,
-    last_error = $4
-WHERE id = $1;`
-
-	_, err := db.Exec(ctx, query, eventID, status, retryCount, lastErr)
+	rows, err := cachedb.New(db).FailClaimedOutboxEvent(ctx, cachedb.FailClaimedOutboxEventParams{
+		NextStatus:  nextStatus,
+		RetryCount:  int32(retryCount),
+		LastError:   lastErr,
+		NextRetryAt: nextRetry,
+		ID:          toPgUUID(eventID),
+		ClaimedBy:   strings.TrimSpace(claimOwner),
+	})
 	if err != nil {
 		return fmt.Errorf("failed to update failed outbox event %s: %w", eventID, err)
 	}
+	if rows == 0 {
+		return ErrClaimLost
+	}
 	return nil
+}
+
+// GetOutboxHealthMetrics reports queue backlog, active claimed count, failed count, and oldest unprocessed event age.
+func GetOutboxHealthMetrics(ctx context.Context, db OutboxDBTX) (OutboxMetrics, error) {
+	row, err := cachedb.New(db).GetOutboxMetrics(ctx)
+	if err != nil {
+		return OutboxMetrics{}, fmt.Errorf("failed to query outbox metrics: %w", err)
+	}
+	return OutboxMetrics{
+		PendingCount:                row.PendingCount,
+		ProcessingCount:             row.ProcessingCount,
+		FailedCount:                 row.FailedCount,
+		OldestUnprocessedAgeSeconds: row.OldestUnprocessedAgeSeconds,
+	}, nil
 }

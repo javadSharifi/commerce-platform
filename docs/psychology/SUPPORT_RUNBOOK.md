@@ -99,7 +99,7 @@
    - برای کارگاه‌های پولی، تنها در صورتی بی‌نام‌سازی انجام می‌شود که وضعیت خرید بسته شده باشد (`completed`, `refunded`, `failed`). تا زمان رفع اختلاف مالی (`refund_required`) اطلاعات تماس پاک نمی‌شود.
    - سوابق مالی در `purchases` و `refunds` جهت حسابرسی قانونی دست‌نخورده باقی می‌مانند.
 2. **پرونده و نوبت‌دهی درمانگران (Appointments & Clinical Notes):**
-   - ۹۰ روز پس از موعد جلسه یا ۹۰ روز پس از لغو نوبت، اطلاعات هویتی و یادداشت‌های ارزیابی بی‌نام می‌شوند (`guest_name = 'مراجع'`, `guest_phone = ''`, `guest_lookup_hash = ''`, `notes = ''`).
+   - ۹۰ روز پس از موعد جلسه یا ۹۰ روز پس از لغو نوبت، اطلاعات هویتی بی‌نام می‌شوند (`guest_name = 'مراجع'`, `guest_phone = ''`, `guest_lookup_hash = ''`, `notes = ''`). همچنین طبق اصل کمینه‌سازی داده (`PSY-D02`)، هرگونه مقدار باقی‌مانده در `notes` قدیمی بدون انتظار ۹۰ روزه پاک می‌شود.
    - ساختار سانس و تاریخچه تغییر وضعیت جهت آمارهای عملکردی کلینیک حفظ می‌شود.
 3. **کدهای یکبارمصرف خریداران (`buyer_otp_codes`):**
    - کدهای منقضی‌شده یا مصرف‌شده قدیمی‌تر از ۲۴ ساعت، به‌صورت فیزیکی و دائمی از پایگاه داده حذف (`DELETE`) می‌شوند.
@@ -110,20 +110,31 @@
 
 ## ۶. رویه پشتیبان‌گیری و مانور بازیابی (Backup & Disaster Recovery)
 
+### دامنه بازیابی و نگهداری رمزگذاری‌شده
+- **دامنه بازیابی:** `backup.sh` و `restore.sh` پایگاه داده PostgreSQL (شامل اسکیما، داده‌های مستأجران، سیاست‌های RLS، `schema_migrations` و مجوز نقش‌های `app_user`، `worker_user` و `lookup_user`) را پوشش می‌دهند. فایل‌های رسانه‌ای باکت پارس‌پک خارج از `pg_dump` و تحت نگهداری باکت قرار دارند.
+- **نگهداری مستقل و رمزگذاری‌شده:** خروجی‌های `backup.sh` شامل سه فایل هم‌نام (`.dump`، `.dump.sha256` و `.dump.manifest`) است. پیش از انتقال خارج از هاست (Off-Host)، هر سه فایل با کلید عمومی تأییدشدهٔ تیم عملیات (مثلاً `age`/`gpg`) رمزگذاری شوند؛ کلید رمزگشایی در Secret Store نگهداری می‌شود و هرگز در کنار فایل‌های پشتیبان یا Git ذخیره نمی‌شود. اعتبارنامهٔ `DB_ADMIN_PASSWORD` فقط در نقش ادمین پشتیبان/مهاجرت مصرف می‌شود.
+
 ### تهیه پشتیبان:
 اجرای اسکریپت پشتیبان‌گیری استاندارد:
 ```bash
 ./infrastructure/psychology/scripts/backup.sh
 ```
-فایل پشتیبان فشرده با فرمت `custom` در مسیر اختصاصی ذخیره شده و رکوردهای قدیمی‌تر از ۳۰ روز خودکار پاک‌سازی می‌شوند.
+فایل پشتیبان با فرمت `custom` به‌صورت اتمیک ساخته شده و سلامت آن با `pg_restore -l`، نسخهٔ تمیز `schema_migrations`، فایل `.sha256` و فایل `.manifest` (شامل `latest_data_at_utc` و فهرست جداول) بررسی و فایل‌های قدیمی‌تر از ۳۰ روز پاک‌سازی می‌شوند.
 
-### مانور بازیابی و راستی‌آزمایی RLS:
+### مانور بازیابی غیرتولیدی و راستی‌آزمایی نقش‌ها و RLS:
+اسکریپت `restore.sh` برای جلوگیری از اتصال تصادفی به محیط فعال تولید، بدون تعیین صریح `POSTGRES_HOST`، `POSTGRES_DB` و `RESTORE_TARGET_CONFIRMED=$POSTGRES_DB` اجرا نمی‌شود و اهداف `postgres` / `psychology_prod` / `ENV=production` را بدون تأیید اضطراری `ALLOW_ACTIVE_RESTORE=I_UNDERSTAND_TARGET_IS_ACTIVE` رد می‌کند.
+
 ```bash
+POSTGRES_HOST=127.0.0.1 \
+POSTGRES_DB=psychology_restore_drill \
+RESTORE_TARGET_CONFIRMED=psychology_restore_drill \
 ./infrastructure/psychology/scripts/restore.sh /path/to/backup.dump
 ```
+
 > [!IMPORTANT]
-> اسکریپت بازیابی بلافاصله پس از اتمام `pg_restore`، فعال بودن و اجباری ماندن کامل `ROW LEVEL SECURITY` و خط‌مشی‌های تفکیک مستاجران (`FORCE ROW LEVEL SECURITY`) را روی تمام ۲۳ جدول تفکیک‌شده راستی‌آزمایی می‌کند:
-> `domains`, `site_settings`, `memberships`, `workshops`, `workshop_registrations`, `purchases`, `payment_attempts`, `refunds`, `blog_posts`, `media_assets`, `media_uploads`, `therapists`, `therapist_working_hours`, `therapist_schedule_exceptions`, `appointment_slots`, `appointments`, `appointment_status_history`, `buyer_accounts`, `buyer_sessions`, `buyer_otp_codes`, `courses`, `course_lessons`, `course_entitlements`.
+> اسکریپت بازیابی پیش از اجرا سلامت آرشیو (`pg_restore -l`)، تطابق `sha256` و کامل‌بودن تمام ۲۹ جدول در `.manifest` را بررسی می‌کند، `pg_restore` را با `--exit-on-error --no-owner` و با **حفظ مجوز نقش‌ها** (بدون `--no-privileges`) اجرا می‌کند و در پایان وجود تمام ۲۹ جدول، `schema_migrations`، فعال و اجباری بودن RLS روی تمام ۲۴ جدول تفکیک‌شده و کم‌اختیار بودن نقش‌های `app_user`، `worker_user` و `lookup_user` را راستی‌آزمایی می‌کند.
+
+- **نتیجهٔ مانور محلی (`P4-T08`, ۲۰۲۶-۱۱-۲۶):** بازگردانی نمونهٔ ایزوله در محیط غیرتولیدی (`make test-backup-restore`) در حدود چند ثانیه (< ۳۰ ثانیه در برابر هدف `RTO < 30m`) انجام شد، خطای آرشیو ناقص/مخدوش و manifest دارای جدول مفقود و گارد محیط تولید رد شدند، و آخرین نقطهٔ قابل‌بازیابی (`latest_data_at_utc`) مطابق دادهٔ بذرشده با ایزولاسیون کامل `app_user`، `worker_user` و `lookup_user` تأیید شد.
 
 ---
 
@@ -198,4 +209,22 @@
 - هرگونه تغییر محتوای عمومی (انتشار مقاله، تغییر بیوگرافی درمانگر، تغییر ساعت کاری، یا تنظیمات کلینیک) یک رکورد در جدول `outbox_events` در **همان تراکنش دیتابیس** درج می‌کند (AP-11).
 - ورکر پس‌زمینه (`OutboxWorker`) رکوردهای `pending` را با قفل ردیف خوانده و درخواست Purge را صرفاً برای دامنه تأییدشده همان کلینیک به API آروان‌کلاد ارسال می‌کند.
 - در صورت بروز خطای شبکه، حداکثر ۳ بار تلاش مجدد با فاصله زمانی اعمال می‌شود؛ رویدادهای موفق به `completed` و رخدادهای با بیش از ۳ بار شکست به `failed` منتقل می‌شوند تا توسط پشتیبانی بررسی گردند.
+
+---
+
+## ۱۱. اجرای Migration، ارتقای Volume موجود و بازگشت (P4-T01)
+
+### ۱۱.۱. جداسازی نقش‌ها و گیت راه‌اندازی
+- سرویس `migrate` در Compose با هویت انتشار (`MIGRATION_DATABASE_URL` یا `POSTGRES_USER`/`PGPASSWORD` با نقش مدیر `psychology_admin`) پیش از سرویس `api` اجرا می‌شود و اجرای `api` به `service_completed_successfully` وابسته است.
+- سرویس `api` صرفاً با `DATABASE_URL` (نقش `app_user` در تولید) و `WORKER_DATABASE_URL` (نقش `worker_user`) اجرا می‌شود و دسترسی تغییر اسکیما ندارد.
+- نقطهٔ `/readyz` علاوه بر اتصال و جداول/سیاست‌های کلیدی، جدول `schema_migrations` و نسخهٔ مورد انتظار باینری را بررسی می‌کند و در حالت مهاجرت‌نشده یا `dirty` پاسخ `503` با وضعیت `schema_incompatible` برمی‌گرداند. لاگ‌های راه‌اندازی و `/readyz` نسخهٔ اسکیما و نام نقش‌ها را بدون هیچ‌گونه رمز یا DSN ثبت می‌کنند.
+
+### ۱۱.۲. ارتقای Volume موجود (Warm Volume)
+- **دیتابیس خالی:** اسکریپت `01-roles.sql` نقش‌های کم‌اختیار را می‌سازد و `migrate up` جدول `schema_migrations` را ایجاد و تمام نسخه‌ها را به ترتیب اعمال می‌کند.
+- **Volume قدیمی بدون `schema_migrations`:** دستور `migrate up` به‌صورت خودکار متوقف می‌شود تا جدول‌های موجود بازنویسی نشوند. پس از تهیهٔ پشتیبان معتبر (بخش ۶) و بررسی نسخهٔ واقعی جداول، ابتدا `psychology-api migrate baseline <version>` و سپس `psychology-api migrate up` را اجرا کنید.
+- **چرخش اعتبارنامه‌های Volume فعال:** تغییر env برای Volume مقداردهی‌شده رمز نقش‌ها را عوض نمی‌کند؛ طبق رویهٔ `P2-T01` با تأیید اپراتور از `\password` و به‌روزرسانی هم‌زمان Secret Store استفاده شود.
+
+### ۱۱.۳. شکست Migration و بازگشت (Rollback)
+- در صورت خطای SQL هنگام `migrate up`، تراکنش همان نسخه برگشت می‌خورد، ردیف با `dirty = true` در `schema_migrations` باقی می‌ماند، و سرویس با کد غیرصفر متوقف می‌شود تا `api` بالا نیاید.
+- پس از بررسی و رفع علت، از `psychology-api migrate status` برای مشاهدهٔ وضعیت استفاده کنید؛ در صورت نیاز به پاک‌کردن وضعیت `dirty` پس از راستی‌آزمایی دستی، دستور `psychology-api migrate force <last_clean_version>` و برای برگرداندن نسخهٔ آخر (در صورت سازگاری با داده) دستور `psychology-api migrate down 1` یا بازیابی پشتیبان (بخش ۶) اجرا شود. هرگز فایل Migration قدیمی را ویرایش نکنید.
 

@@ -24,6 +24,7 @@ type Appointment struct {
 	CancellationReason string
 	CreatedAt          pgtype.Timestamptz
 	UpdatedAt          pgtype.Timestamptz
+	SessionMode        string
 }
 
 type AppointmentSlot struct {
@@ -184,6 +185,14 @@ type MediaUpload struct {
 	Status            string
 	InitiatedBy       pgtype.UUID
 	CreatedAt         pgtype.Timestamptz
+	FinalAssetID      pgtype.UUID
+	FinalStorageKey   pgtype.Text
+	ClaimToken        pgtype.UUID
+	ClaimExpiresAt    pgtype.Timestamptz
+	StagingCleanedAt  pgtype.Timestamptz
+	FailureCode       pgtype.Text
+	FailureMessage    pgtype.Text
+	UpdatedAt         pgtype.Timestamptz
 }
 
 type Membership struct {
@@ -196,15 +205,18 @@ type Membership struct {
 }
 
 type OutboxEvent struct {
-	ID          pgtype.UUID
-	TenantID    pgtype.UUID
-	EventType   string
-	Payload     []byte
-	Status      string
-	RetryCount  int32
-	LastError   pgtype.Text
-	CreatedAt   pgtype.Timestamptz
-	ProcessedAt pgtype.Timestamptz
+	ID             pgtype.UUID
+	TenantID       pgtype.UUID
+	EventType      string
+	Payload        []byte
+	Status         string
+	RetryCount     int32
+	LastError      pgtype.Text
+	CreatedAt      pgtype.Timestamptz
+	ProcessedAt    pgtype.Timestamptz
+	ClaimedBy      pgtype.Text
+	LeaseExpiresAt pgtype.Timestamptz
+	NextRetryAt    pgtype.Timestamptz
 }
 
 type PanelIdentity struct {
@@ -235,19 +247,20 @@ type PasswordReset struct {
 }
 
 type PaymentAttempt struct {
-	ID             pgtype.UUID
-	TenantID       pgtype.UUID
-	PurchaseID     pgtype.UUID
-	Provider       string
-	Authority      string
-	AmountRials    int64
-	Status         string
-	TrackingCode   pgtype.Text
-	GatewayRefID   pgtype.Text
-	IdempotencyKey string
-	ErrorMessage   pgtype.Text
-	CreatedAt      pgtype.Timestamptz
-	UpdatedAt      pgtype.Timestamptz
+	ID              pgtype.UUID
+	TenantID        pgtype.UUID
+	PurchaseID      pgtype.UUID
+	Provider        string
+	Authority       pgtype.Text
+	AmountRials     int64
+	Status          string
+	TrackingCode    pgtype.Text
+	GatewayRefID    pgtype.Text
+	IdempotencyKey  string
+	ErrorMessage    pgtype.Text
+	CreatedAt       pgtype.Timestamptz
+	UpdatedAt       pgtype.Timestamptz
+	MerchantBinding pgtype.Text
 }
 
 type Purchase struct {
@@ -292,6 +305,7 @@ type SiteSetting struct {
 	PaletteID       string
 	HomeProfile     []byte
 	PortraitMediaID pgtype.UUID
+	AboutMediaID    pgtype.UUID
 }
 
 type Tenant struct {
@@ -317,6 +331,24 @@ type Therapist struct {
 	CreatedAt              pgtype.Timestamptz
 	UpdatedAt              pgtype.Timestamptz
 	DeletedAt              pgtype.Timestamptz
+	SpecialtyCategory      string
+	SupportsOnline         bool
+	LicenseNumber          string
+	SupportsPhone          bool
+	ProfileDetails         []byte
+}
+
+type TherapistReview struct {
+	ID          pgtype.UUID
+	TenantID    pgtype.UUID
+	TherapistID pgtype.UUID
+	AuthorName  string
+	AuthorPhone string
+	Rating      int16
+	Comment     string
+	Status      string
+	CreatedAt   pgtype.Timestamptz
+	UpdatedAt   pgtype.Timestamptz
 }
 
 type TherapistScheduleException struct {

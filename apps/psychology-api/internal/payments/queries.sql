@@ -27,6 +27,15 @@ SET status = $3,
 WHERE tenant_id = $1 AND id = $2
 RETURNING *;
 
+-- name: MarkPurchaseRefunded :one
+UPDATE purchases
+SET status = 'refunded',
+    updated_at = now()
+WHERE tenant_id = $1
+  AND id = $2
+  AND status IN ('refund_required', 'completed')
+RETURNING *;
+
 -- name: ListPurchases :many
 SELECT * FROM purchases
 WHERE tenant_id = $1
@@ -41,19 +50,63 @@ INSERT INTO payment_attempts (
     authority,
     amount_rials,
     status,
-    idempotency_key
+    idempotency_key,
+    merchant_binding
 ) VALUES (
-    $1, $2, $3, $4, $5, $6, $7
+    $1, $2, $3, $4, $5, $6, $7, $8
 )
 RETURNING *;
 
 -- name: GetPaymentAttemptByAuthority :one
 SELECT * FROM payment_attempts
-WHERE tenant_id = $1 AND authority = $2;
+WHERE tenant_id = $1 AND authority = sqlc.arg('authority')::text;
+
+-- name: GetPaymentAttemptByID :one
+SELECT * FROM payment_attempts
+WHERE tenant_id = $1 AND id = $2;
+
+-- name: GetPaymentAttemptByIDForUpdate :one
+SELECT * FROM payment_attempts
+WHERE tenant_id = $1 AND id = $2
+FOR UPDATE;
 
 -- name: GetPaymentAttemptByIdempotencyKey :one
 SELECT * FROM payment_attempts
 WHERE tenant_id = $1 AND idempotency_key = $2;
+
+-- name: CompletePaymentAttemptInitiation :one
+UPDATE payment_attempts
+SET status = 'initiated',
+    authority = sqlc.arg('authority')::text,
+    error_message = NULL,
+    updated_at = now()
+WHERE tenant_id = $1
+  AND id = $2
+  AND status IN ('initiating', 'initiation_uncertain')
+  AND authority IS NULL
+RETURNING *;
+
+-- name: MarkPaymentAttemptInitiationUncertain :one
+UPDATE payment_attempts
+SET status = 'initiation_uncertain',
+    error_message = COALESCE($3, error_message),
+    updated_at = now()
+WHERE tenant_id = $1
+  AND id = $2
+  AND status = 'initiating'
+  AND authority IS NULL
+RETURNING *;
+
+-- name: MarkPaymentAttemptInitiationFailed :one
+UPDATE payment_attempts
+SET status = 'failed',
+    error_message = COALESCE($3, error_message),
+    updated_at = now()
+WHERE tenant_id = $1
+  AND id = $2
+  AND status IN ('initiating', 'initiation_uncertain')
+  AND authority IS NULL
+RETURNING *;
 
 -- name: UpdatePaymentAttemptStatus :one
 UPDATE payment_attempts
@@ -72,7 +125,9 @@ ORDER BY created_at DESC;
 
 -- name: GetActivePaymentAttemptByPurchase :one
 SELECT * FROM payment_attempts
-WHERE tenant_id = $1 AND purchase_id = $2 AND status = 'initiated'
+WHERE tenant_id = $1
+  AND purchase_id = $2
+  AND status IN ('initiating', 'initiated', 'initiation_uncertain')
 ORDER BY created_at DESC
 LIMIT 1;
 
@@ -85,7 +140,7 @@ LIMIT 1;
 -- name: ListStalePaymentAttempts :many
 SELECT * FROM payment_attempts
 WHERE tenant_id = $1
-  AND status = 'initiated'
+  AND status IN ('initiating', 'initiated')
   AND created_at <= $2
 ORDER BY created_at ASC
 LIMIT $3;

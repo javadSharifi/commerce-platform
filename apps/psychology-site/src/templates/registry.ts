@@ -1,17 +1,30 @@
+import { resolveTemplateMetaWithVersion, type TemplateVersionStatus } from '@psychology/ui';
 import type { SiteTemplate } from './contract.js';
+import { familyClinicTemplate } from './family-clinic/index.js';
+import { soloTherapistTemplate } from './solo-therapist/index.js';
 import { minimalTemplate } from './minimal/index.js';
 import { clinicalTemplate } from './clinical/index.js';
 import { mobileAppTemplate } from './mobile-app/index.js';
 import { editorialTemplate } from './editorial/index.js';
 
 export const TEMPLATES_REGISTRY: Record<string, SiteTemplate> = Object.freeze({
+  'family-clinic': familyClinicTemplate,
+  'solo-therapist': soloTherapistTemplate,
   minimal: minimalTemplate,
   clinical: clinicalTemplate,
   'mobile-app': mobileAppTemplate,
   editorial: editorialTemplate,
 });
 
-export const DEFAULT_TEMPLATE = minimalTemplate;
+export const DEFAULT_TEMPLATE = familyClinicTemplate;
+
+export interface ResolvedSiteTemplate {
+  template: SiteTemplate;
+  resolvedId: string;
+  activeVersion: string;
+  persistedVersion: string | null;
+  versionStatus: TemplateVersionStatus;
+}
 
 /**
  * Checks whether a template ID is strictly registered as an own property.
@@ -35,4 +48,25 @@ export function resolveTemplate(templateId?: string | null): SiteTemplate {
   }
   const resolved = TEMPLATES_REGISTRY[templateId!];
   return resolved && typeof resolved === 'object' && resolved.components ? resolved : DEFAULT_TEMPLATE;
+}
+
+/**
+ * Resolves a SiteTemplate together with PSY-D09 audit-marker version status.
+ * Renders the active implementation for valid template IDs even when persistedVersion
+ * differs (upgraded), and safely falls back to minimal for unknown IDs.
+ */
+export function resolveTemplateWithVersion(
+  templateId?: string | null,
+  persistedVersion?: string | null
+): ResolvedSiteTemplate {
+  const registered = isTemplateRegistered(templateId);
+  const template = registered ? resolveTemplate(templateId) : DEFAULT_TEMPLATE;
+  const metaResolved = resolveTemplateMetaWithVersion(registered ? template.meta.id : null, persistedVersion);
+  return {
+    template,
+    resolvedId: template.meta.id,
+    activeVersion: template.meta.version,
+    persistedVersion: metaResolved.persistedVersion,
+    versionStatus: registered ? metaResolved.versionStatus : 'fallback',
+  };
 }

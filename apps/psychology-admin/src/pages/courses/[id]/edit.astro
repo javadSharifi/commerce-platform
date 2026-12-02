@@ -1,229 +1,306 @@
 ---
 import AdminLayout from '../../../layouts/AdminLayout.astro';
 import type { AdminCourseItem } from '@psychology/api-client';
+import {
+  createVerifiedAdminClient,
+  mapAdminUpstreamError,
+  PRIVATE_PAGE_NO_STORE,
+} from '../../../lib/admin-context.js';
+
+Astro.response.headers.set('Cache-Control', PRIVATE_PAGE_NO_STORE);
 
 const { id } = Astro.params;
-const apiBase = import.meta.env.INTERNAL_API_URL || import.meta.env.PUBLIC_API_URL || 'http://localhost:8080';
-const tenantId = Astro.cookies.get('tenant_id')?.value || '4f3b7b51-7890-4e12-b345-67890abcdef1';
-const sessionToken = Astro.cookies.get('session_token')?.value || '';
-const host = Astro.request.headers.get('host') || 'localhost:3001';
+const client = createVerifiedAdminClient(Astro.request, Astro.locals);
 
-// Fallback demo course
-let course: AdminCourseItem = {
-  id: id || 'c1111111-1111-1111-1111-111111111111',
-  title: 'مدیریت جامع اضطراب و نشخوار فکری',
-  slug: 'anxiety-management',
-  description: 'مهارت‌های شناختی-رفتاری (CBT) برای مهار استرس روزمره و حملات پانیک',
-  instructor_name: 'دکتر مریم علوی',
-  price_rials: 15000000,
-  status: 'draft',
-  lessons_count: 5,
-  published_at: null,
-  created_at: '2026-11-10T10:00:00Z',
-  updated_at: '2026-11-10T10:00:00Z',
-};
+let course: AdminCourseItem | null = null;
+let loadError: { status: number; message: string } | null = null;
 
-try {
-  const res = await fetch(`${apiBase}/v1/admin/courses/${id}`, {
-    headers: {
-      Host: host,
-      ...(sessionToken ? { Cookie: `session_token=${sessionToken}` } : {}),
-      'X-Tenant-ID': tenantId,
-      'Authorization': `Bearer ${sessionToken}`,
-    },
-    signal: AbortSignal.timeout(1000),
-  });
-  if (res.ok) {
-    const data = await res.json();
-    if (data && data.id) {
+if (!client) {
+  loadError = { status: 401, message: 'نشست کاربری یا مطب فعال معتبر یافت نشد.' };
+} else if (!id) {
+  loadError = { status: 400, message: 'شناسهٔ دوره نامعتبر است.' };
+} else {
+  try {
+    const data = await client.getAdminCourse(id);
+    if (!data || !data.id) {
+      loadError = { status: 502, message: 'پاسخ اطلاعات دوره نامعتبر است.' };
+    } else {
       course = data;
     }
+  } catch (err: unknown) {
+    const mapped = mapAdminUpstreamError(err);
+    loadError = { status: mapped.status, message: mapped.message };
   }
-} catch {
-  // Use fallback
 }
 
-const priceTomans = Math.floor(course.price_rials / 10);
+if (loadError || !course) {
+  Astro.response.status = loadError?.status || 502;
+  Astro.response.headers.set('Cache-Control', PRIVATE_PAGE_NO_STORE);
+}
+
+const priceTomans = course ? Math.floor(course.price_rials / 10) : 0;
+
+function getStatusBadge(status: string) {
+  switch (status) {
+    case 'published':
+      return { text: 'منتشرشده', badgeClass: 'badge-success' };
+    case 'archived':
+      return { text: 'بایگانی‌شده', badgeClass: 'badge-ghost' };
+    default:
+      return { text: 'پیش‌نویس', badgeClass: 'badge-warning' };
+  }
+}
+
+const statusBadge = course ? getStatusBadge(course.status) : null;
 ---
 
-<AdminLayout title={`ویرایش دوره: ${course.title}`} currentNav="courses">
+<AdminLayout title={course ? `ویرایش دوره: ${course.title}` : 'ویرایش دوره'} currentNav="courses">
   <div class="max-w-3xl mx-auto flex flex-col gap-6">
-    <!-- Top Bar -->
     <div class="flex justify-between items-center flex-wrap gap-4">
-      <div>
-        <h2 class="text-xl font-bold text-base-content">ویرایش مشخصات دوره آموزشی</h2>
-        <div class="flex items-center gap-2 mt-1">
-          <span class="text-xs text-base-content/70">وضعیت جاری:</span>
-          <span class="badge badge-warning badge-xs font-semibold">
-            {course.status === 'published' ? 'منتشرشده' : course.status === 'archived' ? 'بایگانی‌شده' : 'پیش‌نویس'}
-          </span>
-        </div>
-      </div>
-      <div class="flex gap-2 items-center">
+      <a href="/courses" class="btn btn-ghost btn-xs text-base-content/60">
+        ← لیست دوره‌ها
+      </a>
+      {course && (
         <a href={`/courses/${course.id}/lessons`} class="btn btn-ghost btn-sm text-primary font-medium">
-          🎬 مدیریت جلسات ({course.lessons_count} جلسه)
+          مدیریت جلسات ({course.lessons_count || 0} جلسه)
         </a>
-        <a href="/courses" class="btn btn-ghost btn-xs text-base-content/60">
-          ← لیست دوره‌ها
-        </a>
+      )}
+    </div>
+
+    {loadError || !course ? (
+      <div id="course-unavailable" role="alert" class="alert alert-error shadow-xs text-sm">
+        <span>{loadError?.message || 'بارگذاری اطلاعات دوره از سرویس اصلی ناموفق بود.'}</span>
       </div>
-    </div>
-
-    <!-- Edit Form Card -->
-    <div class="card bg-base-100 border border-base-200 rounded-box p-6 sm:p-8 shadow-xs">
-      <form id="edit-course-form" class="flex flex-col gap-5" data-id={course.id}>
+    ) : (
+      <>
         <div>
-          <label class="block text-xs font-semibold text-base-content/80 mb-1" for="title">
-            عنوان دوره <span class="text-error">*</span>
-          </label>
-          <input type="text" id="title" name="title" required value={course.title} class="input input-bordered input-sm w-full" />
-        </div>
-
-        <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
-          <div>
-            <label class="block text-xs font-semibold text-base-content/80 mb-1" for="slug">
-              نامک انگلیسی (Slug) <span class="text-error">*</span>
-            </label>
-            <input type="text" id="slug" name="slug" required value={course.slug} class="input input-bordered input-sm w-full font-mono text-xs" dir="ltr" />
-          </div>
-
-          <div>
-            <label class="block text-xs font-semibold text-base-content/80 mb-1" for="instructor_name">
-              نام مدرس دوره <span class="text-error">*</span>
-            </label>
-            <input type="text" id="instructor_name" name="instructor_name" required value={course.instructor_name} class="input input-bordered input-sm w-full" />
-          </div>
-        </div>
-
-        <div>
-          <label for="topic" class="block text-xs font-semibold text-base-content/80 mb-1">موضوع آموزش (اختیاری)</label>
-          <input id="topic" name="topic" type="text" maxlength="80" value={course.topic} class="input input-bordered input-sm w-full" />
-        </div>
-
-        <div>
-          <label class="block text-xs font-semibold text-base-content/80 mb-1" for="price_tomans">
-            مبلغ دوره (تومان) <span class="text-error">*</span>
-          </label>
-          <input type="number" id="price_tomans" name="price_tomans" required min="0" step="1000" value={priceTomans} class="input input-bordered input-sm w-full" />
-          <span class="text-[11px] text-base-content/60 mt-1 block">مبلغ در سیستم با دقت کامل ریالی ذخیره می‌شود.</span>
-        </div>
-
-        <div>
-          <label class="block text-xs font-semibold text-base-content/80 mb-1" for="description">توضیحات و اهداف آموزشی دوره</label>
-          <textarea id="description" name="description" rows="4" class="textarea textarea-bordered textarea-sm w-full">{course.description}</textarea>
-        </div>
-
-        <div class="flex justify-between items-center mt-2 pt-4 border-t border-base-200 flex-wrap gap-4">
-          <div class="flex gap-2">
-            {course.status === 'draft' && (
-              <button type="button" class="btn btn-success btn-sm font-medium" id="publish-btn">
-                🚀 انتشار عمومی دوره
-              </button>
-            )}
-            {course.status === 'published' && (
-              <button type="button" class="btn btn-warning btn-sm font-medium" id="archive-btn">
-                📦 بایگانی دوره
-              </button>
+          <h2 class="text-xl font-bold text-base-content">ویرایش مشخصات دوره آموزشی</h2>
+          <div class="flex items-center gap-2 mt-1">
+            <span class="text-xs text-base-content/70">وضعیت جاری:</span>
+            {statusBadge && (
+              <span id="course-status-badge" class={`badge ${statusBadge.badgeClass} badge-xs font-semibold`}>
+                {statusBadge.text}
+              </span>
             )}
           </div>
-
-          <div class="flex gap-2">
-            <a href="/courses" class="btn btn-ghost btn-sm font-medium">انصراف</a>
-            <button type="submit" class="btn btn-primary btn-sm font-medium" id="save-btn">
-              💾 ذخیره تغییرات
-            </button>
-          </div>
         </div>
-      </form>
-    </div>
+
+        <div id="course-edit-msg" role="alert" class="hidden alert text-xs font-medium"></div>
+
+        <!-- Edit Form Card -->
+        <div class="card bg-base-100 border border-base-200 rounded-box p-6 sm:p-8 shadow-xs">
+          <form id="edit-course-form" class="flex flex-col gap-5" data-id={course.id} novalidate>
+            <div>
+              <label class="block text-xs font-semibold text-base-content/80 mb-1" for="title">
+                عنوان دوره <span class="text-error">*</span>
+              </label>
+              <input type="text" id="title" name="title" required value={course.title} class="input input-bordered input-sm w-full" />
+            </div>
+
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div>
+                <label class="block text-xs font-semibold text-base-content/80 mb-1" for="slug">
+                  نامک انگلیسی (Slug) <span class="text-error">*</span>
+                </label>
+                <input type="text" id="slug" name="slug" required value={course.slug} class="input input-bordered input-sm w-full font-mono text-xs" dir="ltr" />
+              </div>
+
+              <div>
+                <label class="block text-xs font-semibold text-base-content/80 mb-1" for="instructor_name">
+                  نام مدرس دوره <span class="text-error">*</span>
+                </label>
+                <input type="text" id="instructor_name" name="instructor_name" required value={course.instructor_name} class="input input-bordered input-sm w-full" />
+              </div>
+            </div>
+
+            <div>
+              <label for="topic" class="block text-xs font-semibold text-base-content/80 mb-1">موضوع آموزش (اختیاری)</label>
+              <input id="topic" name="topic" type="text" maxlength="80" value={course.topic || ''} class="input input-bordered input-sm w-full" />
+            </div>
+
+            <div>
+              <label class="block text-xs font-semibold text-base-content/80 mb-1" for="price_tomans">
+                مبلغ دوره (تومان) <span class="text-error">*</span>
+              </label>
+              <input type="number" id="price_tomans" name="price_tomans" required min="0" step="1000" value={priceTomans} class="input input-bordered input-sm w-full" />
+              <span class="text-[11px] text-base-content/60 mt-1 block">مبلغ در سیستم با دقت کامل ریالی ذخیره می‌شود.</span>
+            </div>
+
+            <div>
+              <label class="block text-xs font-semibold text-base-content/80 mb-1" for="description">توضیحات و اهداف آموزشی دوره</label>
+              <textarea id="description" name="description" rows="4" class="textarea textarea-bordered textarea-sm w-full">{course.description}</textarea>
+            </div>
+
+            <div class="flex justify-between items-center mt-2 pt-4 border-t border-base-200 flex-wrap gap-4">
+              <div class="flex gap-2">
+                {course.status === 'draft' && (
+                  <button type="button" class="btn btn-success btn-sm font-medium" id="publish-btn">
+                    انتشار عمومی دوره
+                  </button>
+                )}
+                {course.status === 'published' && (
+                  <button type="button" class="btn btn-warning btn-sm font-medium" id="archive-btn">
+                    بایگانی دوره
+                  </button>
+                )}
+              </div>
+
+              <div class="flex gap-2">
+                <a href="/courses" class="btn btn-ghost btn-sm font-medium">انصراف</a>
+                <button type="submit" class="btn btn-primary btn-sm font-medium" id="save-btn">
+                  ذخیره تغییرات
+                </button>
+              </div>
+            </div>
+          </form>
+        </div>
+      </>
+    )}
   </div>
 
   <script>
-    const form = document.getElementById('edit-course-form') as HTMLFormElement;
-    const saveBtn = document.getElementById('save-btn') as HTMLButtonElement;
-    const courseId = form?.dataset.id;
+    const form = document.getElementById('edit-course-form') as HTMLFormElement | null;
+    const saveBtn = document.getElementById('save-btn') as HTMLButtonElement | null;
+    const publishBtn = document.getElementById('publish-btn') as HTMLButtonElement | null;
+    const archiveBtn = document.getElementById('archive-btn') as HTMLButtonElement | null;
+    const msgBox = document.getElementById('course-edit-msg');
+    const courseId = form?.dataset.id || '';
 
-    form?.addEventListener('submit', async (e) => {
-      e.preventDefault();
-      saveBtn.disabled = true;
-      saveBtn.innerText = 'در حال ذخیره...';
+    let mutationInFlight = false;
 
-      const formData = new FormData(form);
-      const title = String(formData.get('title') || '').trim();
-      const slug = String(formData.get('slug') || '').trim();
-      const instructor_name = String(formData.get('instructor_name') || '').trim();
-      const description = String(formData.get('description') || '').trim();
-      const price_tomans = Number(formData.get('price_tomans') || 0);
-      const price_rials = price_tomans * 10;
+    function showMsg(message: string, isSuccess: boolean) {
+      if (!msgBox) return;
+      msgBox.textContent = message;
+      msgBox.className = `alert text-xs font-medium ${isSuccess ? 'alert-success' : 'alert-error'}`;
+    }
 
-      try {
-        const res = await fetch(`/v1/admin/courses/${courseId}`, {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            title,
-            slug,
-            instructor_name,
-            topic: String(formData.get('topic') ?? ''),
-            description,
-            price_rials,
-          }),
-        });
+    function hideMsg() {
+      if (!msgBox) return;
+      msgBox.className = 'hidden alert text-xs font-medium';
+    }
 
-        if (res.ok) {
-          alert('تغییرات دوره با موفقیت ذخیره شد.');
-          window.location.href = '/courses';
-        } else {
-          const err = await res.json();
-          alert('خطا در ذخیره تغییرات: ' + (err.message || 'خطا در اعتبارسنجی'));
+    async function parseErrorMessage(res: Response, fallback: string) {
+      const data = await res.json().catch(() => null);
+      return data && typeof data.message === 'string' && data.message ? data.message : fallback;
+    }
+
+    if (form && saveBtn && courseId) {
+      form.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        if (mutationInFlight) return;
+        hideMsg();
+
+        const formData = new FormData(form);
+        const title = String(formData.get('title') || '').trim();
+        const slug = String(formData.get('slug') || '').trim();
+        const instructor_name = String(formData.get('instructor_name') || '').trim();
+        const topic = String(formData.get('topic') || '').trim();
+        const description = String(formData.get('description') || '').trim();
+        const priceRaw = String(formData.get('price_tomans') ?? '').trim();
+        const priceTomans = Number(priceRaw === '' ? '0' : priceRaw);
+
+        if (!title || !slug || !instructor_name) {
+          showMsg('لطفاً عنوان، نامک و نام مدرس دوره را تکمیل نمایید.', false);
+          return;
+        }
+        if (!Number.isInteger(priceTomans) || priceTomans < 0) {
+          showMsg('مبلغ دوره باید عدد صحیح نامنفی (به تومان) باشد.', false);
+          return;
+        }
+
+        mutationInFlight = true;
+        const originalLabel = saveBtn.textContent || 'ذخیره تغییرات';
+        saveBtn.disabled = true;
+        saveBtn.textContent = 'در حال ذخیره...';
+
+        try {
+          const res = await fetch(`/api/admin/courses/${courseId}`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              title,
+              slug,
+              instructor_name,
+              topic,
+              description,
+              price_rials: priceTomans * 10,
+            }),
+          });
+
+          if (res.ok) {
+            showMsg('تغییرات دوره با موفقیت ذخیره شد.', true);
+          } else {
+            const err = await parseErrorMessage(res, 'خطا در ذخیره تغییرات دوره.');
+            showMsg(err, false);
+          }
+        } catch {
+          showMsg('خطای ارتباط با سرور.', false);
+        } finally {
+          mutationInFlight = false;
           saveBtn.disabled = false;
-          saveBtn.innerText = '💾 ذخیره تغییرات';
+          saveBtn.textContent = originalLabel;
         }
-      } catch {
-        alert('خطای ارتباط با سرور.');
-        saveBtn.disabled = false;
-        saveBtn.innerText = '💾 ذخیره تغییرات';
-      }
-    });
+      });
+    }
 
-    const publishBtn = document.getElementById('publish-btn');
-    publishBtn?.addEventListener('click', async () => {
-      if (!confirm('آیا از انتشار عمومی دوره اطمینان دارید؟ دوره باید حداقل ۱ جلسه داشته باشد.')) return;
+    async function runStatusTransition(
+      btn: HTMLButtonElement,
+      action: 'publish' | 'archive',
+      pendingLabel: string,
+      successMsg: string,
+      fallbackErr: string
+    ) {
+      if (mutationInFlight || !courseId) return;
+      mutationInFlight = true;
+      hideMsg();
+      const originalLabel = btn.textContent || '';
+      btn.disabled = true;
+      btn.textContent = pendingLabel;
+
+      let succeeded = false;
       try {
-        const res = await fetch(`/v1/admin/courses/${courseId}/publish`, {
+        const res = await fetch(`/api/admin/courses/${courseId}/${action}`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
+          body: '{}',
         });
         if (res.ok) {
-          alert('دوره منتشر شد.');
+          succeeded = true;
+          showMsg(successMsg, true);
           window.location.reload();
-        } else {
-          const err = await res.json();
-          alert('خطا در انتشار: ' + (err.message || 'حداقل ۱ جلسه نیاز است'));
+          return;
         }
+        const err = await parseErrorMessage(res, fallbackErr);
+        showMsg(err, false);
       } catch {
-        alert('خطای ارتباط با سرور.');
+        showMsg('خطای ارتباط با سرور.', false);
+      } finally {
+        if (!succeeded) {
+          mutationInFlight = false;
+          btn.disabled = false;
+          btn.textContent = originalLabel;
+        }
       }
+    }
+
+    publishBtn?.addEventListener('click', () => {
+      void runStatusTransition(
+        publishBtn,
+        'publish',
+        'در حال انتشار...',
+        'دوره با موفقیت منتشر شد.',
+        'خطا در انتشار دوره (حداقل ۱ جلسه نیاز است).'
+      );
     });
 
-    const archiveBtn = document.getElementById('archive-btn');
-    archiveBtn?.addEventListener('click', async () => {
-      if (!confirm('آیا از بایگانی دوره اطمینان دارید؟ فروش جدید متوقف می‌شود.')) return;
-      try {
-        const res = await fetch(`/v1/admin/courses/${courseId}/archive`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-        });
-        if (res.ok) {
-          alert('دوره بایگانی شد.');
-          window.location.reload();
-        } else {
-          const err = await res.json();
-          alert('خطا در بایگانی: ' + (err.message || 'خطا'));
-        }
-      } catch {
-        alert('خطای ارتباط با سرور.');
-      }
+    archiveBtn?.addEventListener('click', () => {
+      void runStatusTransition(
+        archiveBtn,
+        'archive',
+        'در حال بایگانی...',
+        'دوره بایگانی شد؛ دسترسی خریداران قبلی حفظ می‌ماند.',
+        'خطا در بایگانی دوره.'
+      );
     });
   </script>
 </AdminLayout>

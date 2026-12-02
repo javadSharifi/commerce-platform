@@ -9,6 +9,8 @@ import {
   ListBoxItem as RACListBoxItem,
   ListBoxSection as RACListBoxSection,
   Header as RACHeader,
+  Text as RACText,
+  FieldError as RACFieldError,
   type SelectProps as RACSelectProps,
 } from 'react-aria-components';
 import { cn } from '../utils/cn.js';
@@ -49,11 +51,15 @@ export const Select = <T extends object = SelectOption>({
   options,
   children,
   className,
+  isInvalid,
   ...props
 }: SelectProps<T>) => {
+  const resolvedIsInvalid = isInvalid ?? Boolean(errorMessage);
+
   return (
     <RACSelect
       className={cn('flex flex-col gap-1.5 w-full text-start', className)}
+      isInvalid={resolvedIsInvalid}
       {...props}
     >
       {label && (
@@ -67,6 +73,7 @@ export const Select = <T extends object = SelectOption>({
           'flex items-center justify-between w-full rounded-box border border-base-300 bg-base-100 text-base-content shadow-xs transition-colors',
           'hover:border-base-content/30 focus:outline-none focus:ring-2 focus:ring-primary/20 focus:border-primary',
           'disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer text-start',
+          resolvedIsInvalid && 'border-error focus:border-error focus:ring-error/20',
           sizeClasses[size]
         )}
       >
@@ -85,11 +92,13 @@ export const Select = <T extends object = SelectOption>({
       </RACButton>
 
       {description && (
-        <span className="text-xs text-base-content/70">{description}</span>
+        <RACText slot="description" className="text-xs text-base-content/70">
+          {description}
+        </RACText>
       )}
-      {errorMessage && (
-        <span className="text-xs text-error font-medium">{errorMessage}</span>
-      )}
+      <RACFieldError className="text-xs text-error font-medium">
+        {errorMessage}
+      </RACFieldError>
 
       <RACPopover
         className={cn(

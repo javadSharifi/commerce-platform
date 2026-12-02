@@ -1,5 +1,17 @@
 ---
 import '@psychology/ui/styles/base.css';
+import {
+  LayoutDashboard,
+  Users,
+  GraduationCap,
+  CreditCard,
+  PenLine,
+  Folder,
+  Calendar,
+  Settings,
+  X,
+  Menu,
+} from '@lucide/astro';
 
 interface Props {
   title?: string;
@@ -10,16 +22,28 @@ interface Props {
 
 const { title = 'پنل مدیریت کلینیک', currentNav = 'dashboard' } = Astro.props;
 
-// Read user info from locals (populated by middleware) or props
+// Read verified user info from locals (populated by middleware) or explicit props — never invent sample defaults
 const localUser = Astro.locals.user;
-const userName = Astro.props.userName || localUser?.full_name || 'مدیر مطب';
-const rawRole = Astro.props.userRole || localUser?.role || 'owner';
+const userName = Astro.props.userName || localUser?.full_name || '';
+const rawRole = Astro.props.userRole || localUser?.role || '';
 const roleMap: Record<string, string> = {
   owner: 'مدیر مطب',
   receptionist: 'مسئول پذیرش',
   content_manager: 'مدیر محتوا',
+  therapist: 'درمانگر',
 };
-const userRoleLabel = roleMap[rawRole] || rawRole;
+const userRoleLabel = rawRole ? roleMap[rawRole] || rawRole : '';
+
+const navItems = [
+  { key: 'dashboard', href: '/', Icon: LayoutDashboard, label: 'داشبورد' },
+  { key: 'workshops', href: '/workshops', Icon: Users, label: 'کارگاه‌ها و ثبت‌نام‌ها' },
+  { key: 'courses', href: '/courses', Icon: GraduationCap, label: 'دوره‌های ضبط‌شده' },
+  { key: 'payments', href: '/payments', Icon: CreditCard, label: 'پیگیری بازپرداخت‌ها' },
+  { key: 'blog', href: '/blog', Icon: PenLine, label: 'مقالات و بلاگ' },
+  { key: 'media', href: '/media', Icon: Folder, label: 'رسانه‌ها و فایل‌ها' },
+  { key: 'appointments', href: '/appointments', Icon: Calendar, label: 'نوبت‌دهی و تقویم' },
+  { key: 'settings', href: '/settings', Icon: Settings, label: 'تنظیمات و ظاهر مطب' },
+];
 
 // Ensure private admin layout responses are strictly not cached
 Astro.response.headers.set('Cache-Control', 'no-store, no-cache, must-revalidate, private');
@@ -33,154 +57,176 @@ Astro.response.headers.set('Cache-Control', 'no-store, no-cache, must-revalidate
     <title>{title} | سامانه مدیریت روان‌شناسی</title>
     <meta name="robots" content="noindex, nofollow" />
   </head>
-  <body class="bg-base-200 text-base-content min-h-screen flex font-sans antialiased">
+  <body class="bg-base-200 text-base-content min-h-screen flex overflow-x-hidden font-sans antialiased">
+    <a
+      href="#admin-main-content"
+      class="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:start-3 focus:z-[60] btn btn-sm btn-primary"
+    >
+      پرش به محتوای اصلی
+    </a>
+
+    <!-- Mobile Backdrop -->
+    <div
+      id="admin-nav-backdrop"
+      aria-hidden="true"
+      class="hidden fixed inset-0 z-40 bg-black/50 lg:hidden"
+    ></div>
+
     <!-- Sidebar -->
-    <aside class="w-64 bg-neutral text-neutral-content flex flex-col shrink-0 min-h-screen border-e border-neutral-content/10">
-      <div class="p-5 text-base font-bold text-neutral-content border-b border-neutral-content/10">
-        مدیریت کلینیک روان‌شناسی
+    <aside
+      id="admin-sidebar"
+      aria-label="منوی پنل مدیریت"
+      class="hidden lg:flex fixed inset-y-0 start-0 z-50 lg:static lg:z-auto w-64 max-w-[85vw] bg-neutral text-neutral-content flex-col shrink-0 min-h-screen border-e border-neutral-content/10 shadow-xl lg:shadow-none"
+    >
+      <div class="p-4 sm:p-5 text-base font-bold text-neutral-content border-b border-neutral-content/10 flex items-center justify-between gap-2">
+        <span>مدیریت کلینیک روان‌شناسی</span>
+        <button
+          id="admin-nav-close"
+          type="button"
+          aria-label="بستن منوی مدیریت"
+          class="btn btn-ghost btn-xs text-neutral-content lg:hidden"
+        >
+          <X class="w-4 h-4" aria-hidden="true" />
+        </button>
       </div>
-      <ul class="flex flex-col gap-1 p-3 list-none">
-        <li>
-          <a
-            href="/"
-            class={`flex items-center gap-2.5 px-3 py-2 rounded-lg text-sm transition-colors ${
-              currentNav === 'dashboard'
-                ? 'bg-primary text-primary-content font-semibold'
-                : 'text-neutral-content/80 hover:bg-neutral-content/10 hover:text-neutral-content'
-            }`}
-          >
-            <span>📊</span>
-            <span>داشبورد</span>
-          </a>
-        </li>
-        <li>
-          <a
-            href="/workshops"
-            class={`flex items-center gap-2.5 px-3 py-2 rounded-lg text-sm transition-colors ${
-              currentNav === 'workshops'
-                ? 'bg-primary text-primary-content font-semibold'
-                : 'text-neutral-content/80 hover:bg-neutral-content/10 hover:text-neutral-content'
-            }`}
-          >
-            <span>👥</span>
-            <span>کارگاه‌ها و ثبت‌نام‌ها</span>
-          </a>
-        </li>
-        <li>
-          <a
-            href="/courses"
-            class={`flex items-center gap-2.5 px-3 py-2 rounded-lg text-sm transition-colors ${
-              currentNav === 'courses'
-                ? 'bg-primary text-primary-content font-semibold'
-                : 'text-neutral-content/80 hover:bg-neutral-content/10 hover:text-neutral-content'
-            }`}
-          >
-            <span>🎓</span>
-            <span>دوره‌های ضبط‌شده</span>
-          </a>
-        </li>
-        <li>
-          <a
-            href="/payments"
-            class={`flex items-center gap-2.5 px-3 py-2 rounded-lg text-sm transition-colors ${
-              currentNav === 'payments'
-                ? 'bg-primary text-primary-content font-semibold'
-                : 'text-neutral-content/80 hover:bg-neutral-content/10 hover:text-neutral-content'
-            }`}
-          >
-            <span>💳</span>
-            <span>پیگیری بازپرداخت‌ها</span>
-          </a>
-        </li>
-        <li>
-          <a
-            href="/blog"
-            class={`flex items-center gap-2.5 px-3 py-2 rounded-lg text-sm transition-colors ${
-              currentNav === 'blog'
-                ? 'bg-primary text-primary-content font-semibold'
-                : 'text-neutral-content/80 hover:bg-neutral-content/10 hover:text-neutral-content'
-            }`}
-          >
-            <span>✍️</span>
-            <span>مقالات و بلاگ</span>
-          </a>
-        </li>
-        <li>
-          <a
-            href="/media"
-            class={`flex items-center gap-2.5 px-3 py-2 rounded-lg text-sm transition-colors ${
-              currentNav === 'media'
-                ? 'bg-primary text-primary-content font-semibold'
-                : 'text-neutral-content/80 hover:bg-neutral-content/10 hover:text-neutral-content'
-            }`}
-          >
-            <span>📁</span>
-            <span>رسانه‌ها و فایل‌ها</span>
-          </a>
-        </li>
-        <li>
-          <a
-            href="/appointments"
-            class={`flex items-center gap-2.5 px-3 py-2 rounded-lg text-sm transition-colors ${
-              currentNav === 'appointments'
-                ? 'bg-primary text-primary-content font-semibold'
-                : 'text-neutral-content/80 hover:bg-neutral-content/10 hover:text-neutral-content'
-            }`}
-          >
-            <span>📅</span>
-            <span>نوبت‌دهی و تقویم</span>
-          </a>
-        </li>
-        <li>
-          <a
-            href="/settings"
-            class={`flex items-center gap-2.5 px-3 py-2 rounded-lg text-sm transition-colors ${
-              currentNav === 'settings'
-                ? 'bg-primary text-primary-content font-semibold'
-                : 'text-neutral-content/80 hover:bg-neutral-content/10 hover:text-neutral-content'
-            }`}
-          >
-            <span>⚙️</span>
-            <span>تنظیمات و ظاهر مطب</span>
-          </a>
-        </li>
-      </ul>
+      <nav aria-label="ناوبری پنل مدیریت" class="flex-1 overflow-y-auto">
+        <ul class="flex flex-col gap-1 p-3 list-none">
+          {navItems.map((item) => {
+            const isActive = currentNav === item.key;
+            const Icon = item.Icon;
+            return (
+              <li>
+                <a
+                  href={item.href}
+                  aria-current={isActive ? 'page' : undefined}
+                  class={`flex items-center gap-2.5 px-3 py-2 rounded-lg text-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary ${
+                    isActive
+                      ? 'bg-primary text-primary-content font-semibold'
+                      : 'text-neutral-content/80 hover:bg-neutral-content/10 hover:text-neutral-content'
+                  }`}
+                >
+                  <Icon class="w-4 h-4 shrink-0" aria-hidden="true" />
+                  <span>{item.label}</span>
+                </a>
+              </li>
+            );
+          })}
+        </ul>
+      </nav>
       <div class="mt-auto p-4 border-t border-neutral-content/10 text-xs text-neutral-content/60">
         نسخه سامانه: ۱.۰.۰
       </div>
     </aside>
 
     <!-- Main Content Area -->
-    <div class="flex-1 flex flex-col min-w-0 bg-base-200">
-      <header class="bg-base-100 border-b border-base-300 px-6 py-4 flex justify-between items-center">
-        <h1 class="text-lg font-bold text-base-content">{title}</h1>
-        <div class="flex items-center gap-4">
-          <span class="text-sm text-base-content/70" id="user-display-name">{userName} ({userRoleLabel})</span>
-          <button id="logout-btn" class="btn btn-xs btn-outline btn-error">خروج</button>
+    <div id="admin-workspace" class="flex-1 flex flex-col min-w-0 bg-base-200">
+      <header class="bg-base-100 border-b border-base-300 px-4 sm:px-6 py-3 sm:py-4 flex flex-wrap justify-between items-center gap-3">
+        <div class="flex items-center gap-2 sm:gap-3 min-w-0 flex-1">
+          <button
+            id="admin-nav-toggle"
+            type="button"
+            aria-expanded="false"
+            aria-controls="admin-sidebar"
+            aria-label="باز کردن منوی مدیریت"
+            class="btn btn-sm btn-ghost lg:hidden shrink-0"
+          >
+            <Menu class="w-4 h-4" aria-hidden="true" />
+            <span class="text-xs font-medium">منو</span>
+          </button>
+          <h1 class="text-base sm:text-lg font-bold text-base-content truncate min-w-0">{title}</h1>
+        </div>
+        <div class="flex items-center gap-2 sm:gap-4 shrink-0">
+          <span class="text-xs sm:text-sm text-base-content/70 max-w-[11rem] sm:max-w-none truncate" id="user-display-name">
+            {userRoleLabel ? `${userName} (${userRoleLabel})` : userName}
+          </span>
+          <button id="logout-btn" type="button" class="btn btn-xs btn-outline btn-error shrink-0">خروج</button>
+          <span id="logout-error" role="alert" class="hidden text-sm text-error"></span>
         </div>
       </header>
 
-      <main class="flex-1 p-6 sm:p-8 min-w-0">
+      <main id="admin-main-content" tabindex="-1" class="flex-1 p-4 sm:p-6 lg:p-8 min-w-0">
         <slot />
       </main>
     </div>
 
     <script>
+      const navToggle = document.getElementById('admin-nav-toggle') as HTMLButtonElement | null;
+      const navClose = document.getElementById('admin-nav-close') as HTMLButtonElement | null;
+      const navBackdrop = document.getElementById('admin-nav-backdrop');
+      const sidebar = document.getElementById('admin-sidebar');
+      const workspace = document.getElementById('admin-workspace') as HTMLElement | null;
+      const desktopMq = window.matchMedia('(min-width: 1024px)');
+      let navOpen = false;
+
+      function openNav() {
+        if (!sidebar || !navToggle || desktopMq.matches) return;
+        navOpen = true;
+        sidebar.classList.remove('hidden');
+        sidebar.classList.add('flex');
+        navBackdrop?.classList.remove('hidden');
+        navToggle.setAttribute('aria-expanded', 'true');
+        if (workspace) workspace.inert = true;
+        (navClose ?? sidebar.querySelector('a'))?.focus();
+      }
+
+      function closeNav(restoreFocus: boolean) {
+        if (!sidebar || !navToggle) return;
+        navOpen = false;
+        sidebar.classList.add('hidden');
+        sidebar.classList.remove('flex');
+        navBackdrop?.classList.add('hidden');
+        navToggle.setAttribute('aria-expanded', 'false');
+        if (workspace) workspace.inert = false;
+        if (restoreFocus && !desktopMq.matches) {
+          navToggle.focus();
+        }
+      }
+
+      navToggle?.addEventListener('click', () => {
+        if (navOpen) closeNav(true);
+        else openNav();
+      });
+
+      navClose?.addEventListener('click', () => closeNav(true));
+      navBackdrop?.addEventListener('click', () => closeNav(true));
+
+      document.addEventListener('keydown', (event) => {
+        if (event.key === 'Escape' && navOpen) {
+          event.preventDefault();
+          closeNav(true);
+        }
+      });
+
+      desktopMq.addEventListener('change', (event) => {
+        if (event.matches && navOpen) {
+          closeNav(false);
+        }
+      });
+
       const logoutBtn = document.getElementById('logout-btn');
+      const logoutError = document.getElementById('logout-error');
       if (logoutBtn) {
         logoutBtn.addEventListener('click', async () => {
+          logoutError?.classList.add('hidden');
           logoutBtn.setAttribute('disabled', 'true');
           logoutBtn.textContent = 'در حال خروج...';
           try {
-            await fetch('/v1/admin/auth/logout', {
+            const response = await fetch('/v1/admin/auth/logout', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
             });
+            if (response.ok) {
+              window.location.replace('/login');
+              return;
+            }
+            const error = await response.json().catch(() => null);
+            if (logoutError) logoutError.textContent = error?.message || 'خروج انجام نشد. دوباره تلاش کنید.';
           } catch {
-            // Ignore network errors
+            if (logoutError) logoutError.textContent = 'ارتباط با سرور برقرار نشد. دوباره تلاش کنید.';
           }
-          document.cookie = 'session_token=; path=/; max-age=0; expires=Thu, 01 Jan 1970 00:00:00 GMT;';
-          window.location.href = '/login';
+          logoutError?.classList.remove('hidden');
+          logoutBtn.removeAttribute('disabled');
+          logoutBtn.textContent = 'خروج';
         });
       }
     </script>

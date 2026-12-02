@@ -1,4 +1,5 @@
 import React from 'react';
+import { Calendar as CalendarIcon } from 'lucide-react';
 import {
   DatePicker as RACDatePicker,
   Label as RACLabel,
@@ -15,6 +16,8 @@ import {
   CalendarGridBody as RACCalendarGridBody,
   CalendarCell as RACCalendarCell,
   Heading as RACHeading,
+  Text as RACText,
+  FieldError as RACFieldError,
   I18nProvider,
   type DatePickerProps as RACDatePickerProps,
   type DateValue,
@@ -24,7 +27,6 @@ import { cn } from '../utils/cn.js';
 import {
   toISODateString,
   parseISODate,
-  formatPersianDate,
 } from './date-utils.js';
 
 export interface PersianDatePickerProps
@@ -79,12 +81,14 @@ export const PersianDatePicker: React.FC<PersianDatePickerProps> = ({
   size = 'md',
   className,
   name,
+  isInvalid,
   ...props
 }) => {
   const resolvedValue = resolveDateValue(value);
   const resolvedDefaultValue = resolveDateValue(defaultValue);
   const resolvedMinValue = resolveDateValue(minValue) || undefined;
   const resolvedMaxValue = resolveDateValue(maxValue) || undefined;
+  const resolvedIsInvalid = isInvalid ?? Boolean(errorMessage);
 
   const handleChange = (date: DateValue | null) => {
     const isoString = toISODateString(date);
@@ -100,6 +104,7 @@ export const PersianDatePicker: React.FC<PersianDatePickerProps> = ({
         minValue={resolvedMinValue}
         maxValue={resolvedMaxValue}
         name={name}
+        isInvalid={resolvedIsInvalid}
         className={cn('flex flex-col gap-1.5 w-full text-start', className)}
         {...props}
       >
@@ -114,6 +119,7 @@ export const PersianDatePicker: React.FC<PersianDatePickerProps> = ({
             'input input-bordered flex items-center justify-between w-full bg-base-100 text-base-content shadow-xs transition-colors',
             'hover:border-base-content/30 focus-within:outline-none focus-within:ring-2 focus-within:ring-primary/20 focus-within:border-primary',
             'disabled:opacity-50 disabled:cursor-not-allowed',
+            resolvedIsInvalid && 'input-error border-error focus-within:border-error focus-within:ring-error/20',
             sizeClasses[size]
           )}
         >
@@ -133,16 +139,18 @@ export const PersianDatePicker: React.FC<PersianDatePickerProps> = ({
             className="btn btn-ghost btn-xs px-2 ms-2 text-base-content/70 hover:text-base-content shrink-0"
             aria-label="باز کردن تقویم"
           >
-            <span aria-hidden="true">📅</span>
+            <CalendarIcon className="w-4 h-4" aria-hidden="true" />
           </RACButton>
         </RACGroup>
 
         {description && (
-          <span className="text-xs text-base-content/70">{description}</span>
+          <RACText slot="description" className="text-xs text-base-content/70">
+            {description}
+          </RACText>
         )}
-        {errorMessage && (
-          <span className="text-xs text-error font-medium">{errorMessage}</span>
-        )}
+        <RACFieldError className="text-xs text-error font-medium">
+          {errorMessage}
+        </RACFieldError>
 
         <RACPopover
           className={cn(

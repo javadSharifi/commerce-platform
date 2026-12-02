@@ -7,8 +7,9 @@ Astro.response.headers.set('Cache-Control', 'no-store, no-cache, must-revalidate
 Astro.response.headers.set('Referrer-Policy', 'no-referrer');
 const site = Astro.locals.site!;
 const id = Astro.params.id ?? '';
+const scopedCookieName = `appointment_lookup_${encodeURIComponent(id)}`;
 const legacyHash = Astro.url.searchParams.get('hash') || Astro.url.searchParams.get('lookup_hash');
-const hash = Astro.cookies.get('appointment_lookup')?.value || legacyHash;
+const hash = Astro.cookies.get(scopedCookieName)?.value || Astro.cookies.get('appointment_lookup')?.value || legacyHash;
 const api = publicSiteClient(Astro.request);
 let appointment: PublicAppointmentResponse | undefined;
 let unavailable = false;
@@ -24,15 +25,18 @@ if (hash && api) {
     if (unavailable) console.error('Appointment tracking unavailable', err instanceof Error ? err.name : 'UnknownError');
   }
 } else {
-  unavailable = Boolean(hash);
+  unavailable = Boolean(hash && !api);
 }
 
 if (!appointment) Astro.response.status = unavailable ? 503 : 404;
 if (appointment && legacyHash && hash) {
-  Astro.cookies.set('appointment_lookup', hash, {
-    path: `/appointments/${encodeURIComponent(id)}`, httpOnly: true, sameSite: 'lax',
+  const cookieOptions = {
+    path: '/', httpOnly: true, sameSite: 'lax' as const,
     secure: Astro.url.protocol === 'https:',
-  });
+    maxAge: 2592000,
+  };
+  Astro.cookies.set(scopedCookieName, hash, cookieOptions);
+  Astro.cookies.set('appointment_lookup', hash, cookieOptions);
 }
 
 const status = {
@@ -42,6 +46,8 @@ const status = {
   expired: 'منقضی‌شده',
   completed: 'جلسه برگزار شد',
 } as const;
+const sessionModeLabel =
+  appointment?.session_mode === 'online' ? 'آنلاین (تصویری / صوتی)' : 'حضوری در کلینیک';
 const dateTime = new Intl.DateTimeFormat('fa-IR-u-ca-persian', {
   dateStyle: 'long', timeStyle: 'short', timeZone: 'Asia/Tehran',
 });
@@ -59,6 +65,7 @@ const canCancel = appointment && ['pending', 'confirmed'].includes(appointment.s
           <p class="badge badge-primary badge-outline">{status[appointment.status] ?? 'وضعیت نامشخص'}</p>
           <dl class="rounded-xl bg-base-200/55 p-4 text-sm">
             <dt>نام مراجع</dt><dd class="mb-3 font-semibold">{appointment.guest_name}</dd>
+            <dt>شیوهٔ جلسه</dt><dd class="mb-3 font-semibold">{sessionModeLabel}</dd>
             <dt>شروع جلسه به وقت تهران</dt><dd class="font-semibold">{dateTime.format(new Date(appointment.starts_at))}</dd>
           </dl>
           {canCancel && <button id="cancel-appt-btn" type="button" class="btn btn-outline btn-error">لغو نوبت مشاوره</button>}
@@ -88,7 +95,21 @@ const canCancel = appointment && ['pending', 'confirmed'].includes(appointment.s
   </div>
 </BaseLayout>
 
-{appointment && legacyHash && <script is:inline>history.replaceState(null, '', location.pathname);</script>}
+<script is:inline>
+  (() => {
+    try {
+      const url = new URL(window.location.href);
+      if (url.searchParams.has('hash') || url.searchParams.has('lookup_hash')) {
+        url.searchParams.delete('hash');
+        url.searchParams.delete('lookup_hash');
+        const clean = url.pathname + (url.search ? url.search : '') + url.hash;
+        window.history.replaceState(null, '', clean);
+      }
+    } catch (e) {
+      console.warn('Could not redact appointment url params', e);
+    }
+  })();
+</script>
 <script>
   const dialog = document.querySelector<HTMLDialogElement>('#cancel-confirm-modal');
   const open = document.getElementById('cancel-appt-btn');

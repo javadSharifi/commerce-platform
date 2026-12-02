@@ -16,7 +16,7 @@ UPDATE course_entitlements
 SET status = 'active',
     granted_at = $3,
     updated_at = NOW()
-WHERE tenant_id = $1 AND id = $2
+WHERE tenant_id = $1 AND id = $2 AND status = 'pending'
 RETURNING id, tenant_id, buyer_id, course_id, purchase_id, status, course_title_snapshot, price_rials_snapshot, granted_at, revoked_at, revocation_reason, created_at, updated_at
 `
 
@@ -47,20 +47,33 @@ func (q *Queries) ActivateCourseEntitlement(ctx context.Context, arg ActivateCou
 	return i, err
 }
 
-const consumeBuyerOTP = `-- name: ConsumeBuyerOTP :exec
+const consumeBuyerOTP = `-- name: ConsumeBuyerOTP :execrows
 UPDATE buyer_otp_codes
-SET consumed_at = $2
-WHERE id = $1
+SET consumed_at = $3
+WHERE id = $1 AND tenant_id = $2
+  AND consumed_at IS NULL
+  AND expires_at > GREATEST($3, clock_timestamp())
+  AND attempts < $4
 `
 
 type ConsumeBuyerOTPParams struct {
-	ID         pgtype.UUID
-	ConsumedAt pgtype.Timestamptz
+	ID          pgtype.UUID
+	TenantID    pgtype.UUID
+	ConsumedAt  pgtype.Timestamptz
+	MaxAttempts int32
 }
 
-func (q *Queries) ConsumeBuyerOTP(ctx context.Context, arg ConsumeBuyerOTPParams) error {
-	_, err := q.db.Exec(ctx, consumeBuyerOTP, arg.ID, arg.ConsumedAt)
-	return err
+func (q *Queries) ConsumeBuyerOTP(ctx context.Context, arg ConsumeBuyerOTPParams) (int64, error) {
+	result, err := q.db.Exec(ctx, consumeBuyerOTP,
+		arg.ID,
+		arg.TenantID,
+		arg.ConsumedAt,
+		arg.MaxAttempts,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const createBuyerAccount = `-- name: CreateBuyerAccount :one
@@ -107,9 +120,10 @@ INSERT INTO buyer_otp_codes (
     tenant_id,
     phone,
     code_hash,
-    expires_at
+    expires_at,
+    created_at
 ) VALUES (
-    $1, $2, $3, $4
+    $1, $2, $3, $4, clock_timestamp()
 )
 RETURNING id, tenant_id, phone, code_hash, expires_at, consumed_at, attempts, created_at
 `
@@ -121,7 +135,6 @@ type CreateBuyerOTPCodeParams struct {
 	ExpiresAt pgtype.Timestamptz
 }
 
-// Buyer OTP codes queries
 func (q *Queries) CreateBuyerOTPCode(ctx context.Context, arg CreateBuyerOTPCodeParams) (BuyerOtpCode, error) {
 	row := q.db.QueryRow(ctx, createBuyerOTPCode,
 		arg.TenantID,
@@ -679,6 +692,38 @@ func (q *Queries) GetCourseEntitlementByPurchaseID(ctx context.Context, arg GetC
 	return i, err
 }
 
+const getCourseEntitlementByPurchaseIDForUpdate = `-- name: GetCourseEntitlementByPurchaseIDForUpdate :one
+SELECT id, tenant_id, buyer_id, course_id, purchase_id, status, course_title_snapshot, price_rials_snapshot, granted_at, revoked_at, revocation_reason, created_at, updated_at FROM course_entitlements
+WHERE tenant_id = $1 AND purchase_id = $2
+FOR UPDATE
+`
+
+type GetCourseEntitlementByPurchaseIDForUpdateParams struct {
+	TenantID   pgtype.UUID
+	PurchaseID pgtype.UUID
+}
+
+func (q *Queries) GetCourseEntitlementByPurchaseIDForUpdate(ctx context.Context, arg GetCourseEntitlementByPurchaseIDForUpdateParams) (CourseEntitlement, error) {
+	row := q.db.QueryRow(ctx, getCourseEntitlementByPurchaseIDForUpdate, arg.TenantID, arg.PurchaseID)
+	var i CourseEntitlement
+	err := row.Scan(
+		&i.ID,
+		&i.TenantID,
+		&i.BuyerID,
+		&i.CourseID,
+		&i.PurchaseID,
+		&i.Status,
+		&i.CourseTitleSnapshot,
+		&i.PriceRialsSnapshot,
+		&i.GrantedAt,
+		&i.RevokedAt,
+		&i.RevocationReason,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
 const getCourseLessonByID = `-- name: GetCourseLessonByID :one
 SELECT id, tenant_id, course_id, title, description, display_order, media_asset_id, duration_seconds, is_free_preview, created_at, updated_at, deleted_at FROM course_lessons
 WHERE tenant_id = $1 AND course_id = $2 AND id = $3 AND deleted_at IS NULL
@@ -711,10 +756,15 @@ func (q *Queries) GetCourseLessonByID(ctx context.Context, arg GetCourseLessonBy
 }
 
 const getLatestActiveBuyerOTP = `-- name: GetLatestActiveBuyerOTP :one
-SELECT id, tenant_id, phone, code_hash, expires_at, consumed_at, attempts, created_at FROM buyer_otp_codes
-WHERE tenant_id = $1 AND phone = $2 AND consumed_at IS NULL AND expires_at > $3
-ORDER BY created_at DESC
-LIMIT 1
+SELECT otp.id, otp.tenant_id, otp.phone, otp.code_hash, otp.expires_at, otp.consumed_at, otp.attempts, otp.created_at FROM buyer_otp_codes AS otp
+WHERE otp.tenant_id = $1 AND otp.id = (
+    SELECT latest.id FROM buyer_otp_codes AS latest
+    WHERE latest.tenant_id = $1 AND latest.phone = $2
+    ORDER BY latest.created_at DESC, latest.id DESC
+    LIMIT 1
+)
+AND otp.consumed_at IS NULL AND otp.expires_at > $3
+FOR UPDATE OF otp
 `
 
 type GetLatestActiveBuyerOTPParams struct {
@@ -739,15 +789,33 @@ func (q *Queries) GetLatestActiveBuyerOTP(ctx context.Context, arg GetLatestActi
 	return i, err
 }
 
-const incrementBuyerOTPAttempts = `-- name: IncrementBuyerOTPAttempts :exec
+const incrementBuyerOTPAttempts = `-- name: IncrementBuyerOTPAttempts :execrows
 UPDATE buyer_otp_codes
 SET attempts = attempts + 1
-WHERE id = $1
+WHERE id = $1 AND tenant_id = $2
+  AND consumed_at IS NULL
+  AND expires_at > GREATEST($3::timestamptz, clock_timestamp())
+  AND attempts < $4
 `
 
-func (q *Queries) IncrementBuyerOTPAttempts(ctx context.Context, id pgtype.UUID) error {
-	_, err := q.db.Exec(ctx, incrementBuyerOTPAttempts, id)
-	return err
+type IncrementBuyerOTPAttemptsParams struct {
+	ID          pgtype.UUID
+	TenantID    pgtype.UUID
+	AttemptedAt pgtype.Timestamptz
+	MaxAttempts int32
+}
+
+func (q *Queries) IncrementBuyerOTPAttempts(ctx context.Context, arg IncrementBuyerOTPAttemptsParams) (int64, error) {
+	result, err := q.db.Exec(ctx, incrementBuyerOTPAttempts,
+		arg.ID,
+		arg.TenantID,
+		arg.AttemptedAt,
+		arg.MaxAttempts,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const invalidateExistingBuyerOTPs = `-- name: InvalidateExistingBuyerOTPs :exec
@@ -1031,6 +1099,22 @@ func (q *Queries) ListPublishedCourses(ctx context.Context, tenantID pgtype.UUID
 	return items, nil
 }
 
+const lockBuyerOTPIssuance = `-- name: LockBuyerOTPIssuance :exec
+SELECT pg_advisory_xact_lock(hashtextextended(
+    'buyer-otp:' || $1::uuid::text || ':' || $2::text, 0))
+`
+
+type LockBuyerOTPIssuanceParams struct {
+	TenantID pgtype.UUID
+	Phone    string
+}
+
+// Buyer OTP codes queries
+func (q *Queries) LockBuyerOTPIssuance(ctx context.Context, arg LockBuyerOTPIssuanceParams) error {
+	_, err := q.db.Exec(ctx, lockBuyerOTPIssuance, arg.TenantID, arg.Phone)
+	return err
+}
+
 const revokeCourseEntitlement = `-- name: RevokeCourseEntitlement :one
 UPDATE course_entitlements
 SET status = 'revoked',
@@ -1081,7 +1165,7 @@ SET status = 'revoked',
     revoked_at = $3,
     revocation_reason = $4,
     updated_at = NOW()
-WHERE tenant_id = $1 AND purchase_id = $2 AND status = 'active'
+WHERE tenant_id = $1 AND purchase_id = $2 AND status IN ('active', 'pending')
 RETURNING id, tenant_id, buyer_id, course_id, purchase_id, status, course_title_snapshot, price_rials_snapshot, granted_at, revoked_at, revocation_reason, created_at, updated_at
 `
 

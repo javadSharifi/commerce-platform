@@ -160,6 +160,8 @@ CREATE POLICY tenant_isolation ON memberships
     WITH CHECK (tenant_id = NULLIF(current_setting('app.tenant_id', true), '')::uuid);
 ```
 
+migration شمارهٔ `000016` برای کشف مطب پیش از انتخاب مطب فعال، یک policy خواندن ویژهٔ `app_user` اضافه می‌کند. API شناسهٔ داخلی نشست احرازشده را فقط در تراکنش خواندنی تنظیم می‌کند. وقتی scope مطب تعیین نشده است، PostgreSQL فقط ردیف‌های عضویت صاحب نشست منقضی‌نشده با حساب فعال را می‌خواند. مجوز تغییر عضویت همچنان از policy محدود به مطب می‌آید.
+
 ### ۴.۶ جدول `panel_sessions` (نشست‌های سمت سرور)
 ```sql
 CREATE TABLE panel_sessions (

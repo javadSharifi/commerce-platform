@@ -21,11 +21,12 @@ INSERT INTO appointments (
     guest_phone,
     guest_lookup_hash,
     notes,
-    expires_at
+    expires_at,
+    session_mode
 ) VALUES (
-    $1, $2, $3, $4, $5, $6, $7, $8, $9
+    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10
 )
-RETURNING id, tenant_id, therapist_id, slot_id, status, guest_name, guest_phone, guest_lookup_hash, notes, expires_at, confirmed_at, cancelled_at, cancellation_reason, created_at, updated_at
+RETURNING id, tenant_id, therapist_id, slot_id, status, guest_name, guest_phone, guest_lookup_hash, notes, expires_at, confirmed_at, cancelled_at, cancellation_reason, created_at, updated_at, session_mode
 `
 
 type CreateAppointmentParams struct {
@@ -38,9 +39,9 @@ type CreateAppointmentParams struct {
 	GuestLookupHash string
 	Notes           string
 	ExpiresAt       pgtype.Timestamptz
+	SessionMode     string
 }
 
-// Appointments queries
 func (q *Queries) CreateAppointment(ctx context.Context, arg CreateAppointmentParams) (Appointment, error) {
 	row := q.db.QueryRow(ctx, createAppointment,
 		arg.TenantID,
@@ -52,6 +53,7 @@ func (q *Queries) CreateAppointment(ctx context.Context, arg CreateAppointmentPa
 		arg.GuestLookupHash,
 		arg.Notes,
 		arg.ExpiresAt,
+		arg.SessionMode,
 	)
 	var i Appointment
 	err := row.Scan(
@@ -70,6 +72,7 @@ func (q *Queries) CreateAppointment(ctx context.Context, arg CreateAppointmentPa
 		&i.CancellationReason,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.SessionMode,
 	)
 	return i, err
 }
@@ -128,9 +131,10 @@ INSERT INTO appointment_status_history (
     actor_type,
     actor_id,
     reason,
-    metadata
+    metadata,
+    created_at
 ) VALUES (
-    $1, $2, $3, $4, $5, $6, $7, $8, $9
+    $1, $2, $3, $4, $5, $6, $7, $8, $9, clock_timestamp()
 )
 RETURNING id, tenant_id, appointment_id, from_status, to_status, action, actor_type, actor_id, reason, metadata, created_at
 `
@@ -237,11 +241,16 @@ INSERT INTO therapists (
     bio,
     avatar_asset_id,
     session_duration_minutes,
-    is_active
+    is_active,
+    specialty_category,
+    supports_online,
+    license_number,
+    supports_phone,
+    profile_details
 ) VALUES (
-    $1, $2, $3, $4, $5, $6, $7, $8, $9
+    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, COALESCE($14::jsonb, '{}'::jsonb)
 )
-RETURNING id, tenant_id, user_id, name, slug, title, bio, avatar_asset_id, session_duration_minutes, is_active, created_at, updated_at, deleted_at
+RETURNING id, tenant_id, user_id, name, slug, title, bio, avatar_asset_id, session_duration_minutes, is_active, created_at, updated_at, deleted_at, specialty_category, supports_online, license_number, supports_phone, profile_details
 `
 
 type CreateTherapistParams struct {
@@ -254,6 +263,11 @@ type CreateTherapistParams struct {
 	AvatarAssetID          pgtype.UUID
 	SessionDurationMinutes int32
 	IsActive               bool
+	SpecialtyCategory      string
+	SupportsOnline         bool
+	LicenseNumber          string
+	SupportsPhone          bool
+	ProfileDetails         []byte
 }
 
 // Therapist queries
@@ -268,6 +282,11 @@ func (q *Queries) CreateTherapist(ctx context.Context, arg CreateTherapistParams
 		arg.AvatarAssetID,
 		arg.SessionDurationMinutes,
 		arg.IsActive,
+		arg.SpecialtyCategory,
+		arg.SupportsOnline,
+		arg.LicenseNumber,
+		arg.SupportsPhone,
+		arg.ProfileDetails,
 	)
 	var i Therapist
 	err := row.Scan(
@@ -284,6 +303,61 @@ func (q *Queries) CreateTherapist(ctx context.Context, arg CreateTherapistParams
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.DeletedAt,
+		&i.SpecialtyCategory,
+		&i.SupportsOnline,
+		&i.LicenseNumber,
+		&i.SupportsPhone,
+		&i.ProfileDetails,
+	)
+	return i, err
+}
+
+const createTherapistReview = `-- name: CreateTherapistReview :one
+INSERT INTO therapist_reviews (
+    tenant_id,
+    therapist_id,
+    author_name,
+    author_phone,
+    rating,
+    comment,
+    status
+) VALUES (
+    $1, $2, $3, $4, $5, $6, 'pending'
+)
+RETURNING id, tenant_id, therapist_id, author_name, author_phone, rating, comment, status, created_at, updated_at
+`
+
+type CreateTherapistReviewParams struct {
+	TenantID    pgtype.UUID
+	TherapistID pgtype.UUID
+	AuthorName  string
+	AuthorPhone string
+	Rating      int16
+	Comment     string
+}
+
+// Therapist review queries
+func (q *Queries) CreateTherapistReview(ctx context.Context, arg CreateTherapistReviewParams) (TherapistReview, error) {
+	row := q.db.QueryRow(ctx, createTherapistReview,
+		arg.TenantID,
+		arg.TherapistID,
+		arg.AuthorName,
+		arg.AuthorPhone,
+		arg.Rating,
+		arg.Comment,
+	)
+	var i TherapistReview
+	err := row.Scan(
+		&i.ID,
+		&i.TenantID,
+		&i.TherapistID,
+		&i.AuthorName,
+		&i.AuthorPhone,
+		&i.Rating,
+		&i.Comment,
+		&i.Status,
+		&i.CreatedAt,
+		&i.UpdatedAt,
 	)
 	return i, err
 }
@@ -383,8 +457,46 @@ func (q *Queries) DeleteWorkingHoursByTherapist(ctx context.Context, arg DeleteW
 	return err
 }
 
+const generateScheduleSlot = `-- name: GenerateScheduleSlot :execrows
+INSERT INTO appointment_slots (tenant_id, therapist_id, starts_at, ends_at, status)
+SELECT $1, $2, $3, $4, 'available'
+WHERE $3::timestamptz > clock_timestamp()
+  AND NOT EXISTS (
+    SELECT FROM appointment_slots s
+    WHERE s.tenant_id = $1 AND s.therapist_id = $2
+      AND s.starts_at < $4::timestamptz AND s.ends_at > $3::timestamptz
+      AND (s.status <> 'blocked'
+           OR NOT EXISTS (SELECT FROM appointments a WHERE a.tenant_id = s.tenant_id AND a.slot_id = s.id)
+           OR EXISTS (SELECT FROM appointments a WHERE a.tenant_id = s.tenant_id AND a.slot_id = s.id
+                      AND a.status IN ('pending', 'confirmed', 'completed')))
+  )
+ON CONFLICT (tenant_id, therapist_id, starts_at) DO UPDATE
+SET status = 'available', updated_at = clock_timestamp()
+WHERE appointment_slots.status = 'blocked' AND appointment_slots.ends_at = EXCLUDED.ends_at
+`
+
+type GenerateScheduleSlotParams struct {
+	TenantID    pgtype.UUID
+	TherapistID pgtype.UUID
+	StartsAt    pgtype.Timestamptz
+	EndsAt      pgtype.Timestamptz
+}
+
+func (q *Queries) GenerateScheduleSlot(ctx context.Context, arg GenerateScheduleSlotParams) (int64, error) {
+	result, err := q.db.Exec(ctx, generateScheduleSlot,
+		arg.TenantID,
+		arg.TherapistID,
+		arg.StartsAt,
+		arg.EndsAt,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const getAppointmentByID = `-- name: GetAppointmentByID :one
-SELECT id, tenant_id, therapist_id, slot_id, status, guest_name, guest_phone, guest_lookup_hash, notes, expires_at, confirmed_at, cancelled_at, cancellation_reason, created_at, updated_at FROM appointments
+SELECT id, tenant_id, therapist_id, slot_id, status, guest_name, guest_phone, guest_lookup_hash, notes, expires_at, confirmed_at, cancelled_at, cancellation_reason, created_at, updated_at, session_mode FROM appointments
 WHERE tenant_id = $1 AND id = $2
 `
 
@@ -412,12 +524,13 @@ func (q *Queries) GetAppointmentByID(ctx context.Context, arg GetAppointmentByID
 		&i.CancellationReason,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.SessionMode,
 	)
 	return i, err
 }
 
 const getAppointmentByIDForUpdate = `-- name: GetAppointmentByIDForUpdate :one
-SELECT id, tenant_id, therapist_id, slot_id, status, guest_name, guest_phone, guest_lookup_hash, notes, expires_at, confirmed_at, cancelled_at, cancellation_reason, created_at, updated_at FROM appointments
+SELECT id, tenant_id, therapist_id, slot_id, status, guest_name, guest_phone, guest_lookup_hash, notes, expires_at, confirmed_at, cancelled_at, cancellation_reason, created_at, updated_at, session_mode FROM appointments
 WHERE tenant_id = $1 AND id = $2
 FOR UPDATE
 `
@@ -446,12 +559,13 @@ func (q *Queries) GetAppointmentByIDForUpdate(ctx context.Context, arg GetAppoin
 		&i.CancellationReason,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.SessionMode,
 	)
 	return i, err
 }
 
 const getAppointmentBySlotID = `-- name: GetAppointmentBySlotID :one
-SELECT id, tenant_id, therapist_id, slot_id, status, guest_name, guest_phone, guest_lookup_hash, notes, expires_at, confirmed_at, cancelled_at, cancellation_reason, created_at, updated_at FROM appointments
+SELECT id, tenant_id, therapist_id, slot_id, status, guest_name, guest_phone, guest_lookup_hash, notes, expires_at, confirmed_at, cancelled_at, cancellation_reason, created_at, updated_at, session_mode FROM appointments
 WHERE tenant_id = $1 AND slot_id = $2
   AND status IN ('pending', 'confirmed', 'completed')
 `
@@ -480,12 +594,13 @@ func (q *Queries) GetAppointmentBySlotID(ctx context.Context, arg GetAppointment
 		&i.CancellationReason,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.SessionMode,
 	)
 	return i, err
 }
 
 const getAppointmentDetail = `-- name: GetAppointmentDetail :one
-SELECT a.id, a.tenant_id, a.therapist_id, a.slot_id, a.status, a.guest_name, a.guest_phone, a.guest_lookup_hash, a.notes, a.expires_at, a.confirmed_at, a.cancelled_at, a.cancellation_reason, a.created_at, a.updated_at, t.name as therapist_name, s.starts_at, s.ends_at
+SELECT a.id, a.tenant_id, a.therapist_id, a.slot_id, a.status, a.guest_name, a.guest_phone, a.guest_lookup_hash, a.notes, a.expires_at, a.confirmed_at, a.cancelled_at, a.cancellation_reason, a.created_at, a.updated_at, a.session_mode, t.name as therapist_name, s.starts_at, s.ends_at
 FROM appointments a
 JOIN therapists t ON t.tenant_id = a.tenant_id AND t.id = a.therapist_id
 JOIN appointment_slots s ON s.tenant_id = a.tenant_id AND s.id = a.slot_id
@@ -513,6 +628,7 @@ type GetAppointmentDetailRow struct {
 	CancellationReason string
 	CreatedAt          pgtype.Timestamptz
 	UpdatedAt          pgtype.Timestamptz
+	SessionMode        string
 	TherapistName      string
 	StartsAt           pgtype.Timestamptz
 	EndsAt             pgtype.Timestamptz
@@ -537,6 +653,7 @@ func (q *Queries) GetAppointmentDetail(ctx context.Context, arg GetAppointmentDe
 		&i.CancellationReason,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.SessionMode,
 		&i.TherapistName,
 		&i.StartsAt,
 		&i.EndsAt,
@@ -625,7 +742,7 @@ func (q *Queries) GetScheduleExceptionByID(ctx context.Context, arg GetScheduleE
 }
 
 const getTherapistByID = `-- name: GetTherapistByID :one
-SELECT id, tenant_id, user_id, name, slug, title, bio, avatar_asset_id, session_duration_minutes, is_active, created_at, updated_at, deleted_at FROM therapists
+SELECT id, tenant_id, user_id, name, slug, title, bio, avatar_asset_id, session_duration_minutes, is_active, created_at, updated_at, deleted_at, specialty_category, supports_online, license_number, supports_phone, profile_details FROM therapists
 WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL
 `
 
@@ -651,12 +768,17 @@ func (q *Queries) GetTherapistByID(ctx context.Context, arg GetTherapistByIDPara
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.DeletedAt,
+		&i.SpecialtyCategory,
+		&i.SupportsOnline,
+		&i.LicenseNumber,
+		&i.SupportsPhone,
+		&i.ProfileDetails,
 	)
 	return i, err
 }
 
 const getTherapistBySlug = `-- name: GetTherapistBySlug :one
-SELECT id, tenant_id, user_id, name, slug, title, bio, avatar_asset_id, session_duration_minutes, is_active, created_at, updated_at, deleted_at FROM therapists
+SELECT id, tenant_id, user_id, name, slug, title, bio, avatar_asset_id, session_duration_minutes, is_active, created_at, updated_at, deleted_at, specialty_category, supports_online, license_number, supports_phone, profile_details FROM therapists
 WHERE tenant_id = $1 AND slug = $2 AND deleted_at IS NULL
 `
 
@@ -682,12 +804,17 @@ func (q *Queries) GetTherapistBySlug(ctx context.Context, arg GetTherapistBySlug
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.DeletedAt,
+		&i.SpecialtyCategory,
+		&i.SupportsOnline,
+		&i.LicenseNumber,
+		&i.SupportsPhone,
+		&i.ProfileDetails,
 	)
 	return i, err
 }
 
 const getTherapistByUserID = `-- name: GetTherapistByUserID :one
-SELECT id, tenant_id, user_id, name, slug, title, bio, avatar_asset_id, session_duration_minutes, is_active, created_at, updated_at, deleted_at FROM therapists
+SELECT id, tenant_id, user_id, name, slug, title, bio, avatar_asset_id, session_duration_minutes, is_active, created_at, updated_at, deleted_at, specialty_category, supports_online, license_number, supports_phone, profile_details FROM therapists
 WHERE tenant_id = $1 AND user_id = $2 AND deleted_at IS NULL
 `
 
@@ -713,12 +840,79 @@ func (q *Queries) GetTherapistByUserID(ctx context.Context, arg GetTherapistByUs
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.DeletedAt,
+		&i.SpecialtyCategory,
+		&i.SupportsOnline,
+		&i.LicenseNumber,
+		&i.SupportsPhone,
+		&i.ProfileDetails,
 	)
 	return i, err
 }
 
+const getTherapistRatingSummary = `-- name: GetTherapistRatingSummary :one
+SELECT
+    COUNT(*)::bigint AS review_count,
+    COALESCE(ROUND(AVG(rating)::numeric, 1), 0)::float8 AS average_rating
+FROM therapist_reviews
+WHERE tenant_id = $1 AND therapist_id = $2 AND status = 'approved'
+`
+
+type GetTherapistRatingSummaryParams struct {
+	TenantID    pgtype.UUID
+	TherapistID pgtype.UUID
+}
+
+type GetTherapistRatingSummaryRow struct {
+	ReviewCount   int64
+	AverageRating float64
+}
+
+func (q *Queries) GetTherapistRatingSummary(ctx context.Context, arg GetTherapistRatingSummaryParams) (GetTherapistRatingSummaryRow, error) {
+	row := q.db.QueryRow(ctx, getTherapistRatingSummary, arg.TenantID, arg.TherapistID)
+	var i GetTherapistRatingSummaryRow
+	err := row.Scan(&i.ReviewCount, &i.AverageRating)
+	return i, err
+}
+
+const invalidateScheduleSlots = `-- name: InvalidateScheduleSlots :exec
+WITH targets AS MATERIALIZED (
+    SELECT s.id, EXISTS (
+        SELECT FROM appointments a WHERE a.tenant_id = s.tenant_id AND a.slot_id = s.id
+    ) AS referenced
+    FROM appointment_slots s
+    WHERE s.tenant_id = $1 AND s.therapist_id = $2
+      AND s.status = 'available' AND s.starts_at > clock_timestamp()
+      AND ($3::timestamptz IS NULL OR s.ends_at > $3::timestamptz)
+      AND ($4::timestamptz IS NULL OR s.starts_at < $4::timestamptz)
+    ORDER BY s.id
+    FOR UPDATE OF s
+), retained AS (
+    UPDATE appointment_slots AS s SET status = 'blocked', updated_at = clock_timestamp()
+    FROM targets t WHERE s.tenant_id = $1 AND s.id = t.id AND t.referenced
+)
+DELETE FROM appointment_slots AS s USING targets t
+WHERE s.tenant_id = $1 AND s.id = t.id AND NOT t.referenced
+`
+
+type InvalidateScheduleSlotsParams struct {
+	TenantID    pgtype.UUID
+	TherapistID pgtype.UUID
+	RangeStart  pgtype.Timestamptz
+	RangeEnd    pgtype.Timestamptz
+}
+
+func (q *Queries) InvalidateScheduleSlots(ctx context.Context, arg InvalidateScheduleSlotsParams) error {
+	_, err := q.db.Exec(ctx, invalidateScheduleSlots,
+		arg.TenantID,
+		arg.TherapistID,
+		arg.RangeStart,
+		arg.RangeEnd,
+	)
+	return err
+}
+
 const listActiveTherapists = `-- name: ListActiveTherapists :many
-SELECT id, tenant_id, user_id, name, slug, title, bio, avatar_asset_id, session_duration_minutes, is_active, created_at, updated_at, deleted_at FROM therapists
+SELECT id, tenant_id, user_id, name, slug, title, bio, avatar_asset_id, session_duration_minutes, is_active, created_at, updated_at, deleted_at, specialty_category, supports_online, license_number, supports_phone, profile_details FROM therapists
 WHERE tenant_id = $1 AND is_active = true AND deleted_at IS NULL
 ORDER BY name ASC
 `
@@ -746,6 +940,90 @@ func (q *Queries) ListActiveTherapists(ctx context.Context, tenantID pgtype.UUID
 			&i.CreatedAt,
 			&i.UpdatedAt,
 			&i.DeletedAt,
+			&i.SpecialtyCategory,
+			&i.SupportsOnline,
+			&i.LicenseNumber,
+			&i.SupportsPhone,
+			&i.ProfileDetails,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listActiveTherapistsWithNextSlot = `-- name: ListActiveTherapistsWithNextSlot :many
+SELECT t.id, t.tenant_id, t.user_id, t.name, t.slug, t.title, t.bio, t.avatar_asset_id, t.session_duration_minutes, t.is_active, t.created_at, t.updated_at, t.deleted_at, t.specialty_category, t.supports_online, t.license_number, t.supports_phone, t.profile_details, ns.starts_at AS next_available_slot_at
+FROM therapists t
+LEFT JOIN LATERAL (
+    SELECT s.starts_at
+    FROM appointment_slots s
+    WHERE s.tenant_id = t.tenant_id
+      AND s.therapist_id = t.id
+      AND s.status = 'available'
+      AND s.starts_at > clock_timestamp()
+    ORDER BY s.starts_at ASC
+    LIMIT 1
+) ns ON true
+WHERE t.tenant_id = $1 AND t.is_active = true AND t.deleted_at IS NULL
+ORDER BY t.name ASC
+`
+
+type ListActiveTherapistsWithNextSlotRow struct {
+	ID                     pgtype.UUID
+	TenantID               pgtype.UUID
+	UserID                 pgtype.UUID
+	Name                   string
+	Slug                   string
+	Title                  string
+	Bio                    string
+	AvatarAssetID          pgtype.UUID
+	SessionDurationMinutes int32
+	IsActive               bool
+	CreatedAt              pgtype.Timestamptz
+	UpdatedAt              pgtype.Timestamptz
+	DeletedAt              pgtype.Timestamptz
+	SpecialtyCategory      string
+	SupportsOnline         bool
+	LicenseNumber          string
+	SupportsPhone          bool
+	ProfileDetails         []byte
+	NextAvailableSlotAt    pgtype.Timestamptz
+}
+
+func (q *Queries) ListActiveTherapistsWithNextSlot(ctx context.Context, tenantID pgtype.UUID) ([]ListActiveTherapistsWithNextSlotRow, error) {
+	rows, err := q.db.Query(ctx, listActiveTherapistsWithNextSlot, tenantID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListActiveTherapistsWithNextSlotRow
+	for rows.Next() {
+		var i ListActiveTherapistsWithNextSlotRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.TenantID,
+			&i.UserID,
+			&i.Name,
+			&i.Slug,
+			&i.Title,
+			&i.Bio,
+			&i.AvatarAssetID,
+			&i.SessionDurationMinutes,
+			&i.IsActive,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.DeletedAt,
+			&i.SpecialtyCategory,
+			&i.SupportsOnline,
+			&i.LicenseNumber,
+			&i.SupportsPhone,
+			&i.ProfileDetails,
+			&i.NextAvailableSlotAt,
 		); err != nil {
 			return nil, err
 		}
@@ -758,7 +1036,7 @@ func (q *Queries) ListActiveTherapists(ctx context.Context, tenantID pgtype.UUID
 }
 
 const listAdminAppointments = `-- name: ListAdminAppointments :many
-SELECT a.id, a.tenant_id, a.therapist_id, a.slot_id, a.status, a.guest_name, a.guest_phone, a.guest_lookup_hash, a.notes, a.expires_at, a.confirmed_at, a.cancelled_at, a.cancellation_reason, a.created_at, a.updated_at, t.name as therapist_name, s.starts_at, s.ends_at
+SELECT a.id, a.tenant_id, a.therapist_id, a.slot_id, a.status, a.guest_name, a.guest_phone, a.guest_lookup_hash, a.notes, a.expires_at, a.confirmed_at, a.cancelled_at, a.cancellation_reason, a.created_at, a.updated_at, a.session_mode, t.name as therapist_name, s.starts_at, s.ends_at
 FROM appointments a
 JOIN therapists t ON t.tenant_id = a.tenant_id AND t.id = a.therapist_id
 JOIN appointment_slots s ON s.tenant_id = a.tenant_id AND s.id = a.slot_id
@@ -790,6 +1068,7 @@ type ListAdminAppointmentsRow struct {
 	CancellationReason string
 	CreatedAt          pgtype.Timestamptz
 	UpdatedAt          pgtype.Timestamptz
+	SessionMode        string
 	TherapistName      string
 	StartsAt           pgtype.Timestamptz
 	EndsAt             pgtype.Timestamptz
@@ -820,9 +1099,79 @@ func (q *Queries) ListAdminAppointments(ctx context.Context, arg ListAdminAppoin
 			&i.CancellationReason,
 			&i.CreatedAt,
 			&i.UpdatedAt,
+			&i.SessionMode,
 			&i.TherapistName,
 			&i.StartsAt,
 			&i.EndsAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listAdminTherapistReviews = `-- name: ListAdminTherapistReviews :many
+SELECT r.id, r.tenant_id, r.therapist_id, r.author_name, r.author_phone, r.rating, r.comment, r.status, r.created_at, r.updated_at, t.name AS therapist_name
+FROM therapist_reviews r
+JOIN therapists t ON t.tenant_id = r.tenant_id AND t.id = r.therapist_id
+WHERE r.tenant_id = $1
+  AND ($2::uuid IS NULL OR r.therapist_id = $2)
+  AND ($3::text = '' OR r.status = $3)
+ORDER BY r.created_at DESC
+LIMIT $4
+`
+
+type ListAdminTherapistReviewsParams struct {
+	TenantID pgtype.UUID
+	Column2  pgtype.UUID
+	Column3  string
+	Limit    int32
+}
+
+type ListAdminTherapistReviewsRow struct {
+	ID            pgtype.UUID
+	TenantID      pgtype.UUID
+	TherapistID   pgtype.UUID
+	AuthorName    string
+	AuthorPhone   string
+	Rating        int16
+	Comment       string
+	Status        string
+	CreatedAt     pgtype.Timestamptz
+	UpdatedAt     pgtype.Timestamptz
+	TherapistName string
+}
+
+func (q *Queries) ListAdminTherapistReviews(ctx context.Context, arg ListAdminTherapistReviewsParams) ([]ListAdminTherapistReviewsRow, error) {
+	rows, err := q.db.Query(ctx, listAdminTherapistReviews,
+		arg.TenantID,
+		arg.Column2,
+		arg.Column3,
+		arg.Limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListAdminTherapistReviewsRow
+	for rows.Next() {
+		var i ListAdminTherapistReviewsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.TenantID,
+			&i.TherapistID,
+			&i.AuthorName,
+			&i.AuthorPhone,
+			&i.Rating,
+			&i.Comment,
+			&i.Status,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.TherapistName,
 		); err != nil {
 			return nil, err
 		}
@@ -878,7 +1227,7 @@ func (q *Queries) ListAppointmentHistory(ctx context.Context, arg ListAppointmen
 }
 
 const listAppointmentsByTherapist = `-- name: ListAppointmentsByTherapist :many
-SELECT id, tenant_id, therapist_id, slot_id, status, guest_name, guest_phone, guest_lookup_hash, notes, expires_at, confirmed_at, cancelled_at, cancellation_reason, created_at, updated_at FROM appointments
+SELECT id, tenant_id, therapist_id, slot_id, status, guest_name, guest_phone, guest_lookup_hash, notes, expires_at, confirmed_at, cancelled_at, cancellation_reason, created_at, updated_at, session_mode FROM appointments
 WHERE tenant_id = $1 AND therapist_id = $2
 ORDER BY created_at DESC
 `
@@ -913,6 +1262,57 @@ func (q *Queries) ListAppointmentsByTherapist(ctx context.Context, arg ListAppoi
 			&i.CancellationReason,
 			&i.CreatedAt,
 			&i.UpdatedAt,
+			&i.SessionMode,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listApprovedTherapistReviews = `-- name: ListApprovedTherapistReviews :many
+SELECT id, therapist_id, author_name, rating, comment, created_at
+FROM therapist_reviews
+WHERE tenant_id = $1 AND therapist_id = $2 AND status = 'approved'
+ORDER BY created_at DESC
+LIMIT $3
+`
+
+type ListApprovedTherapistReviewsParams struct {
+	TenantID    pgtype.UUID
+	TherapistID pgtype.UUID
+	Limit       int32
+}
+
+type ListApprovedTherapistReviewsRow struct {
+	ID          pgtype.UUID
+	TherapistID pgtype.UUID
+	AuthorName  string
+	Rating      int16
+	Comment     string
+	CreatedAt   pgtype.Timestamptz
+}
+
+func (q *Queries) ListApprovedTherapistReviews(ctx context.Context, arg ListApprovedTherapistReviewsParams) ([]ListApprovedTherapistReviewsRow, error) {
+	rows, err := q.db.Query(ctx, listApprovedTherapistReviews, arg.TenantID, arg.TherapistID, arg.Limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListApprovedTherapistReviewsRow
+	for rows.Next() {
+		var i ListApprovedTherapistReviewsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.TherapistID,
+			&i.AuthorName,
+			&i.Rating,
+			&i.Comment,
+			&i.CreatedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -974,7 +1374,7 @@ func (q *Queries) ListAvailableSlots(ctx context.Context, arg ListAvailableSlots
 }
 
 const listExpiredPendingAppointments = `-- name: ListExpiredPendingAppointments :many
-SELECT id, tenant_id, therapist_id, slot_id, status, guest_name, guest_phone, guest_lookup_hash, notes, expires_at, confirmed_at, cancelled_at, cancellation_reason, created_at, updated_at FROM appointments
+SELECT id, tenant_id, therapist_id, slot_id, status, guest_name, guest_phone, guest_lookup_hash, notes, expires_at, confirmed_at, cancelled_at, cancellation_reason, created_at, updated_at, session_mode FROM appointments
 WHERE tenant_id = $1 AND status = 'pending' AND expires_at <= $2
 `
 
@@ -1008,6 +1408,7 @@ func (q *Queries) ListExpiredPendingAppointments(ctx context.Context, arg ListEx
 			&i.CancellationReason,
 			&i.CreatedAt,
 			&i.UpdatedAt,
+			&i.SessionMode,
 		); err != nil {
 			return nil, err
 		}
@@ -1110,7 +1511,7 @@ func (q *Queries) ListSlotsByTherapist(ctx context.Context, arg ListSlotsByThera
 }
 
 const listTherapists = `-- name: ListTherapists :many
-SELECT id, tenant_id, user_id, name, slug, title, bio, avatar_asset_id, session_duration_minutes, is_active, created_at, updated_at, deleted_at FROM therapists
+SELECT id, tenant_id, user_id, name, slug, title, bio, avatar_asset_id, session_duration_minutes, is_active, created_at, updated_at, deleted_at, specialty_category, supports_online, license_number, supports_phone, profile_details FROM therapists
 WHERE tenant_id = $1 AND deleted_at IS NULL
 ORDER BY created_at ASC
 `
@@ -1138,6 +1539,11 @@ func (q *Queries) ListTherapists(ctx context.Context, tenantID pgtype.UUID) ([]T
 			&i.CreatedAt,
 			&i.UpdatedAt,
 			&i.DeletedAt,
+			&i.SpecialtyCategory,
+			&i.SupportsOnline,
+			&i.LicenseNumber,
+			&i.SupportsPhone,
+			&i.ProfileDetails,
 		); err != nil {
 			return nil, err
 		}
@@ -1191,6 +1597,164 @@ func (q *Queries) ListWorkingHoursByTherapist(ctx context.Context, arg ListWorki
 	return items, nil
 }
 
+const lockRescheduleSlots = `-- name: LockRescheduleSlots :many
+SELECT id, tenant_id, therapist_id, starts_at, ends_at, status, created_at, updated_at FROM appointment_slots
+WHERE tenant_id = $1
+  AND id IN ($2, $3)
+ORDER BY id
+FOR UPDATE
+`
+
+type LockRescheduleSlotsParams struct {
+	TenantID  pgtype.UUID
+	OldSlotID pgtype.UUID
+	NewSlotID pgtype.UUID
+}
+
+func (q *Queries) LockRescheduleSlots(ctx context.Context, arg LockRescheduleSlotsParams) ([]AppointmentSlot, error) {
+	rows, err := q.db.Query(ctx, lockRescheduleSlots, arg.TenantID, arg.OldSlotID, arg.NewSlotID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []AppointmentSlot
+	for rows.Next() {
+		var i AppointmentSlot
+		if err := rows.Scan(
+			&i.ID,
+			&i.TenantID,
+			&i.TherapistID,
+			&i.StartsAt,
+			&i.EndsAt,
+			&i.Status,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const lockScheduleTherapist = `-- name: LockScheduleTherapist :one
+SELECT id, tenant_id, user_id, name, slug, title, bio, avatar_asset_id, session_duration_minutes, is_active, created_at, updated_at, deleted_at, specialty_category, supports_online, license_number, supports_phone, profile_details FROM therapists
+WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL
+FOR NO KEY UPDATE
+`
+
+type LockScheduleTherapistParams struct {
+	TenantID pgtype.UUID
+	ID       pgtype.UUID
+}
+
+func (q *Queries) LockScheduleTherapist(ctx context.Context, arg LockScheduleTherapistParams) (Therapist, error) {
+	row := q.db.QueryRow(ctx, lockScheduleTherapist, arg.TenantID, arg.ID)
+	var i Therapist
+	err := row.Scan(
+		&i.ID,
+		&i.TenantID,
+		&i.UserID,
+		&i.Name,
+		&i.Slug,
+		&i.Title,
+		&i.Bio,
+		&i.AvatarAssetID,
+		&i.SessionDurationMinutes,
+		&i.IsActive,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.DeletedAt,
+		&i.SpecialtyCategory,
+		&i.SupportsOnline,
+		&i.LicenseNumber,
+		&i.SupportsPhone,
+		&i.ProfileDetails,
+	)
+	return i, err
+}
+
+const moveAppointment = `-- name: MoveAppointment :execrows
+UPDATE appointments AS a
+SET slot_id = new_slot.id,
+    status = 'confirmed',
+    confirmed_at = CASE WHEN a.status = 'pending' THEN clock_timestamp() ELSE a.confirmed_at END,
+    updated_at = clock_timestamp()
+FROM appointment_slots AS old_slot, appointment_slots AS new_slot
+WHERE a.tenant_id = $1 AND a.id = $2
+  AND a.status = $3::text AND a.status IN ('pending', 'confirmed')
+  AND old_slot.tenant_id = a.tenant_id AND old_slot.id = a.slot_id AND old_slot.therapist_id = a.therapist_id
+  AND new_slot.tenant_id = a.tenant_id AND new_slot.id = $4 AND new_slot.therapist_id = a.therapist_id
+  AND old_slot.id <> new_slot.id
+  AND new_slot.starts_at > GREATEST($5::timestamptz, clock_timestamp())
+  AND (a.status = 'confirmed' OR LEAST(a.expires_at, old_slot.starts_at)
+       > GREATEST($5::timestamptz, clock_timestamp()))
+`
+
+type MoveAppointmentParams struct {
+	TenantID       pgtype.UUID
+	ID             pgtype.UUID
+	ExpectedStatus string
+	NewSlotID      pgtype.UUID
+	RequestedAt    pgtype.Timestamptz
+}
+
+func (q *Queries) MoveAppointment(ctx context.Context, arg MoveAppointmentParams) (int64, error) {
+	result, err := q.db.Exec(ctx, moveAppointment,
+		arg.TenantID,
+		arg.ID,
+		arg.ExpectedStatus,
+		arg.NewSlotID,
+		arg.RequestedAt,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const reserveFutureAppointmentSlot = `-- name: ReserveFutureAppointmentSlot :one
+UPDATE appointment_slots
+SET status = 'reserved',
+    updated_at = clock_timestamp()
+WHERE tenant_id = $1 AND id = $2 AND therapist_id = $3
+  AND status = 'available'
+  AND starts_at > GREATEST($4::timestamptz, clock_timestamp())
+RETURNING id, tenant_id, therapist_id, starts_at, ends_at, status, created_at, updated_at
+`
+
+type ReserveFutureAppointmentSlotParams struct {
+	TenantID    pgtype.UUID
+	ID          pgtype.UUID
+	TherapistID pgtype.UUID
+	RequestedAt pgtype.Timestamptz
+}
+
+// Appointments queries
+func (q *Queries) ReserveFutureAppointmentSlot(ctx context.Context, arg ReserveFutureAppointmentSlotParams) (AppointmentSlot, error) {
+	row := q.db.QueryRow(ctx, reserveFutureAppointmentSlot,
+		arg.TenantID,
+		arg.ID,
+		arg.TherapistID,
+		arg.RequestedAt,
+	)
+	var i AppointmentSlot
+	err := row.Scan(
+		&i.ID,
+		&i.TenantID,
+		&i.TherapistID,
+		&i.StartsAt,
+		&i.EndsAt,
+		&i.Status,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
 const softDeleteTherapist = `-- name: SoftDeleteTherapist :exec
 UPDATE therapists
 SET deleted_at = now(),
@@ -1208,12 +1772,104 @@ func (q *Queries) SoftDeleteTherapist(ctx context.Context, arg SoftDeleteTherapi
 	return err
 }
 
+const transitionAppointment = `-- name: TransitionAppointment :one
+UPDATE appointments AS a
+SET status = $1::text,
+    confirmed_at = CASE WHEN $1::text = 'confirmed' THEN clock_timestamp() ELSE a.confirmed_at END,
+    cancelled_at = CASE WHEN $1::text = 'cancelled' THEN clock_timestamp() ELSE a.cancelled_at END,
+    cancellation_reason = CASE WHEN $1::text = 'cancelled' THEN $2::text ELSE a.cancellation_reason END,
+    updated_at = clock_timestamp()
+FROM appointment_slots AS s
+WHERE a.tenant_id = $3 AND a.id = $4
+  AND a.status = $5::text
+  AND s.tenant_id = a.tenant_id AND s.id = a.slot_id AND s.therapist_id = a.therapist_id
+  AND CASE $1::text
+    WHEN 'confirmed' THEN a.status = 'pending'
+      AND LEAST(a.expires_at, s.starts_at) > GREATEST($6::timestamptz, clock_timestamp())
+    WHEN 'cancelled' THEN a.status IN ('pending', 'confirmed')
+      AND s.starts_at > GREATEST($6::timestamptz, clock_timestamp())
+    WHEN 'expired' THEN a.status = 'pending'
+      AND a.expires_at <= GREATEST($6::timestamptz, clock_timestamp())
+    ELSE false
+  END
+RETURNING a.id, a.tenant_id, a.therapist_id, a.slot_id, a.status, a.guest_name, a.guest_phone, a.guest_lookup_hash, a.notes, a.expires_at, a.confirmed_at, a.cancelled_at, a.cancellation_reason, a.created_at, a.updated_at, a.session_mode
+`
+
+type TransitionAppointmentParams struct {
+	NextStatus     string
+	Reason         string
+	TenantID       pgtype.UUID
+	ID             pgtype.UUID
+	ExpectedStatus string
+	RequestedAt    pgtype.Timestamptz
+}
+
+func (q *Queries) TransitionAppointment(ctx context.Context, arg TransitionAppointmentParams) (Appointment, error) {
+	row := q.db.QueryRow(ctx, transitionAppointment,
+		arg.NextStatus,
+		arg.Reason,
+		arg.TenantID,
+		arg.ID,
+		arg.ExpectedStatus,
+		arg.RequestedAt,
+	)
+	var i Appointment
+	err := row.Scan(
+		&i.ID,
+		&i.TenantID,
+		&i.TherapistID,
+		&i.SlotID,
+		&i.Status,
+		&i.GuestName,
+		&i.GuestPhone,
+		&i.GuestLookupHash,
+		&i.Notes,
+		&i.ExpiresAt,
+		&i.ConfirmedAt,
+		&i.CancelledAt,
+		&i.CancellationReason,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.SessionMode,
+	)
+	return i, err
+}
+
+const transitionAppointmentSlot = `-- name: TransitionAppointmentSlot :execrows
+UPDATE appointment_slots
+SET status = $1::text, updated_at = clock_timestamp()
+WHERE tenant_id = $2 AND id = $3
+  AND therapist_id = $4 AND status = $5::text
+`
+
+type TransitionAppointmentSlotParams struct {
+	NextStatus     string
+	TenantID       pgtype.UUID
+	ID             pgtype.UUID
+	TherapistID    pgtype.UUID
+	ExpectedStatus string
+}
+
+func (q *Queries) TransitionAppointmentSlot(ctx context.Context, arg TransitionAppointmentSlotParams) (int64, error) {
+	result, err := q.db.Exec(ctx, transitionAppointmentSlot,
+		arg.NextStatus,
+		arg.TenantID,
+		arg.ID,
+		arg.TherapistID,
+		arg.ExpectedStatus,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const updateAppointmentSlot = `-- name: UpdateAppointmentSlot :one
 UPDATE appointments
 SET slot_id = $3,
     updated_at = now()
 WHERE tenant_id = $1 AND id = $2
-RETURNING id, tenant_id, therapist_id, slot_id, status, guest_name, guest_phone, guest_lookup_hash, notes, expires_at, confirmed_at, cancelled_at, cancellation_reason, created_at, updated_at
+RETURNING id, tenant_id, therapist_id, slot_id, status, guest_name, guest_phone, guest_lookup_hash, notes, expires_at, confirmed_at, cancelled_at, cancellation_reason, created_at, updated_at, session_mode
 `
 
 type UpdateAppointmentSlotParams struct {
@@ -1241,6 +1897,7 @@ func (q *Queries) UpdateAppointmentSlot(ctx context.Context, arg UpdateAppointme
 		&i.CancellationReason,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.SessionMode,
 	)
 	return i, err
 }
@@ -1253,7 +1910,7 @@ SET status = $3,
     cancellation_reason = CASE WHEN $3 = 'cancelled' THEN $4 ELSE cancellation_reason END,
     updated_at = now()
 WHERE tenant_id = $1 AND id = $2
-RETURNING id, tenant_id, therapist_id, slot_id, status, guest_name, guest_phone, guest_lookup_hash, notes, expires_at, confirmed_at, cancelled_at, cancellation_reason, created_at, updated_at
+RETURNING id, tenant_id, therapist_id, slot_id, status, guest_name, guest_phone, guest_lookup_hash, notes, expires_at, confirmed_at, cancelled_at, cancellation_reason, created_at, updated_at, session_mode
 `
 
 type UpdateAppointmentStatusParams struct {
@@ -1287,6 +1944,7 @@ func (q *Queries) UpdateAppointmentStatus(ctx context.Context, arg UpdateAppoint
 		&i.CancellationReason,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.SessionMode,
 	)
 	return i, err
 }
@@ -1331,9 +1989,14 @@ SET user_id = $3,
     avatar_asset_id = $8,
     session_duration_minutes = $9,
     is_active = $10,
+    specialty_category = $11,
+    supports_online = $12,
+    license_number = $13,
+    supports_phone = $14,
+    profile_details = COALESCE($15::jsonb, '{}'::jsonb),
     updated_at = now()
 WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL
-RETURNING id, tenant_id, user_id, name, slug, title, bio, avatar_asset_id, session_duration_minutes, is_active, created_at, updated_at, deleted_at
+RETURNING id, tenant_id, user_id, name, slug, title, bio, avatar_asset_id, session_duration_minutes, is_active, created_at, updated_at, deleted_at, specialty_category, supports_online, license_number, supports_phone, profile_details
 `
 
 type UpdateTherapistParams struct {
@@ -1347,6 +2010,11 @@ type UpdateTherapistParams struct {
 	AvatarAssetID          pgtype.UUID
 	SessionDurationMinutes int32
 	IsActive               bool
+	SpecialtyCategory      string
+	SupportsOnline         bool
+	LicenseNumber          string
+	SupportsPhone          bool
+	ProfileDetails         []byte
 }
 
 func (q *Queries) UpdateTherapist(ctx context.Context, arg UpdateTherapistParams) (Therapist, error) {
@@ -1361,6 +2029,11 @@ func (q *Queries) UpdateTherapist(ctx context.Context, arg UpdateTherapistParams
 		arg.AvatarAssetID,
 		arg.SessionDurationMinutes,
 		arg.IsActive,
+		arg.SpecialtyCategory,
+		arg.SupportsOnline,
+		arg.LicenseNumber,
+		arg.SupportsPhone,
+		arg.ProfileDetails,
 	)
 	var i Therapist
 	err := row.Scan(
@@ -1377,6 +2050,43 @@ func (q *Queries) UpdateTherapist(ctx context.Context, arg UpdateTherapistParams
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.DeletedAt,
+		&i.SpecialtyCategory,
+		&i.SupportsOnline,
+		&i.LicenseNumber,
+		&i.SupportsPhone,
+		&i.ProfileDetails,
+	)
+	return i, err
+}
+
+const updateTherapistReviewStatus = `-- name: UpdateTherapistReviewStatus :one
+UPDATE therapist_reviews
+SET status = $3,
+    updated_at = now()
+WHERE tenant_id = $1 AND id = $2
+RETURNING id, tenant_id, therapist_id, author_name, author_phone, rating, comment, status, created_at, updated_at
+`
+
+type UpdateTherapistReviewStatusParams struct {
+	TenantID pgtype.UUID
+	ID       pgtype.UUID
+	Status   string
+}
+
+func (q *Queries) UpdateTherapistReviewStatus(ctx context.Context, arg UpdateTherapistReviewStatusParams) (TherapistReview, error) {
+	row := q.db.QueryRow(ctx, updateTherapistReviewStatus, arg.TenantID, arg.ID, arg.Status)
+	var i TherapistReview
+	err := row.Scan(
+		&i.ID,
+		&i.TenantID,
+		&i.TherapistID,
+		&i.AuthorName,
+		&i.AuthorPhone,
+		&i.Rating,
+		&i.Comment,
+		&i.Status,
+		&i.CreatedAt,
+		&i.UpdatedAt,
 	)
 	return i, err
 }

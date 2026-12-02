@@ -5,6 +5,15 @@
 	email {$SSL_EMAIL:admin@psychology.local}
 }
 
+(origin_headers) {
+	# Only Caddy supplies forwarding metadata to the unpublished origin services.
+	header_up -Forwarded
+	header_up -X-Forwarded-Port
+	header_up -True-Client-IP
+	header_up X-Real-IP {remote_host}
+	# Caddy preserves Host and replaces X-Forwarded-{Host,Proto,For} on untrusted connections.
+}
+
 :80, :443 {
 	# ---------------- Security Headers ----------------
 	header {
@@ -20,17 +29,29 @@
 		path /_astro/* /assets/* /favicon.ico /robots.txt
 	}
 	header @static {
-		Cache-Control "public, max-age=31536000, immutable"
+		>Cache-Control "public, max-age=31536000, immutable"
+		match status 2xx
 	}
 
 	# ---------------- Private & Dynamic No-Store Policy ----------------
 	# Private admin data, account, checkout, appointments, streams, and callbacks MUST NOT enter shared/CDN caches
 	@private {
-		path /admin* /account* /buyer* /appointments* /checkout* /callbacks* /preview* /v1/admin/* /v1/account/* /v1/callbacks* /v1/public/appointments* /public/media/*/stream* /public/media/*/stream-url /public/workshops/registrations/*
+		path /admin /admin/* /account /account/* /buyer /buyer/* /appointments /appointments/* /booking /booking/* /checkout /checkout/* /callbacks /callbacks/* /preview /preview/* /workshops/registrations /workshops/registrations/*
+		path /api/admin /api/admin/* /v1/admin /v1/admin/* /v1/account /v1/account/* /v1/callbacks /v1/callbacks/*
+		path /public/appointments /public/appointments/* /v1/public/appointments /v1/public/appointments/*
+		path /public/media/*/stream /public/media/*/stream-url /public/media/*/playback /v1/public/media/*/stream /v1/public/media/*/stream-url /v1/public/media/*/playback
+		path /public/workshops/*/register /public/workshops/registrations /public/workshops/registrations/* /v1/public/workshops/*/register /v1/public/workshops/registrations /v1/public/workshops/registrations/*
+		path /public/courses/*/checkout /public/courses/*/lessons/*/preview-stream /v1/public/courses/*/checkout /v1/public/courses/*/lessons/*/preview-stream
 	}
 	header @private {
-		Cache-Control "no-store, no-cache, must-revalidate, private"
-		Pragma "no-cache"
+		>Cache-Control "private, no-store"
+		>Pragma "no-cache"
+	}
+
+	# Proxy failures enter the error route instead of writing an upstream response.
+	handle_errors {
+		header Cache-Control "private, no-store"
+		respond "" {err.status_code}
 	}
 
 	# ---------------- Backend API Routing ----------------
@@ -41,33 +62,32 @@
 	}
 	handle @api {
 		reverse_proxy api:8080 {
-			header_up Host {host}
-			header_up X-Real-IP {remote_host}
-			header_up X-Forwarded-For {remote_host}
-			header_up X-Forwarded-Proto {scheme}
+			import origin_headers
 		}
 	}
 
 	# ---------------- Admin Panel Routing ----------------
 	# Dedicated admin panel routes: All traffic on panel.* and admin.* domains (excluding @api above) routes to admin panel
 	@admin {
-		host panel.* admin.*
+		expression `{http.request.host}.matches("(?i)^(panel|admin)[.]")`
 	}
 	handle @admin {
+		@adminDynamic not path /_astro/* /assets/* /favicon.ico
+		header @adminDynamic >Cache-Control "private, no-store"
 		reverse_proxy admin:4321 {
-			header_up Host {host}
-			header_up X-Real-IP {remote_host}
-			header_up X-Forwarded-Proto {scheme}
+			import origin_headers
 		}
 	}
 
 	# ---------------- Clinic Storefront (Default) ----------------
 	# All other storefront requests are handled by Astro SSR site per request Host
 	handle {
+		header {
+			>Cache-Control "private, no-store"
+			match header Content-Type text/html*
+		}
 		reverse_proxy site:4322 {
-			header_up Host {host}
-			header_up X-Real-IP {remote_host}
-			header_up X-Forwarded-Proto {scheme}
+			import origin_headers
 		}
 	}
 }

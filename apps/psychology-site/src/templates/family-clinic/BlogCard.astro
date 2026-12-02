@@ -1,0 +1,42 @@
+---
+import ContentCard from '../shared/ContentCard.astro';
+import { safeInternalHref, type BlogCardVM } from '../view-models.js';
+
+interface Props extends BlogCardVM {}
+
+const { slug, href, ctaLabel, title, excerpt, dateLabel, coverUrl, category } = Astro.props;
+const targetHref = safeInternalHref(href ?? (slug ? `/blog/${slug}` : undefined), '/blog');
+---
+
+<ContentCard
+  title={title}
+  href={targetHref}
+  coverUrl={coverUrl}
+  cardClass="card fc-surface-card rounded-2xl border overflow-hidden shadow-xs hover:shadow-md transition-all duration-200 flex flex-col h-full group"
+  bodyClass="card-body p-5 flex flex-col flex-1 justify-between"
+  footerClass="pt-3 border-t border-base-200 flex items-center justify-between mt-auto"
+>
+  {(dateLabel || category) && (
+    <div slot="meta" class="mb-2 flex flex-wrap items-center gap-2 text-xs fc-muted">
+      {category && <span class="badge badge-sm fc-badge-tint border-0 font-semibold">{category}</span>}
+      {dateLabel && <span>{dateLabel}</span>}
+    </div>
+  )}
+
+  {excerpt && (
+    <p slot="body" class="text-xs sm:text-sm fc-muted line-clamp-2 leading-relaxed mb-4">
+      {excerpt}
+    </p>
+  )}
+
+  <a
+    slot="footer"
+    href={targetHref}
+    class="text-xs font-bold text-primary hover:underline inline-flex items-center gap-1.5 rounded-sm"
+  >
+    <span>{ctaLabel || 'مطالعه مقاله'}</span>
+    <svg xmlns="http://www.w3.org/2000/svg" class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true">
+      <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10.5 19.5 3 12m0 0 7.5-7.5M3 12h18" />
+    </svg>
+  </a>
+</ContentCard>

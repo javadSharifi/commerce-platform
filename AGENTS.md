@@ -1,112 +1,21 @@
 # AGENTS.md
 
-> این فایل را **اول از همه و در هر جلسه** بخوان. قواعد این‌جا از هر چیز دیگری (از جمله سلیقه یا «راه ساده‌تر» به نظر خودت) مهم‌تر است.
-> اگر راه آسان با این فایل در تضاد بود، **راه درست** را انجام بده، حتی اگر طولانی‌تر باشد.
+Multi-tenant website builder for psychologists/clinics: Go (Chi, pgx, sqlc) Modular Monolith + PostgreSQL (RLS) + Astro SSR (`pnpm` monorepo).
 
----
+## Non-Negotiable Rules
+1. **Tenant & RLS:** Derive `tenant_id` only from verified Host (public site) or authenticated membership (admin/buyer)—never from client body/query/header. Access tenant data only via `Store.WithTenantTx`; keep `ENABLE` and `FORCE ROW LEVEL SECURITY` and cross-tenant isolation tests (`app_user` cannot see/modify another tenant).
+2. **Money & Purchases:** Store/transmit integer rials (`bigint`/`int64`, never float); display toman. Compute prices, workshop capacity, booking slots, and refunds on the backend. Snapshot purchase details in `purchases`. Keep payment `Verify` idempotent.
+3. **Cache & Outbox:** Return `Cache-Control: private, no-store` for admin, account, tracking, and `/preview` routes. Public cache keys include Host + path. Record cache-invalidation Outbox events inside the **same DB transaction** as data mutations; never purge CDN directly from handlers.
+4. **SQL & Migrations:** Use parameterized `sqlc` queries only (no string concatenation). Never edit applied migrations; add a new migration with both `up` and `down`.
+5. **Templates & Uploads:** Never execute arbitrary customer JS/Astro; use only approved versioned templates in the registry. Validate upload MIME/magic bytes and size limits.
+6. **Errors & Scope:** Never swallow errors (`catch`/`if err`). Do not weaken tests, lint, or RLS to make checks pass. Make only task-scoped changes.
 
-## ۱. پروژه در ۳ خط
+## Ask Before Changing
+- Adding Go/npm dependencies (outside `docs/patterns/README.md`), Redis, Kubernetes, microservices, or external queues.
+- Altering `docs/psychology/DECISIONS.md`, DB schema/RLS, auth/roles, payment/money rules, domain/SSL handling, public caching, or touching `>5` files / resolving contradictory docs.
+- Running `git push`, `merge`, DNS changes, or production deploys.
 
-- سایت‌ساز **Multi-Tenant** برای روان‌شناس‌ها و کلینیک‌ها، با دامنه و تنظیمات مستقل برای هر مطب.
-- استک: **Go** (API) · **PostgreSQL** (RLS) · **Astro** (سایت عمومی و پنل) · **pnpm monorepo**.
-- معماری: **Modular Monolith**. جزئیات در [بریف پروژه](docs/psychology/PROJECT_BRIEF.md) و [نقطهٔ شروع](docs/psychology/README.md) آمده‌اند.
-
----
-
-## ۲. قانون طلایی
-
-**اگر یک «میان‌بر» به ذهنت رسید، همان‌جا بایست.**
-میان‌بر یعنی: کار را سریع‌تر کند ولی یکی از قواعد پایین را دور بزند، چیزی را hardcode کند، تست را کم کند، یا چیز جدیدی اضافه کند که تسک نخواسته.
-در این حالت: اول `docs/ANTI_PATTERNS.md` را ببین. اگر جوابی نبود، **از من بپرس.** حدس نزن.
-
----
-
-## ۳. قواعد سخت (نقض‌نشدنی)
-
-1. **Tenant:** هر Query دادهٔ مطب باید Tenant-aware باشد و RLS فعال بماند. `tenant_id` را **فقط** از دامنه (Host) یا عضویت احرازشده بگیر؛ **هرگز** از body/query/header که کاربر کنترل می‌کند.
-2. **ایزولاسیون:** هر تغییر روی داده‌ی tenant-scoped باید تست «Tenant A داده Tenant B را نمی‌بیند» را سالم نگه دارد.
-3. **پول:** ریال صحیح در دیتابیس و API، نمایش به تومان طبق [قرارداد مالی پروژه](docs/psychology/DECISIONS.md#psy-d04--پرداخت-و-پیگیری). **هرگز float.**
-4. **قیمت و موجودی:** نهایی‌شان همیشه در Backend محاسبه/بررسی می‌شود. به قیمت ارسالی کلاینت یا داده Cache‌شده اعتماد نکن.
-5. **سفارش:** هنگام ساخت، Snapshot قیمت/نام/SKU را در `order_items` ذخیره کن. سفارش قدیمی با تغییر محصول عوض نمی‌شود.
-6. **موجودی:** جلوگیری از oversell با تراکنش و UPDATE شرطی. موجودی منفی ممنوع.
-7. **پرداخت:** Verify باید Idempotent باشد (دو بار فراخوانی = یک بار اثر).
-8. **Cache:** سبد خرید، حساب کاربر، checkout و هر داده شخصی `no-store` است و وارد Cache عمومی نمی‌شود. Cache key شامل Host + مسیر است.
-9. **تغییر داده → کش:** رویداد Outbox را در **همان تراکنش** تغییر داده بنویس؛ مستقیم از handler کش را پاک نکن.
-10. **SQL:** فقط از طریق `sqlc` و Queryهای پارامتری. هرگز الحاق رشته برای ساخت SQL.
-11. **Secret:** هیچ کلید، رمز یا توکنی داخل Git یا کد نباشد. فقط env.
-12. **قالب‌ها:** هیچ اجرای کد دلخواه مشتری (JS/Astro). فقط تنظیمات و کامپوننت‌های تأییدشده. قالب‌ها `version` دارند.
-13. **آپلود:** نوع و حجم فایل را اعتبارسنجی کن.
-14. **خطاها:** هیچ `catch`/`if err` خالی. خطا یا لاگ می‌شود یا به بالا برمی‌گردد.
-
----
-
-## ۴. بدون اجازه‌ی من ممنوع
-
-- اضافه‌کردن **dependency جدید** (Go module یا npm package). اول بگو چرا لازم است و جایگزین ساده‌ترش چیست (به‌جز کتابخانه‌های تأییدشده در `docs/patterns/README.md`).
-- اضافه‌کردن **Redis، Kubernetes، Microservices، message queue** یا هر سرویس جدید.
-- **تغییر تصمیم‌های ثبت‌شده** ([تصمیم‌های پروژه](docs/psychology/DECISIONS.md)).
-- **تغییر Schema** خارج از چیزی که تسک خواسته. Migration قدیمی را ویرایش نکن؛ Migration جدید بساز.
-- **حذف، غیرفعال‌کردن یا ضعیف‌کردن** تست، lint، RLS یا بررسی امنیتی برای اینکه «سبز شود».
-- نوشتن تستی که چیزی را واقعاً نمی‌سنجد (مثلاً `assert true`).
-- **Refactor بزرگ** یا تغییر فایل‌هایی که به تسک ربطی ندارند.
-- اختراع API: اگر مطمئن نیستی یک تابع/کتابخانه چطور کار می‌کند، **کد منبع یا مستندات واقعی** (`go doc`، `node_modules`، docs رسمی) را بخوان. از حافظه حدس نزن.
-
----
-
-## ۵. روش کار برای هر تسک
-
-برای سؤال یا بررسیِ فقط‌خواندنی، همین قواعد و منابع مرتبط با درخواست را بخوان.
-برای اجرای تسک، از [بخش شروع جلسه](docs/WORKFLOW.md#۱-شروع-جلسه) آغاز کن و بخش‌های دیگر روش کار را در مرحلهٔ مربوط بخوان.
-
-1. تسک را در `docs/psychology/TASKS.md` با شناسه پیدا کن. پیش‌نیاز، معیار پذیرش، مشخصات ماژول و الگوی مرتبط را بخوان. محدوده همان تسک یا گروه کوچک تأییدشده است.
-2. پیش از تغییر، در ۳ تا ۵ خط طرح و فایل‌ها را بنویس. اگر بیش از ۵ فایل شد، تسک را کوچک‌تر کن.
-3. اول تست یا سناریوی تست، بعد پیاده‌سازی با الگوی موجود. تأیید و گزارش طبق بخش‌های ۷ و ۸.
-
----
-
-## ۶. این‌جا بایست و بپرس
-
-حتماً قبل از ادامه از من بپرس، اگر تسک به یکی از این‌ها دست می‌زند و مطمئن نیستی:
-- جدول‌ها/Migration یا RLS
-- احراز هویت، نقش‌ها، دسترسی
-- پول، سفارش، موجودی، پرداخت
-- مدیریت دامنه و SSL
-- Cache و Invalidation
-- تصمیم یا تغییری که خارج از اختیار ثبت‌شده در [روش کار](docs/WORKFLOW.md#اختیار-اجرای-محلی) است
-
-همچنین اگر **دو تسک یا دو فایل متناقض هستند**، یا **تسک بزرگ‌تر از چیزی است که فکر می‌کردی**، بپرس.
-
----
-
-## ۷. دستورهای تأیید
-
-بعد از هر تسک از ریشهٔ مخزن `make verify-psychology` و `pnpm lint` را اجرا کن و نتیجهٔ واقعی را گزارش بده.
-
----
-
-## ۸. گزارش بعد از هر تسک
-
-با همین قالب کوتاه جواب بده:
-
-```
-تسک: PSY-0.7
-انجام شد: <یک تا سه جمله>
-فایل‌های تغییرکرده: <لیست>
-چطور تست کنم: <دستور یا مراحل دقیق>
-تست‌ها: <چه تست‌هایی نوشتم/اجرا شد، نتیجه>
-ریسک/نکته: <هر چیزی که باید بدانم، یا «ندارد»>
-وضعیت چک‌باکس: <تیک خورد / باز است و دلیل>
-```
-
-**دروغ نگو.** اگر تستی اجرا نشد، یا چیزی کار نمی‌کند، یا کارِ ناقص مانده، صریح بنویس.
-
----
-
-## ۹. مسیرهای مستندات
-
-- [راهنمای پروژه](docs/psychology/README.md)، [نقشهٔ کد](docs/psychology/PROJECT_MAP.md) و [فهرست ماژول‌ها](docs/psychology/modules/README.md)
-- [تسک‌ها](docs/psychology/TASKS.md)، [پذیرش](docs/psychology/ACCEPTANCE.md) و [تصمیم‌ها](docs/psychology/DECISIONS.md)
-- [الگوها و کتابخانه‌های مجاز](docs/patterns/README.md)، [ضدالگوها](docs/ANTI_PATTERNS.md) و [روش کار](docs/WORKFLOW.md)
-- [خلاصهٔ وضعیت](docs/psychology/PROGRESS.md#وضعیت-فعلی)، [Schema](docs/psychology/database.md) و [OpenAPI](packages/contracts/psychology/openapi.yaml)
-
-اگر سندی هنوز وجود ندارد، محتوایش را حدس نزن. به [بریف پروژه](docs/psychology/PROJECT_BRIEF.md) رجوع کن یا بپرس.
+## Workflow & Verification
+- Read only task-relevant files (`IMPLEMENTATION_ROADMAP.md`, `docs/psychology/TASKS.md`, `## وضعیت فعلی` of `docs/psychology/PROGRESS.md`, `docs/psychology/DECISIONS.md`, `docs/patterns/`).
+- Do not invent library APIs; check local source/`node_modules`/`go doc`.
+- After edits, run `make verify-psychology` and `pnpm lint` (plus `make test-db` for DB/RLS/query changes) and report exact observed outcomes.

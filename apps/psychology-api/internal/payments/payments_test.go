@@ -103,6 +103,21 @@ func (m *mockPaymentsQuerier) UpdatePurchaseStatus(ctx context.Context, arg paym
 	return p, nil
 }
 
+func (m *mockPaymentsQuerier) MarkPurchaseRefunded(ctx context.Context, arg paymentsdb.MarkPurchaseRefundedParams) (paymentsdb.Purchase, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	p, ok := m.purchases[fromPgUUID(arg.ID).String()]
+	if !ok || fromPgUUID(p.TenantID) != fromPgUUID(arg.TenantID) ||
+		(p.Status != "refund_required" && p.Status != "completed") {
+		return paymentsdb.Purchase{}, pgx.ErrNoRows
+	}
+	p.Status = "refunded"
+	p.UpdatedAt = pgtype.Timestamptz{Time: time.Now(), Valid: true}
+	m.purchases[fromPgUUID(arg.ID).String()] = p
+	return p, nil
+}
+
 func (m *mockPaymentsQuerier) ListPurchases(ctx context.Context, arg paymentsdb.ListPurchasesParams) ([]paymentsdb.Purchase, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -131,10 +146,11 @@ func (m *mockPaymentsQuerier) CreatePaymentAttempt(ctx context.Context, arg paym
 		Provider:       arg.Provider,
 		Authority:      arg.Authority,
 		AmountRials:    arg.AmountRials,
-		Status:         arg.Status,
-		IdempotencyKey: arg.IdempotencyKey,
-		CreatedAt:      pgtype.Timestamptz{Time: now, Valid: true},
-		UpdatedAt:      pgtype.Timestamptz{Time: now, Valid: true},
+		Status:          arg.Status,
+		IdempotencyKey:  arg.IdempotencyKey,
+		MerchantBinding: arg.MerchantBinding,
+		CreatedAt:       pgtype.Timestamptz{Time: now, Valid: true},
+		UpdatedAt:       pgtype.Timestamptz{Time: now, Valid: true},
 	}
 	m.paymentAttempts[id.String()] = pa
 	return pa, nil
@@ -145,11 +161,81 @@ func (m *mockPaymentsQuerier) GetPaymentAttemptByAuthority(ctx context.Context, 
 	defer m.mu.Unlock()
 
 	for _, pa := range m.paymentAttempts {
-		if fromPgUUID(pa.TenantID) == fromPgUUID(arg.TenantID) && pa.Authority == arg.Authority {
+		if fromPgUUID(pa.TenantID) == fromPgUUID(arg.TenantID) && pa.Authority.Valid && pa.Authority.String == arg.Authority {
 			return pa, nil
 		}
 	}
 	return paymentsdb.PaymentAttempt{}, pgx.ErrNoRows
+}
+
+func (m *mockPaymentsQuerier) GetPaymentAttemptByID(ctx context.Context, arg paymentsdb.GetPaymentAttemptByIDParams) (paymentsdb.PaymentAttempt, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	pa, ok := m.paymentAttempts[fromPgUUID(arg.ID).String()]
+	if !ok || fromPgUUID(pa.TenantID) != fromPgUUID(arg.TenantID) {
+		return paymentsdb.PaymentAttempt{}, pgx.ErrNoRows
+	}
+	return pa, nil
+}
+
+func (m *mockPaymentsQuerier) GetPaymentAttemptByIDForUpdate(ctx context.Context, arg paymentsdb.GetPaymentAttemptByIDForUpdateParams) (paymentsdb.PaymentAttempt, error) {
+	return m.GetPaymentAttemptByID(ctx, paymentsdb.GetPaymentAttemptByIDParams{
+		TenantID: arg.TenantID,
+		ID:       arg.ID,
+	})
+}
+
+func (m *mockPaymentsQuerier) CompletePaymentAttemptInitiation(ctx context.Context, arg paymentsdb.CompletePaymentAttemptInitiationParams) (paymentsdb.PaymentAttempt, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	pa, ok := m.paymentAttempts[fromPgUUID(arg.ID).String()]
+	if !ok || fromPgUUID(pa.TenantID) != fromPgUUID(arg.TenantID) ||
+		(pa.Status != "initiating" && pa.Status != "initiation_uncertain") || pa.Authority.Valid {
+		return paymentsdb.PaymentAttempt{}, pgx.ErrNoRows
+	}
+	pa.Status = "initiated"
+	pa.Authority = pgtype.Text{String: arg.Authority, Valid: true}
+	pa.ErrorMessage = pgtype.Text{}
+	pa.UpdatedAt = pgtype.Timestamptz{Time: time.Now(), Valid: true}
+	m.paymentAttempts[fromPgUUID(arg.ID).String()] = pa
+	return pa, nil
+}
+
+func (m *mockPaymentsQuerier) MarkPaymentAttemptInitiationUncertain(ctx context.Context, arg paymentsdb.MarkPaymentAttemptInitiationUncertainParams) (paymentsdb.PaymentAttempt, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	pa, ok := m.paymentAttempts[fromPgUUID(arg.ID).String()]
+	if !ok || fromPgUUID(pa.TenantID) != fromPgUUID(arg.TenantID) || pa.Status != "initiating" || pa.Authority.Valid {
+		return paymentsdb.PaymentAttempt{}, pgx.ErrNoRows
+	}
+	pa.Status = "initiation_uncertain"
+	if arg.ErrorMessage.Valid {
+		pa.ErrorMessage = arg.ErrorMessage
+	}
+	pa.UpdatedAt = pgtype.Timestamptz{Time: time.Now(), Valid: true}
+	m.paymentAttempts[fromPgUUID(arg.ID).String()] = pa
+	return pa, nil
+}
+
+func (m *mockPaymentsQuerier) MarkPaymentAttemptInitiationFailed(ctx context.Context, arg paymentsdb.MarkPaymentAttemptInitiationFailedParams) (paymentsdb.PaymentAttempt, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	pa, ok := m.paymentAttempts[fromPgUUID(arg.ID).String()]
+	if !ok || fromPgUUID(pa.TenantID) != fromPgUUID(arg.TenantID) ||
+		(pa.Status != "initiating" && pa.Status != "initiation_uncertain") || pa.Authority.Valid {
+		return paymentsdb.PaymentAttempt{}, pgx.ErrNoRows
+	}
+	pa.Status = "failed"
+	if arg.ErrorMessage.Valid {
+		pa.ErrorMessage = arg.ErrorMessage
+	}
+	pa.UpdatedAt = pgtype.Timestamptz{Time: time.Now(), Valid: true}
+	m.paymentAttempts[fromPgUUID(arg.ID).String()] = pa
+	return pa, nil
 }
 
 func (m *mockPaymentsQuerier) GetPaymentAttemptByIdempotencyKey(ctx context.Context, arg paymentsdb.GetPaymentAttemptByIdempotencyKeyParams) (paymentsdb.PaymentAttempt, error) {
@@ -194,7 +280,7 @@ func (m *mockPaymentsQuerier) GetActivePaymentAttemptByPurchase(ctx context.Cont
 	for _, pa := range m.paymentAttempts {
 		if fromPgUUID(pa.TenantID) == fromPgUUID(arg.TenantID) &&
 			fromPgUUID(pa.PurchaseID) == fromPgUUID(arg.PurchaseID) &&
-			pa.Status == "initiated" {
+			(pa.Status == "initiating" || pa.Status == "initiated" || pa.Status == "initiation_uncertain") {
 			return pa, nil
 		}
 	}
@@ -281,7 +367,7 @@ func (m *mockPaymentsQuerier) ListStalePaymentAttempts(ctx context.Context, arg 
 	var res []paymentsdb.PaymentAttempt
 	for _, pa := range m.paymentAttempts {
 		if fromPgUUID(pa.TenantID) == fromPgUUID(arg.TenantID) &&
-			pa.Status == "initiated" &&
+			(pa.Status == "initiating" || pa.Status == "initiated") &&
 			(pa.CreatedAt.Time.Before(arg.CreatedAt.Time) || pa.CreatedAt.Time.Equal(arg.CreatedAt.Time)) {
 			res = append(res, pa)
 			if int32(len(res)) >= arg.Limit {
@@ -373,6 +459,9 @@ func (m *mockWorkshopQuerier) UpdateRegistrationStatus(ctx context.Context, arg 
 		return workshopsdb.WorkshopRegistration{}, pgx.ErrNoRows
 	}
 	r.Status = arg.Status
+	if arg.Status == "confirmed" {
+		r.ExpiresAt = pgtype.Timestamptz{Valid: false}
+	}
 	if arg.PurchaseID.Valid {
 		r.PurchaseID = arg.PurchaseID
 	}
@@ -709,17 +798,20 @@ func TestInitiatePayment_UncertainResultAndTimeout(t *testing.T) {
 		CallbackURL:    "https://clinic.ir/callbacks/payments/zarinpal",
 		Now:            now,
 	})
-	if !errors.Is(err, payments.ErrGatewayTimeout) {
-		t.Fatalf("expected ErrGatewayTimeout, got: %v", err)
+	if !errors.Is(err, payments.ErrGatewayTimeout) || !errors.Is(err, payments.ErrInitiationUncertain) {
+		t.Fatalf("expected ErrGatewayTimeout & ErrInitiationUncertain, got: %v", err)
 	}
 
-	// Verify that NO bogus payment_attempts was saved with empty authority
-	_, err = payMock.GetPaymentAttemptByIdempotencyKey(ctx, paymentsdb.GetPaymentAttemptByIdempotencyKeyParams{
+	// Verify durable initiation attempt WAS persisted with NULL authority and reviewable uncertain status
+	uncertainAttempt, err := payMock.GetPaymentAttemptByIdempotencyKey(ctx, paymentsdb.GetPaymentAttemptByIdempotencyKeyParams{
 		TenantID:       toPgUUID(tenantID),
 		IdempotencyKey: idempotencyKey,
 	})
-	if !errors.Is(err, pgx.ErrNoRows) {
-		t.Fatalf("no payment attempt should exist after timeout, got: %v", err)
+	if err != nil {
+		t.Fatalf("expected durable uncertain payment attempt after timeout, got: %v", err)
+	}
+	if uncertainAttempt.Status != "initiation_uncertain" || uncertainAttempt.Authority.Valid {
+		t.Fatalf("expected initiation_uncertain with NULL authority, got status=%q authority=%+v", uncertainAttempt.Status, uncertainAttempt.Authority)
 	}
 
 	// Verify purchase exists in 'pending' status
@@ -728,33 +820,57 @@ func TestInitiatePayment_UncertainResultAndTimeout(t *testing.T) {
 		t.Fatalf("expected 1 pending purchase, got: %+v", purchasesList)
 	}
 
-	// 2. Gateway recovers: client retries with the SAME idempotency key
+	// 2. Gateway recovers, provider lacks correlation: retrying with same OR new key must NOT silently duplicate!
 	prov.SimulateTimeout = false
+	callsBeforeRetry := len(prov.RequestCalls)
 
-	retryResult, err := svc.InitiateWorkshopPayment(ctx, payments.InitiateWorkshopPaymentParams{
+	if _, err := svc.InitiateWorkshopPayment(ctx, payments.InitiateWorkshopPaymentParams{
 		TenantID:       tenantID,
 		RegistrationID: regID,
 		IdempotencyKey: idempotencyKey,
 		CallbackURL:    "https://clinic.ir/callbacks/payments/zarinpal",
 		Now:            now.Add(10 * time.Second),
+	}); !errors.Is(err, payments.ErrInitiationUncertain) {
+		t.Fatalf("expected ErrInitiationUncertain on un-correlated replay, got: %v", err)
+	}
+	if len(prov.RequestCalls) != callsBeforeRetry {
+		t.Fatalf("non-correlating retry must not make a duplicate RequestPayment call")
+	}
+
+	// Resolving without sufficient evidence fails; resolving with evidence unlocks a new idempotency key.
+	if err := svc.ResolveUncertainInitiation(ctx, payments.ResolveUncertainInitiationParams{
+		TenantID: tenantID, AttemptID: uuid.Must(uuid.FromBytes(uncertainAttempt.ID.Bytes[:])), ResolvedBy: uuid.New(), Evidence: "no",
+	}); !errors.Is(err, payments.ErrEvidenceRequired) {
+		t.Fatalf("expected ErrEvidenceRequired for weak evidence, got %v", err)
+	}
+	if err := svc.ResolveUncertainInitiation(ctx, payments.ResolveUncertainInitiationParams{
+		TenantID: tenantID, AttemptID: uuid.Must(uuid.FromBytes(uncertainAttempt.ID.Bytes[:])), ResolvedBy: uuid.New(), Evidence: "verified with zarinpal panel: no authority created",
+	}); err != nil {
+		t.Fatalf("ResolveUncertainInitiation failed: %v", err)
+	}
+
+	retryResult, err := svc.InitiateWorkshopPayment(ctx, payments.InitiateWorkshopPaymentParams{
+		TenantID:       tenantID,
+		RegistrationID: regID,
+		IdempotencyKey: "key_after_evidence",
+		CallbackURL:    "https://clinic.ir/callbacks/payments/zarinpal",
+		Now:            now.Add(20 * time.Second),
 	})
 	if err != nil {
-		t.Fatalf("retry after gateway recovery failed: %v", err)
+		t.Fatalf("retry after evidence-backed resolution failed: %v", err)
 	}
-
 	if retryResult.Authority == "" || retryResult.PaymentURL == "" {
-		t.Fatalf("expected successful authority and payment url on retry, got: %+v", retryResult)
+		t.Fatalf("expected successful authority and payment url after evidence, got: %+v", retryResult)
 	}
 
-	// Now payment_attempt exists with recorded authority and status 'initiated'
 	recordedAttempt, err := payMock.GetPaymentAttemptByIdempotencyKey(ctx, paymentsdb.GetPaymentAttemptByIdempotencyKeyParams{
 		TenantID:       toPgUUID(tenantID),
-		IdempotencyKey: idempotencyKey,
+		IdempotencyKey: "key_after_evidence",
 	})
 	if err != nil {
 		t.Fatalf("expected recorded attempt in DB: %v", err)
 	}
-	if recordedAttempt.Status != "initiated" || recordedAttempt.Authority != retryResult.Authority {
+	if recordedAttempt.Status != "initiated" || !recordedAttempt.Authority.Valid || recordedAttempt.Authority.String != retryResult.Authority {
 		t.Errorf("mismatched recorded attempt: %+v", recordedAttempt)
 	}
 }
@@ -1242,7 +1358,7 @@ func TestCallback_MismatchDetection(t *testing.T) {
 
 	// 2. Amount Mismatch: attempt amount manipulated to differ from purchase
 	for k, v := range payMock.paymentAttempts {
-		if v.Authority == initRes.Authority {
+		if v.Authority.Valid && v.Authority.String == initRes.Authority {
 			v.AmountRials = 999999999 // Mismatch!
 			payMock.paymentAttempts[k] = v
 			break
@@ -1455,6 +1571,10 @@ func TestCallback_HTTPHandlerIntegration(t *testing.T) {
 	// 1. GET /callbacks/payments/zarinpal?Authority=...&Status=OK
 	req := httptest.NewRequest("GET", "/callbacks/payments/zarinpal?Authority="+initRes.Authority+"&Status=OK", nil)
 	req.Host = "clinic.ir"
+	req.AddCookie(&http.Cookie{
+		Name:  "workshop_reg_" + regID.String(),
+		Value: "tok_test_continuation_cookie",
+	})
 	rec := httptest.NewRecorder()
 	r.ServeHTTP(rec, req)
 
@@ -1469,6 +1589,20 @@ func TestCallback_HTTPHandlerIntegration(t *testing.T) {
 	expectedPrefix := "/workshops/registrations/" + regID.String() + "?payment_status=confirmed"
 	if loc[:len(expectedPrefix)] != expectedPrefix {
 		t.Fatalf("expected redirect to %s, got %s", expectedPrefix, loc)
+	}
+
+	// Verify continuation cookie was preserved/refreshed on redirect
+	var foundCookie *http.Cookie
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == "workshop_reg_"+regID.String() {
+			foundCookie = c
+			break
+		}
+	}
+	if foundCookie == nil {
+		t.Errorf("expected Set-Cookie workshop_reg_%s on callback redirect, none found", regID.String())
+	} else if foundCookie.Value != "tok_test_continuation_cookie" {
+		t.Errorf("expected preserved cookie value tok_test_continuation_cookie, got %s", foundCookie.Value)
 	}
 
 	// 2. Missing Authority -> 400 Bad Request
@@ -1538,7 +1672,7 @@ func TestReconcileStalePayments_AutoConfirmAndRefund(t *testing.T) {
 		ID:          toPgUUID(att1ID),
 		TenantID:    toPgUUID(tenantID),
 		PurchaseID:  toPgUUID(p1ID),
-		Authority:   auth1,
+		Authority:   pgtype.Text{String: auth1, Valid: true},
 		AmountRials: 1000000,
 		Status:      "initiated",
 		CreatedAt:   pgtype.Timestamptz{Time: staleTime, Valid: true},
@@ -1579,7 +1713,7 @@ func TestReconcileStalePayments_AutoConfirmAndRefund(t *testing.T) {
 		ID:          toPgUUID(att2ID),
 		TenantID:    toPgUUID(tenantID),
 		PurchaseID:  toPgUUID(p2ID),
-		Authority:   auth2,
+		Authority:   pgtype.Text{String: auth2, Valid: true},
 		AmountRials: 2000000,
 		Status:      "initiated",
 		CreatedAt:   pgtype.Timestamptz{Time: staleTime, Valid: true},
@@ -1620,7 +1754,7 @@ func TestReconcileStalePayments_AutoConfirmAndRefund(t *testing.T) {
 		ID:          toPgUUID(att3ID),
 		TenantID:    toPgUUID(tenantID),
 		PurchaseID:  toPgUUID(p3ID),
-		Authority:   auth3,
+		Authority:   pgtype.Text{String: auth3, Valid: true},
 		AmountRials: 3000000,
 		Status:      "initiated",
 		CreatedAt:   pgtype.Timestamptz{Time: staleTime, Valid: true},
@@ -1661,7 +1795,7 @@ func TestReconcileStalePayments_AutoConfirmAndRefund(t *testing.T) {
 		ID:          toPgUUID(att4ID),
 		TenantID:    toPgUUID(tenantID),
 		PurchaseID:  toPgUUID(p4ID),
-		Authority:   auth4,
+		Authority:   pgtype.Text{String: auth4, Valid: true},
 		AmountRials: 4000000,
 		Status:      "initiated",
 		CreatedAt:   pgtype.Timestamptz{Time: staleTime, Valid: true},
@@ -1791,7 +1925,7 @@ func TestReconcileStalePayments_CrashRecoveryAndRetry(t *testing.T) {
 			ID:          toPgUUID(attID),
 			TenantID:    toPgUUID(tenantID),
 			PurchaseID:  toPgUUID(pID),
-			Authority:   authCode,
+			Authority:   pgtype.Text{String: authCode, Valid: true},
 			AmountRials: 1000000,
 			Status:      "initiated",
 			CreatedAt:   pgtype.Timestamptz{Time: staleTime, Valid: true},

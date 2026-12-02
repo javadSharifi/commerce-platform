@@ -54,32 +54,48 @@ DELETE FROM buyer_sessions
 WHERE tenant_id = $1 AND buyer_id = $2;
 
 -- Buyer OTP codes queries
+-- name: LockBuyerOTPIssuance :exec
+SELECT pg_advisory_xact_lock(hashtextextended(
+    'buyer-otp:' || sqlc.arg(tenant_id)::uuid::text || ':' || sqlc.arg(phone)::text, 0));
+
 -- name: CreateBuyerOTPCode :one
 INSERT INTO buyer_otp_codes (
     tenant_id,
     phone,
     code_hash,
-    expires_at
+    expires_at,
+    created_at
 ) VALUES (
-    $1, $2, $3, $4
+    $1, $2, $3, $4, clock_timestamp()
 )
 RETURNING *;
 
 -- name: GetLatestActiveBuyerOTP :one
-SELECT * FROM buyer_otp_codes
-WHERE tenant_id = $1 AND phone = $2 AND consumed_at IS NULL AND expires_at > $3
-ORDER BY created_at DESC
-LIMIT 1;
+SELECT otp.* FROM buyer_otp_codes AS otp
+WHERE otp.tenant_id = $1 AND otp.id = (
+    SELECT latest.id FROM buyer_otp_codes AS latest
+    WHERE latest.tenant_id = $1 AND latest.phone = $2
+    ORDER BY latest.created_at DESC, latest.id DESC
+    LIMIT 1
+)
+AND otp.consumed_at IS NULL AND otp.expires_at > $3
+FOR UPDATE OF otp;
 
--- name: IncrementBuyerOTPAttempts :exec
+-- name: IncrementBuyerOTPAttempts :execrows
 UPDATE buyer_otp_codes
 SET attempts = attempts + 1
-WHERE id = $1;
+WHERE id = $1 AND tenant_id = $2
+  AND consumed_at IS NULL
+  AND expires_at > GREATEST(sqlc.arg(attempted_at)::timestamptz, clock_timestamp())
+  AND attempts < sqlc.arg(max_attempts);
 
--- name: ConsumeBuyerOTP :exec
+-- name: ConsumeBuyerOTP :execrows
 UPDATE buyer_otp_codes
-SET consumed_at = $2
-WHERE id = $1;
+SET consumed_at = $3
+WHERE id = $1 AND tenant_id = $2
+  AND consumed_at IS NULL
+  AND expires_at > GREATEST($3, clock_timestamp())
+  AND attempts < sqlc.arg(max_attempts);
 
 -- name: InvalidateExistingBuyerOTPs :exec
 UPDATE buyer_otp_codes
@@ -243,12 +259,17 @@ RETURNING *;
 SELECT * FROM course_entitlements
 WHERE tenant_id = $1 AND purchase_id = $2;
 
+-- name: GetCourseEntitlementByPurchaseIDForUpdate :one
+SELECT * FROM course_entitlements
+WHERE tenant_id = $1 AND purchase_id = $2
+FOR UPDATE;
+
 -- name: ActivateCourseEntitlement :one
 UPDATE course_entitlements
 SET status = 'active',
     granted_at = $3,
     updated_at = NOW()
-WHERE tenant_id = $1 AND id = $2
+WHERE tenant_id = $1 AND id = $2 AND status = 'pending'
 RETURNING *;
 
 -- name: RevokeCourseEntitlementByPurchaseID :one
@@ -257,6 +278,6 @@ SET status = 'revoked',
     revoked_at = $3,
     revocation_reason = $4,
     updated_at = NOW()
-WHERE tenant_id = $1 AND purchase_id = $2 AND status = 'active'
+WHERE tenant_id = $1 AND purchase_id = $2 AND status IN ('active', 'pending')
 RETURNING *;
 

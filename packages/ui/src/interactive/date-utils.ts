@@ -1,14 +1,43 @@
 import {
-  CalendarDate,
   createCalendar,
   DateFormatter,
+  fromDate,
   parseDate,
   toCalendar,
   toCalendarDate,
+  toTimeZone,
   today,
   getLocalTimeZone,
+  type CalendarDate,
   type DateValue,
 } from '@internationalized/date';
+
+const clinicTimeZone = 'Asia/Tehran';
+const isoDateOrTimestamp = /^(\d{4}-\d{2}-\d{2})(?:T(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?)?$/;
+
+function parseISOValue(input: string) {
+  const value = input.trim();
+  const match = isoDateOrTimestamp.exec(value);
+  if (!match) return null;
+
+  const date = parseDate(match[1]);
+  if (!match[2]) return { date };
+  const timestamp = new Date(value);
+  return Number.isNaN(timestamp.getTime()) ? null : { date, timestamp };
+}
+
+function getDisplayDate(input: string | Date | DateValue): CalendarDate | null {
+  if (typeof input === 'string') {
+    const parsed = parseISOValue(input);
+    if (!parsed) return null;
+    if (!parsed.timestamp) return parsed.date;
+    input = parsed.timestamp;
+  }
+  if (input instanceof Date) {
+    return Number.isNaN(input.getTime()) ? null : toCalendarDate(fromDate(input, clinicTimeZone));
+  }
+  return toCalendarDate('timeZone' in input ? toTimeZone(input, clinicTimeZone) : input);
+}
 
 /**
  * Converts a CalendarDate or DateValue from any calendar system (Persian, Gregorian, etc.)
@@ -17,7 +46,7 @@ import {
 export function toISODateString(date: DateValue | null | undefined): string {
   if (!date) return '';
   try {
-    const gregDate = toCalendar(date, createCalendar('gregory'));
+    const gregDate = toCalendar(toCalendarDate(date), createCalendar('gregory'));
     return gregDate.toString();
   } catch {
     return '';
@@ -25,13 +54,13 @@ export function toISODateString(date: DateValue | null | undefined): string {
 }
 
 /**
- * Safely parses an ISO date string (YYYY-MM-DD or ISO timestamp) into a CalendarDate.
+ * Parses the written ISO day for a date field, including when input has a valid time.
+ * Returns null for missing or invalid input.
  */
 export function parseISODate(isoStr: string | null | undefined): CalendarDate | null {
   if (!isoStr) return null;
   try {
-    const clean = isoStr.trim().slice(0, 10);
-    return parseDate(clean);
+    return parseISOValue(isoStr)?.date ?? null;
   } catch {
     return null;
   }
@@ -42,8 +71,8 @@ export interface FormatPersianDateOptions {
 }
 
 /**
- * Formats a Gregorian date (string, Date, or CalendarDate) into standard Persian (Jalali) representation.
- * Example: '2026-11-21' -> '۳۰ آبان ۱۴۰۵'
+ * Formats a calendar day as a Persian (Jalali) date. Instants use the clinic's
+ * Tehran day. Missing or invalid input produces an empty label.
  */
 export function formatPersianDate(
   input: string | Date | DateValue | null | undefined,
@@ -51,53 +80,29 @@ export function formatPersianDate(
 ): string {
   if (!input) return '';
   try {
-    let dateObj: Date;
-    if (typeof input === 'string') {
-      const parsed = parseISODate(input);
-      if (!parsed) return '';
-      dateObj = parsed.toDate('UTC');
-    } else if (input instanceof Date) {
-      dateObj = input;
-    } else if ('toDate' in input && typeof input.toDate === 'function') {
-      dateObj = input.toDate('UTC');
-    } else {
-      return '';
-    }
-
+    const date = getDisplayDate(input);
+    if (!date) return '';
     const formatter = new DateFormatter('fa-IR-u-ca-persian', {
       dateStyle: options.style || 'long',
-      timeZone: typeof input === 'string' || !(input instanceof Date) ? 'UTC' : undefined,
+      timeZone: 'UTC',
     });
-    return formatter.format(dateObj);
+    // Intl requires a Date. Use the same zone on both sides to preserve the calendar day.
+    return formatter.format(date.toDate('UTC'));
   } catch {
     return '';
   }
 }
 
 /**
- * Converts an input date to a CalendarDate in the Persian calendar.
+ * Converts a display date to the Persian calendar, using Tehran for instants.
  */
 export function toPersianCalendarDate(
   input: string | Date | DateValue | null | undefined
 ): CalendarDate | null {
   if (!input) return null;
   try {
-    const cal = createCalendar('persian');
-    if (typeof input === 'string') {
-      const parsed = parseISODate(input);
-      return parsed ? toCalendarDate(toCalendar(parsed, cal)) : null;
-    }
-    if (input instanceof Date) {
-      const year = input.getUTCFullYear();
-      const month = input.getUTCMonth() + 1;
-      const day = input.getUTCDate();
-      const greg = new CalendarDate(createCalendar('gregory'), year, month, day);
-      return toCalendarDate(toCalendar(greg, cal));
-    }
-    if ('calendar' in input) {
-      return toCalendarDate(toCalendar(input, cal));
-    }
-    return null;
+    const date = getDisplayDate(input);
+    return date ? toCalendar(date, createCalendar('persian')) : null;
   } catch {
     return null;
   }

@@ -2,7 +2,7 @@
  * Palette Catalog - Central Metadata and Semantic Tokens for Platform Palettes
  *
  * Complies with AGENTS.md rule 12 and DECISIONS.md (PSY-D10):
- * - calm-sage is the default
+ * - teal-emerald is the default
  * - No user arbitrary code or arbitrary color injection
  * - Maps to semantic DaisyUI tokens
  */
@@ -31,12 +31,33 @@ export interface PaletteMeta {
   tokens: PaletteTokens;
 }
 
-export const DEFAULT_PALETTE_ID = 'calm-sage';
+export const DEFAULT_PALETTE_ID = 'teal-emerald';
 
 export const PALETTE_CATALOG: readonly PaletteMeta[] = [
   {
+    id: 'teal-emerald',
+    labelFa: 'فیروزه‌ای و سبز زمردی (پیش‌فرض)',
+    descriptionFa: 'پالت کلینیک خانواده با کنتراست بالا، زمینهٔ روشن آرام و سبز زمردی اعتمادساز',
+    primaryColor: '#005C70',
+    tokens: {
+      colorBase100: '#F7FAFC',
+      colorBase200: '#F1F4F6',
+      colorBase300: '#DAE4E9',
+      colorSurfaceCard: '#FFFFFF',
+      colorBaseContent: '#181C1E',
+      colorPrimary: '#005C70',
+      colorPrimaryContent: '#FFFFFF',
+      colorSecondary: '#006C52',
+      colorSecondaryContent: '#FFFFFF',
+      colorAccent: '#0F768E',
+      colorAccentContent: '#FFFFFF',
+      colorNeutral: '#2D3133',
+      colorNeutralContent: '#EEF1F3',
+    },
+  },
+  {
     id: 'calm-sage',
-    labelFa: 'مریم‌گلی آرامش‌بخش (پیش‌فرض)',
+    labelFa: 'مریم‌گلی آرامش‌بخش',
     descriptionFa: 'طیف سبز زیتونی و مریم‌گلی برای احساس آرامش، رهایی از استرس و امنیت روانی',
     primaryColor: '#3b7a57',
     tokens: {
@@ -46,10 +67,10 @@ export const PALETTE_CATALOG: readonly PaletteMeta[] = [
       colorBaseContent: '#1f2937',
       colorPrimary: '#3b7a57',
       colorPrimaryContent: '#ffffff',
-      colorSecondary: '#5c8374',
+      colorSecondary: '#4e7566',
       colorSecondaryContent: '#ffffff',
       colorAccent: '#84a98c',
-      colorAccentContent: '#ffffff',
+      colorAccentContent: '#1f2937',
       colorNeutral: '#2d3748',
       colorNeutralContent: '#f7fafc',
     },
@@ -68,7 +89,7 @@ export const PALETTE_CATALOG: readonly PaletteMeta[] = [
       colorPrimaryContent: '#ffffff',
       colorSecondary: '#38bdf8',
       colorSecondaryContent: '#0f172a',
-      colorAccent: '#0284c7',
+      colorAccent: '#0369a1',
       colorAccentContent: '#ffffff',
       colorNeutral: '#1e293b',
       colorNeutralContent: '#f8fafc',
@@ -87,9 +108,9 @@ export const PALETTE_CATALOG: readonly PaletteMeta[] = [
       colorPrimary: '#b45309',
       colorPrimaryContent: '#ffffff',
       colorSecondary: '#d97706',
-      colorSecondaryContent: '#ffffff',
+      colorSecondaryContent: '#292524',
       colorAccent: '#f59e0b',
-      colorAccentContent: '#ffffff',
+      colorAccentContent: '#292524',
       colorNeutral: '#451a03',
       colorNeutralContent: '#fef3c7',
     },
@@ -106,10 +127,10 @@ export const PALETTE_CATALOG: readonly PaletteMeta[] = [
       colorBaseContent: '#1e1b4b',
       colorPrimary: '#7e22ce',
       colorPrimaryContent: '#ffffff',
-      colorSecondary: '#a855f7',
+      colorSecondary: '#9333ea',
       colorSecondaryContent: '#ffffff',
       colorAccent: '#c084fc',
-      colorAccentContent: '#ffffff',
+      colorAccentContent: '#1e1b4b',
       colorNeutral: '#3b0764',
       colorNeutralContent: '#faf5ff',
     },
@@ -138,7 +159,7 @@ export const PALETTE_CATALOG: readonly PaletteMeta[] = [
 ] as const;
 
 export const VALID_PALETTE_IDS = PALETTE_CATALOG.map((p) => p.id) as readonly string[];
-export type SupportedPaletteId = 'calm-sage' | 'ocean-trust' | 'warm-sand' | 'royal-plum' | 'stitch-editorial';
+export type SupportedPaletteId = 'teal-emerald' | 'calm-sage' | 'ocean-trust' | 'warm-sand' | 'royal-plum' | 'stitch-editorial';
 
 const PALETTE_MAP: Record<string, PaletteMeta> = Object.freeze(
   Object.fromEntries(PALETTE_CATALOG.map((p) => [p.id, p]))

@@ -436,3 +436,124 @@ func TestLessonStreaming_FreePreview_PublicAccess(t *testing.T) {
 		t.Errorf("expected 403 Forbidden for locked lesson on preview endpoint, got: %d", rec2.Code)
 	}
 }
+
+func TestBuyerCourseDetail_ArchivedCourseAndSecurity(t *testing.T) {
+	buyerSvc, adminSvc, resolver, q, _, tenantA, _, buyerA, _, tokenA, tokenB, courseID, lessonID := setupStreamTestEnvironment(t)
+
+	entitlementID := uuid.New()
+	now := time.Now().UTC().Truncate(time.Second)
+	q.entitlements[buyerA.String()+":"+courseID.String()] = coursesdb.CourseEntitlement{
+		ID:                  toPgUUID(entitlementID),
+		TenantID:            toPgUUID(tenantA),
+		BuyerID:             toPgUUID(buyerA),
+		CourseID:            toPgUUID(courseID),
+		Status:              "active",
+		CourseTitleSnapshot: "دوره تنظیم هیجان",
+		PriceRialsSnapshot:  2500000,
+		GrantedAt:           pgtype.Timestamptz{Time: now, Valid: true},
+	}
+
+	// Second lesson to verify syllabus ordering and absence of media_asset_id
+	lesson2ID := uuid.New()
+	q.lessons[lesson2ID.String()] = coursesdb.CourseLesson{
+		ID:              toPgUUID(lesson2ID),
+		TenantID:        toPgUUID(tenantA),
+		CourseID:        toPgUUID(courseID),
+		Title:           "جلسه دوم پیشرفته",
+		Description:     "تمرین عملی",
+		DisplayOrder:    2,
+		MediaAssetID:    toPgUUID(uuid.New()),
+		DurationSeconds: 1800,
+		IsFreePreview:   false,
+	}
+
+	// Archive the course so public endpoints hide it and new checkouts close.
+	c := q.courses[courseID.String()]
+	c.Topic = "اضطراب"
+	c.Status = "archived"
+	q.courses[courseID.String()] = c
+
+	handler := courses.NewHandler(buyerSvc, adminSvc, resolver, nil)
+	r := chi.NewRouter()
+	handler.MountRoutes(r)
+
+	doReq := func(host, path, token string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Host = host
+		if token != "" {
+			req.AddCookie(&http.Cookie{Name: "buyer_session_token", Value: token})
+		}
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Entitled buyer loads archived course detail + full syllabus.
+	recOK := doReq("clinic-a.example.com", "/account/courses/"+courseID.String(), tokenA)
+	if recOK.Code != http.StatusOK {
+		t.Fatalf("expected 200 for archived entitled course detail, got %d: %s", recOK.Code, recOK.Body.String())
+	}
+	if cacheCtrl := recOK.Header().Get("Cache-Control"); cacheCtrl != "private, no-cache, no-store, must-revalidate" {
+		t.Errorf("unexpected Cache-Control header: %q", cacheCtrl)
+	}
+	if bytes.Contains(recOK.Body.Bytes(), []byte("media_asset_id")) {
+		t.Fatalf("private media_asset_id leaked in buyer course detail: %s", recOK.Body.String())
+	}
+	var detail courses.BuyerCourseDetail
+	if err := json.NewDecoder(recOK.Body).Decode(&detail); err != nil {
+		t.Fatalf("decode BuyerCourseDetail: %v", err)
+	}
+	if detail.ID != courseID || detail.Status != "archived" || detail.EntitlementStatus != "active" || detail.Topic != "اضطراب" {
+		t.Errorf("unexpected detail metadata: %+v", detail)
+	}
+	if len(detail.Lessons) != 2 || detail.Lessons[0].ID != lessonID || detail.Lessons[1].ID != lesson2ID {
+		t.Errorf("unexpected ordered syllabus: %+v", detail.Lessons)
+	}
+
+	// 2. Public route still rejects archived course (does not reopen sales/catalog).
+	if recPub := doReq("clinic-a.example.com", "/public/courses/emotion-regulation", ""); recPub.Code != http.StatusNotFound {
+		t.Errorf("expected public archived course 404, got %d", recPub.Code)
+	}
+
+	// 3. Passing entitlement ID instead of course ID must NOT resolve the course.
+	if recEntID := doReq("clinic-a.example.com", "/account/courses/"+entitlementID.String(), tokenA); recEntID.Code != http.StatusForbidden {
+		t.Errorf("expected entitlement ID rejected with 403, got %d: %s", recEntID.Code, recEntID.Body.String())
+	}
+
+	// 4. Unpurchased buyer, unauthenticated request, and wrong tenant host are denied with no-store.
+	for _, tc := range []struct {
+		name, host, path, token string
+		wantStatus              int
+	}{
+		{"other buyer", "clinic-a.example.com", "/account/courses/" + courseID.String(), tokenB, http.StatusForbidden},
+		{"unauthenticated", "clinic-a.example.com", "/account/courses/" + courseID.String(), "", http.StatusUnauthorized},
+		{"cross tenant", "clinic-b.example.com", "/account/courses/" + courseID.String(), tokenA, http.StatusUnauthorized},
+	} {
+		rec := doReq(tc.host, tc.path, tc.token)
+		if rec.Code != tc.wantStatus {
+			t.Errorf("%s: got status %d want %d (%s)", tc.name, rec.Code, tc.wantStatus, rec.Body.String())
+		}
+		if cc := rec.Header().Get("Cache-Control"); cc == "" || !bytes.Contains([]byte(cc), []byte("no-store")) {
+			t.Errorf("%s: expected no-store Cache-Control, got %q", tc.name, cc)
+		}
+	}
+
+	// 5. Draft course is denied even if an entitlement row somehow exists.
+	c.Status = "draft"
+	q.courses[courseID.String()] = c
+	if recDraft := doReq("clinic-a.example.com", "/account/courses/"+courseID.String(), tokenA); recDraft.Code != http.StatusForbidden ||
+		!bytes.Contains(recDraft.Body.Bytes(), []byte("COURSE_NOT_PUBLISHED")) {
+		t.Errorf("expected 403 COURSE_NOT_PUBLISHED on draft course, got %d: %s", recDraft.Code, recDraft.Body.String())
+	}
+
+	// 6. Revoked entitlement is explicitly denied.
+	c.Status = "archived"
+	q.courses[courseID.String()] = c
+	ent := q.entitlements[buyerA.String()+":"+courseID.String()]
+	ent.Status = "revoked"
+	q.entitlements[buyerA.String()+":"+courseID.String()] = ent
+	if recRevoked := doReq("clinic-a.example.com", "/account/courses/"+courseID.String(), tokenA); recRevoked.Code != http.StatusForbidden ||
+		!bytes.Contains(recRevoked.Body.Bytes(), []byte("ENTITLEMENT_REVOKED")) {
+		t.Errorf("expected 403 ENTITLEMENT_REVOKED on revoked entitlement, got %d: %s", recRevoked.Code, recRevoked.Body.String())
+	}
+}

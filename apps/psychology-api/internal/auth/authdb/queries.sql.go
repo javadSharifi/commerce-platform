@@ -252,3 +252,12 @@ func (q *Queries) ListMembershipsByUserID(ctx context.Context, userID pgtype.UUI
 	}
 	return items, nil
 }
+
+const setPanelMembershipDiscoverySession = `-- name: SetPanelMembershipDiscoverySession :exec
+SELECT set_config('app.panel_session_id', $1::text, true)
+`
+
+func (q *Queries) SetPanelMembershipDiscoverySession(ctx context.Context, sessionID string) error {
+	_, err := q.db.Exec(ctx, setPanelMembershipDiscoverySession, sessionID)
+	return err
+}

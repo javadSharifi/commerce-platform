@@ -3,7 +3,8 @@ package domain
 import (
 	"context"
 	"errors"
-	"net"
+	"regexp"
+	"strconv"
 	"strings"
 
 	"psychology/api/internal/domain/domaindb"
@@ -30,23 +31,21 @@ func NewResolver(q DomainQuerier) *Resolver {
 	return &Resolver{queries: q}
 }
 
-// CleanHost normalizes raw host by stripping port numbers, trimming whitespace and lowercasing.
+var hostAuthority = regexp.MustCompile(`^([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*)\.?(?::([0-9]{1,5}))?$`)
+
+// CleanHost produces a DNS lookup key from the request authority, keeping aliases distinct.
 func CleanHost(rawHost string) (string, error) {
-	h := strings.TrimSpace(rawHost)
-	if h == "" {
+	parts := hostAuthority.FindStringSubmatch(strings.ToLower(rawHost))
+	if parts == nil || len(parts[1]) > 253 {
 		return "", ErrInvalidHost
 	}
-
-	if host, _, err := net.SplitHostPort(h); err == nil {
-		h = host
+	if parts[2] != "" {
+		port, err := strconv.ParseUint(parts[2], 10, 16)
+		if err != nil || port == 0 {
+			return "", ErrInvalidHost
+		}
 	}
-
-	h = strings.ToLower(strings.Trim(h, "."))
-	if h == "" {
-		return "", ErrInvalidHost
-	}
-
-	return h, nil
+	return parts[1], nil
 }
 
 // Resolve resolves a host to its corresponding verified tenantID.

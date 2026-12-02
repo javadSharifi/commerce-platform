@@ -14,7 +14,6 @@ import (
 	"psychology/api/internal/auth"
 	"psychology/api/internal/auth/authdb"
 	"psychology/api/internal/blog"
-	"psychology/api/internal/blog/blogdb"
 	"psychology/api/internal/booking"
 	"psychology/api/internal/booking/bookingdb"
 	"psychology/api/internal/courses"
@@ -22,49 +21,24 @@ import (
 	"psychology/api/internal/domain"
 	"psychology/api/internal/domain/domaindb"
 	"psychology/api/internal/media"
-	"psychology/api/internal/media/mediadb"
 	"psychology/api/internal/payments"
 	"psychology/api/internal/payments/paymentsdb"
 	"psychology/api/internal/platform/cache"
 	"psychology/api/internal/platform/db"
+	"psychology/api/internal/platform/jobs"
+	"psychology/api/internal/platform/migrate"
 	"psychology/api/internal/platform/retention"
 	"psychology/api/internal/reports"
-	"psychology/api/internal/reports/reportsdb"
 	"psychology/api/internal/settings"
+	"psychology/api/internal/settings/settingsdb"
 	"psychology/api/internal/workshops"
 	"psychology/api/internal/workshops/workshopsdb"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
-
-type mediaAssetValidatorAdapter struct {
-	store *mediadb.Queries
-}
-
-func (a *mediaAssetValidatorAdapter) GetMediaAsset(ctx context.Context, tenantID, mediaAssetID uuid.UUID) (*courses.MediaAssetInfo, error) {
-	asset, err := a.store.GetMediaAssetByID(ctx, mediadb.GetMediaAssetByIDParams{
-		TenantID: pgtype.UUID{Bytes: tenantID, Valid: true},
-		ID:       pgtype.UUID{Bytes: mediaAssetID, Valid: true},
-	})
-	if err != nil {
-		return nil, err
-	}
-	var tid, id uuid.UUID
-	copy(tid[:], asset.TenantID.Bytes[:])
-	copy(id[:], asset.ID.Bytes[:])
-	return &courses.MediaAssetInfo{
-		ID:               id,
-		TenantID:         tid,
-		AccessClass:      asset.AccessClass,
-		ValidationStatus: asset.ValidationStatus,
-		MimeType:         asset.MimeType,
-		SizeBytes:        asset.SizeBytes,
-	}, nil
-}
 
 func setupRouter(
 	authHandler *auth.Handler,
@@ -142,8 +116,21 @@ func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	slog.SetDefault(logger)
 
+	if len(os.Args) > 1 && os.Args[1] == "migrate" {
+		os.Exit(runMigrateCommand(os.Args[2:], logger))
+	}
+	if len(os.Args) > 1 && os.Args[1] == "jobs" {
+		os.Exit(runJobsCommand(os.Args[2:], logger))
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	cfg, err := loadServerConfig(os.Getenv)
+	if err != nil {
+		logger.Error("invalid server configuration", "reason", err)
+		os.Exit(1)
+	}
 
 	port := os.Getenv("PORT")
 	if port == "" {
@@ -161,14 +148,14 @@ func main() {
 		blogHandler      *blog.Handler
 		mediaHandler     *media.Handler
 		pool             *pgxpool.Pool
+		workerPool       *pgxpool.Pool
+		jobSupervisor    *jobs.Supervisor
 	)
 
-	dbURL := os.Getenv("DATABASE_URL")
-	if dbURL != "" {
-		var err error
-		pool, err = pgxpool.New(ctx, dbURL)
+	if cfg.database != nil {
+		pool, err = pgxpool.NewWithConfig(ctx, cfg.database)
 		if err != nil {
-			logger.Error("failed to connect to database", "error", err)
+			logger.Error("failed to initialize application database pool")
 			os.Exit(1)
 		}
 		defer pool.Close()
@@ -180,77 +167,100 @@ func main() {
 
 		settingsService := settings.NewServiceWithStore(store)
 		settingsHandler = settings.NewHandler(settingsService, domainResolver, authService)
+		if cfg.appearanceOwner != uuid.Nil {
+			settingsHandler.SetAppearanceOwnerUserID(cfg.appearanceOwner)
+		}
 
 		workshopsStore := workshopsdb.New(pool)
 		workshopsService := workshops.NewService(workshopsStore).WithCatalogStore(store)
+		if cfg.paymentMode == "disabled" {
+			workshopsService.DisablePaidRegistration()
+		}
 		workshopsHandler = workshops.NewHandler(workshopsService, domainResolver, authService)
 
-		var paymentProvider payments.PaymentProvider = payments.NewMockPaymentProvider()
-		if merchantID := os.Getenv("ZARINPAL_MERCHANT_ID"); merchantID != "" {
-			paymentProvider = payments.NewZarinPalProvider(merchantID, os.Getenv("ZARINPAL_SANDBOX") == "true", http.DefaultClient)
+		paymentProvider, merchantResolver, err := buildPaymentRuntime(cfg)
+		if err != nil {
+			logger.Error("failed to initialize tenant merchants")
+			os.Exit(1)
 		}
 
 		paymentsStore := paymentsdb.New(pool)
 		coursesStore := coursesdb.New(pool)
-		paymentsService := payments.NewService(paymentsStore, paymentProvider, workshopsStore, coursesStore)
+		paymentsService := payments.NewService(paymentsStore, paymentProvider, workshopsStore, coursesStore).
+			WithCheckoutStore(store).
+			WithMerchantResolver(merchantResolver)
 		paymentsHandler = payments.NewHandler(paymentsService, domainResolver, authService)
-		workshopsHandler.SetPaymentService(paymentsService)
+		if paymentsService.HasPaymentSupport() {
+			workshopsHandler.SetPaymentService(paymentsService)
+			workshopsService.SetPaidTenantCheck(paymentsService.HasMerchant)
+		}
 
-		blogStore := blogdb.New(pool)
-		blogService := blog.NewService(blogStore).WithStore(store)
+		blogService := blog.NewServiceWithStore(store)
 		blogHandler = blog.NewHandler(blogService, domainResolver, authService)
 
-		var storageProvider media.StorageProvider = media.NewMockStorageProvider()
-		if s3Endpoint := os.Getenv("S3_ENDPOINT"); s3Endpoint != "" {
-			storageProvider = media.NewS3StorageProvider(media.S3Config{
-				Endpoint:        s3Endpoint,
-				Region:          os.Getenv("S3_REGION"),
-				Bucket:          os.Getenv("S3_BUCKET"),
-				AccessKeyID:     os.Getenv("S3_ACCESS_KEY"),
-				SecretAccessKey: os.Getenv("S3_SECRET_KEY"),
-			})
-		}
-		mediaStore := mediadb.New(pool)
-		mediaService := media.NewService(mediaStore, storageProvider).WithPublicReadStore(store)
+		storageProvider := buildStorageProvider(cfg)
+		mediaService := media.NewServiceWithStore(store, storageProvider)
 		mediaHandler = media.NewHandler(mediaService, domainResolver, authService)
 
 		bookingStore := bookingdb.New(pool)
-		bookingService := booking.NewService(bookingStore)
+		bookingService := booking.NewService(bookingStore).WithAppointmentStore(store)
 		bookingHandler = booking.NewHandler(bookingService, domainResolver, authService).WithPublicStore(store)
 
-		otpSender := courses.NewMockOTPSender()
-		buyerSvc := courses.NewBuyerService(coursesStore, otpSender, mediaService)
-		mediaValidator := &mediaAssetValidatorAdapter{store: mediaStore}
-		adminSvc := courses.NewAdminCourseService(coursesStore, mediaValidator).WithCatalogStore(store)
-		coursesHandler = courses.NewHandler(buyerSvc, adminSvc, domainResolver, authService, paymentsService)
+		var otpSender courses.OTPSender
+		if cfg.otpMode == "mock" {
+			otpSender = courses.NewMockOTPSender()
+		}
+		var signer courses.MediaStreamSigner
+		if storageProvider != nil {
+			signer = mediaService
+		}
+		buyerSvc := courses.NewBuyerServiceWithStore(store, otpSender, signer)
+		adminSvc := courses.NewAdminCourseServiceWithStore(store)
+		coursesHandler = courses.NewHandler(buyerSvc, adminSvc, domainResolver, authService)
+		if paymentProvider != nil && otpSender != nil {
+			coursesHandler.SetPaymentService(paymentsService)
+		}
 
-		reportsStore := reportsdb.New(pool)
-		reportsService := reports.NewService(reportsStore)
+		reportsService := reports.NewServiceWithStore(store)
 		reportsHandler = reports.NewHandler(reportsService, domainResolver, authService)
 
-		// Start background Outbox cache invalidation worker (AP-11 / PSY-5.3 / PSY-5.14)
-		var workerDB cache.OutboxDBTX = pool
-		if workerURL := os.Getenv("WORKER_DATABASE_URL"); workerURL != "" {
-			if wPool, err := pgxpool.New(ctx, workerURL); err == nil {
-				workerDB = wPool
-				defer wPool.Close()
-			} else {
-				logger.Warn("failed to connect to worker database, falling back to app pool", "error", err)
+		if cfg.outboxMode != "disabled" {
+			workerPool, err = pgxpool.NewWithConfig(ctx, cfg.worker)
+			if err != nil {
+				logger.Error("failed to initialize outbox database pool")
+				os.Exit(1)
 			}
+			defer workerPool.Close()
+			var purger cache.CDNPurger
+			if cfg.outboxMode == "mock" {
+				purger = cache.NewProxyPurger(cache.NewEdgeCacheProxy(time.Minute))
+			} else {
+				purger = cache.NewArvanCloudPurger(cfg.outboxKey, nil)
+			}
+			outboxWorker := cache.NewOutboxWorker(workerPool, purger, cache.WithLogger(logger))
+			go outboxWorker.Run(ctx, 3*time.Second)
 		}
-		outboxPurger := cache.NewArvanCloudPurger(os.Getenv("ARVANCLOUD_API_KEY"), nil)
-		outboxWorker := cache.NewOutboxWorker(workerDB, outboxPurger)
-		go func() {
-			logger.Info("starting background outbox cache invalidation worker")
-			outboxWorker.Run(ctx, 3*time.Second)
-		}()
 
-		// Start background Data Retention cleaner (90-day anonymization & OTP/session cleanup)
-		retentionCleaner := retention.NewCleaner(pool)
+		// Start background Data Retention cleaner (90-day anonymization, legacy note scrub & OTP/session cleanup)
+		retentionCleaner := retention.NewCleanerWithStore(store, pool, retention.WithLogger(logger))
 		go func() {
 			logger.Info("starting background data retention cleaner")
 			retentionCleaner.RunPeriodic(ctx, 1*time.Hour, retention.DefaultRetentionDays)
 		}()
+
+		jobSupervisor = buildJobSupervisor(
+			pool,
+			cfg,
+			bookingService,
+			workshopsService,
+			paymentsService,
+			mediaService,
+			storageProvider != nil,
+			logger,
+		)
+		if !cfg.jobsDisabled {
+			jobSupervisor.Start(ctx)
+		}
 	}
 
 	router := setupRouter(
@@ -267,11 +277,27 @@ func main() {
 
 	srv := &http.Server{
 		Addr:              net.JoinHostPort(os.Getenv("HOST"), port),
-		Handler:           router,
+		Handler:           runtimeHandler(router, cfg, pool, workerPool),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      30 * time.Second,
 		IdleTimeout:       60 * time.Second,
+	}
+
+	expectedVersion := expectedMigrationVersion()
+	dbRole := "unconfigured"
+	if cfg.database != nil && cfg.database.ConnConfig.User != "" {
+		dbRole = cfg.database.ConnConfig.User
+	}
+	workerRole := "disabled"
+	if cfg.outboxMode != "disabled" && cfg.worker != nil && cfg.worker.ConnConfig.User != "" {
+		workerRole = cfg.worker.ConnConfig.User
+	}
+	schemaStatus, schemaVersion := "unconfigured", "unmigrated"
+	if pool != nil {
+		probeCtx, probeCancel := context.WithTimeout(ctx, 2*time.Second)
+		schemaStatus, schemaVersion = checkDatabaseAndMigrations(probeCtx, pool, settingsdb.New(pool).CheckRuntimeSchema, expectedVersion)
+		probeCancel()
 	}
 
 	listener, err := net.Listen("tcp", srv.Addr)
@@ -281,7 +307,15 @@ func main() {
 	}
 	serverErr := make(chan error, 1)
 	go func() {
-		logger.Info("starting psychology API server with unified /v1 routing and standard timeouts", "port", port, "address", listener.Addr().String())
+		logger.Info("starting psychology API server with unified /v1 routing and standard timeouts",
+			"port", port,
+			"address", listener.Addr().String(),
+			"database_role", dbRole,
+			"worker_role", workerRole,
+			"database_status", schemaStatus,
+			"schema_version", schemaVersion,
+			"expected_schema_version", migrate.FormatVersion(expectedVersion),
+		)
 		if err := srv.Serve(listener); err != nil && err != http.ErrServerClosed {
 			serverErr <- err
 		}
@@ -298,6 +332,12 @@ func main() {
 		if err := srv.Shutdown(shutdownCtx); err != nil {
 			logger.Error("server forced to shutdown", "error", err)
 			os.Exit(1)
+		}
+		if jobSupervisor != nil {
+			if err := jobSupervisor.Wait(shutdownCtx); err != nil {
+				logger.Error("background job supervisor forced to stop", "error", err)
+				os.Exit(1)
+			}
 		}
 		logger.Info("psychology API server shutdown cleanly")
 	}

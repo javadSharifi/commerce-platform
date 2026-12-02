@@ -1,0 +1,35 @@
+---
+import ContentCard from '../shared/ContentCard.astro';
+import { safeInternalHref, type WorkshopCardVM } from '../view-models.js';
+
+interface Props extends WorkshopCardVM {}
+
+const { id, href, ctaLabel, title, instructorName, priceLabel, dateLabel, capacityLabel, coverUrl, registrationOpen } = Astro.props;
+const targetHref = safeInternalHref(href ?? (id ? `/workshops/${id}` : undefined), '/workshops');
+---
+
+<ContentCard
+  title={title}
+  href={targetHref}
+  coverUrl={coverUrl}
+  cardClass="card fc-surface-card rounded-2xl border overflow-hidden shadow-xs hover:shadow-md transition-all duration-200 flex flex-col h-full"
+  bodyClass="card-body p-5 flex flex-col flex-1 justify-between"
+  footerClass="pt-4 border-t border-base-200 flex items-center justify-between gap-2 mt-auto"
+>
+  <div slot="meta" class="flex items-center justify-between gap-2 mb-2.5">
+    <span class="badge badge-sm fc-badge-tint border-0 text-xs font-semibold">{dateLabel}</span>
+    <span class="text-xs fc-muted">{capacityLabel}</span>
+  </div>
+
+  <p slot="body" class="text-xs fc-muted mt-1">مدرس: {instructorName}</p>
+
+  <Fragment slot="footer">
+    <span class="font-bold text-primary text-sm sm:text-base">{priceLabel}</span>
+    <a
+      href={targetHref}
+      class="inline-flex items-center gap-1 rounded-full bg-secondary/10 px-3.5 py-1.5 text-xs font-bold text-secondary hover:bg-secondary hover:text-secondary-content transition-colors"
+    >
+      <span>{ctaLabel || (registrationOpen === false ? 'مشاهده کارگاه' : 'ثبت‌نام')}</span>
+    </a>
+  </Fragment>
+</ContentCard>

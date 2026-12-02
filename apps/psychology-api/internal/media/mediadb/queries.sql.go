@@ -11,6 +11,253 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const acquireMediaQuotaLock = `-- name: AcquireMediaQuotaLock :exec
+SELECT pg_advisory_xact_lock(hashtext('media_quota:' || ($1::uuid)::text)::bigint)
+`
+
+func (q *Queries) AcquireMediaQuotaLock(ctx context.Context, dollar_1 pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, acquireMediaQuotaLock, dollar_1)
+	return err
+}
+
+const claimMediaUploadForFinalization = `-- name: ClaimMediaUploadForFinalization :one
+UPDATE media_uploads
+SET status = 'finalizing',
+    claim_token = $1::uuid,
+    claim_expires_at = now() + make_interval(secs => $2::double precision),
+    final_asset_id = COALESCE(final_asset_id, $3::uuid),
+    final_storage_key = COALESCE(final_storage_key, $4::text),
+    updated_at = now()
+WHERE tenant_id = $5::uuid
+  AND id = $6::uuid
+  AND (
+      status = 'reserved'
+      OR (status = 'finalizing' AND (claim_expires_at IS NULL OR claim_expires_at <= now()))
+  )
+  AND expires_at > now()
+RETURNING id, tenant_id, staging_key, original_name, access_class, expected_mime_type, expected_size_bytes, expires_at, status, initiated_by, created_at, final_asset_id, final_storage_key, claim_token, claim_expires_at, staging_cleaned_at, failure_code, failure_message, updated_at
+`
+
+type ClaimMediaUploadForFinalizationParams struct {
+	ClaimToken         pgtype.UUID
+	ClaimTtlSeconds    float64
+	FallbackAssetID    pgtype.UUID
+	FallbackStorageKey string
+	TenantID           pgtype.UUID
+	ID                 pgtype.UUID
+}
+
+func (q *Queries) ClaimMediaUploadForFinalization(ctx context.Context, arg ClaimMediaUploadForFinalizationParams) (MediaUpload, error) {
+	row := q.db.QueryRow(ctx, claimMediaUploadForFinalization,
+		arg.ClaimToken,
+		arg.ClaimTtlSeconds,
+		arg.FallbackAssetID,
+		arg.FallbackStorageKey,
+		arg.TenantID,
+		arg.ID,
+	)
+	var i MediaUpload
+	err := row.Scan(
+		&i.ID,
+		&i.TenantID,
+		&i.StagingKey,
+		&i.OriginalName,
+		&i.AccessClass,
+		&i.ExpectedMimeType,
+		&i.ExpectedSizeBytes,
+		&i.ExpiresAt,
+		&i.Status,
+		&i.InitiatedBy,
+		&i.CreatedAt,
+		&i.FinalAssetID,
+		&i.FinalStorageKey,
+		&i.ClaimToken,
+		&i.ClaimExpiresAt,
+		&i.StagingCleanedAt,
+		&i.FailureCode,
+		&i.FailureMessage,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
+const claimMediaUploadsForCleanup = `-- name: ClaimMediaUploadsForCleanup :many
+WITH candidates AS (
+    SELECT mu.id
+    FROM media_uploads mu
+    WHERE mu.staging_cleaned_at IS NULL
+      AND (
+          (mu.status = 'reserved' AND mu.expires_at < $1)
+          OR (mu.status = 'finalizing' AND mu.expires_at < $1 AND (mu.claim_expires_at IS NULL OR mu.claim_expires_at <= $1))
+          OR mu.status IN ('completed', 'failed', 'expired')
+      )
+      AND (mu.claim_token IS NULL OR mu.claim_expires_at IS NULL OR mu.claim_expires_at <= $1)
+    ORDER BY mu.created_at ASC
+    LIMIT $2
+    FOR UPDATE SKIP LOCKED
+)
+UPDATE media_uploads u
+SET claim_token = $3,
+    claim_expires_at = $4,
+    updated_at = now()
+FROM candidates c
+WHERE u.id = c.id
+RETURNING u.id, u.tenant_id, u.staging_key, u.original_name, u.access_class, u.expected_mime_type, u.expected_size_bytes, u.expires_at, u.status, u.initiated_by, u.created_at, u.final_asset_id, u.final_storage_key, u.claim_token, u.claim_expires_at, u.staging_cleaned_at, u.failure_code, u.failure_message, u.updated_at
+`
+
+type ClaimMediaUploadsForCleanupParams struct {
+	ExpiresAt      pgtype.Timestamptz
+	Limit          int32
+	ClaimToken     pgtype.UUID
+	ClaimExpiresAt pgtype.Timestamptz
+}
+
+func (q *Queries) ClaimMediaUploadsForCleanup(ctx context.Context, arg ClaimMediaUploadsForCleanupParams) ([]MediaUpload, error) {
+	rows, err := q.db.Query(ctx, claimMediaUploadsForCleanup,
+		arg.ExpiresAt,
+		arg.Limit,
+		arg.ClaimToken,
+		arg.ClaimExpiresAt,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []MediaUpload
+	for rows.Next() {
+		var i MediaUpload
+		if err := rows.Scan(
+			&i.ID,
+			&i.TenantID,
+			&i.StagingKey,
+			&i.OriginalName,
+			&i.AccessClass,
+			&i.ExpectedMimeType,
+			&i.ExpectedSizeBytes,
+			&i.ExpiresAt,
+			&i.Status,
+			&i.InitiatedBy,
+			&i.CreatedAt,
+			&i.FinalAssetID,
+			&i.FinalStorageKey,
+			&i.ClaimToken,
+			&i.ClaimExpiresAt,
+			&i.StagingCleanedAt,
+			&i.FailureCode,
+			&i.FailureMessage,
+			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const claimMediaUploadsForCleanupByTenant = `-- name: ClaimMediaUploadsForCleanupByTenant :many
+WITH candidates AS (
+    SELECT mu.id
+    FROM media_uploads mu
+    WHERE mu.tenant_id = $1
+      AND mu.staging_cleaned_at IS NULL
+      AND (
+          (mu.status = 'reserved' AND mu.expires_at < now())
+          OR (mu.status = 'finalizing' AND mu.expires_at < now() AND (mu.claim_expires_at IS NULL OR mu.claim_expires_at <= now()))
+          OR mu.status IN ('completed', 'failed', 'expired')
+      )
+      AND (mu.claim_token IS NULL OR mu.claim_expires_at IS NULL OR mu.claim_expires_at <= now())
+    ORDER BY mu.created_at ASC
+    LIMIT $2
+    FOR UPDATE SKIP LOCKED
+)
+UPDATE media_uploads u
+SET claim_token = $3,
+    claim_expires_at = now() + make_interval(secs => $4::double precision),
+    updated_at = now()
+FROM candidates c
+WHERE u.tenant_id = $1 AND u.id = c.id
+RETURNING u.id, u.tenant_id, u.staging_key, u.original_name, u.access_class, u.expected_mime_type, u.expected_size_bytes, u.expires_at, u.status, u.initiated_by, u.created_at, u.final_asset_id, u.final_storage_key, u.claim_token, u.claim_expires_at, u.staging_cleaned_at, u.failure_code, u.failure_message, u.updated_at
+`
+
+type ClaimMediaUploadsForCleanupByTenantParams struct {
+	TenantID   pgtype.UUID
+	Limit      int32
+	ClaimToken pgtype.UUID
+	Column4    float64
+}
+
+func (q *Queries) ClaimMediaUploadsForCleanupByTenant(ctx context.Context, arg ClaimMediaUploadsForCleanupByTenantParams) ([]MediaUpload, error) {
+	rows, err := q.db.Query(ctx, claimMediaUploadsForCleanupByTenant,
+		arg.TenantID,
+		arg.Limit,
+		arg.ClaimToken,
+		arg.Column4,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []MediaUpload
+	for rows.Next() {
+		var i MediaUpload
+		if err := rows.Scan(
+			&i.ID,
+			&i.TenantID,
+			&i.StagingKey,
+			&i.OriginalName,
+			&i.AccessClass,
+			&i.ExpectedMimeType,
+			&i.ExpectedSizeBytes,
+			&i.ExpiresAt,
+			&i.Status,
+			&i.InitiatedBy,
+			&i.CreatedAt,
+			&i.FinalAssetID,
+			&i.FinalStorageKey,
+			&i.ClaimToken,
+			&i.ClaimExpiresAt,
+			&i.StagingCleanedAt,
+			&i.FailureCode,
+			&i.FailureMessage,
+			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const completeMediaUploadCleanup = `-- name: CompleteMediaUploadCleanup :execrows
+UPDATE media_uploads
+SET status = CASE WHEN status IN ('reserved', 'finalizing') THEN 'expired' ELSE status END,
+    staging_cleaned_at = now(),
+    claim_token = NULL,
+    claim_expires_at = NULL,
+    updated_at = now()
+WHERE tenant_id = $1 AND id = $2 AND claim_token = $3 AND staging_cleaned_at IS NULL
+`
+
+type CompleteMediaUploadCleanupParams struct {
+	TenantID   pgtype.UUID
+	ID         pgtype.UUID
+	ClaimToken pgtype.UUID
+}
+
+func (q *Queries) CompleteMediaUploadCleanup(ctx context.Context, arg CompleteMediaUploadCleanupParams) (int64, error) {
+	result, err := q.db.Exec(ctx, completeMediaUploadCleanup, arg.TenantID, arg.ID, arg.ClaimToken)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const createMediaAsset = `-- name: CreateMediaAsset :one
 INSERT INTO media_assets (
     tenant_id,
@@ -70,6 +317,68 @@ func (q *Queries) CreateMediaAsset(ctx context.Context, arg CreateMediaAssetPara
 	return i, err
 }
 
+const createMediaAssetWithID = `-- name: CreateMediaAssetWithID :one
+INSERT INTO media_assets (
+    id,
+    tenant_id,
+    storage_key,
+    original_name,
+    mime_type,
+    size_bytes,
+    access_class,
+    validation_status,
+    uploaded_by,
+    verified_at
+) VALUES (
+    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10
+)
+RETURNING id, tenant_id, storage_key, original_name, mime_type, size_bytes, access_class, validation_status, uploaded_by, verified_at, created_at, updated_at
+`
+
+type CreateMediaAssetWithIDParams struct {
+	ID               pgtype.UUID
+	TenantID         pgtype.UUID
+	StorageKey       string
+	OriginalName     string
+	MimeType         string
+	SizeBytes        int64
+	AccessClass      string
+	ValidationStatus string
+	UploadedBy       pgtype.UUID
+	VerifiedAt       pgtype.Timestamptz
+}
+
+func (q *Queries) CreateMediaAssetWithID(ctx context.Context, arg CreateMediaAssetWithIDParams) (MediaAsset, error) {
+	row := q.db.QueryRow(ctx, createMediaAssetWithID,
+		arg.ID,
+		arg.TenantID,
+		arg.StorageKey,
+		arg.OriginalName,
+		arg.MimeType,
+		arg.SizeBytes,
+		arg.AccessClass,
+		arg.ValidationStatus,
+		arg.UploadedBy,
+		arg.VerifiedAt,
+	)
+	var i MediaAsset
+	err := row.Scan(
+		&i.ID,
+		&i.TenantID,
+		&i.StorageKey,
+		&i.OriginalName,
+		&i.MimeType,
+		&i.SizeBytes,
+		&i.AccessClass,
+		&i.ValidationStatus,
+		&i.UploadedBy,
+		&i.VerifiedAt,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
 const createMediaUpload = `-- name: CreateMediaUpload :one
 
 INSERT INTO media_uploads (
@@ -82,11 +391,13 @@ INSERT INTO media_uploads (
     expected_size_bytes,
     expires_at,
     status,
-    initiated_by
+    initiated_by,
+    final_asset_id,
+    final_storage_key
 ) VALUES (
-    $1, $2, $3, $4, $5, $6, $7, $8, 'reserved', $9
+    $1, $2, $3, $4, $5, $6, $7, $8, 'reserved', $9, $10, $11
 )
-RETURNING id, tenant_id, staging_key, original_name, access_class, expected_mime_type, expected_size_bytes, expires_at, status, initiated_by, created_at
+RETURNING id, tenant_id, staging_key, original_name, access_class, expected_mime_type, expected_size_bytes, expires_at, status, initiated_by, created_at, final_asset_id, final_storage_key, claim_token, claim_expires_at, staging_cleaned_at, failure_code, failure_message, updated_at
 `
 
 type CreateMediaUploadParams struct {
@@ -99,6 +410,8 @@ type CreateMediaUploadParams struct {
 	ExpectedSizeBytes int64
 	ExpiresAt         pgtype.Timestamptz
 	InitiatedBy       pgtype.UUID
+	FinalAssetID      pgtype.UUID
+	FinalStorageKey   pgtype.Text
 }
 
 // apps/psychology-api/internal/media/queries.sql
@@ -113,6 +426,8 @@ func (q *Queries) CreateMediaUpload(ctx context.Context, arg CreateMediaUploadPa
 		arg.ExpectedSizeBytes,
 		arg.ExpiresAt,
 		arg.InitiatedBy,
+		arg.FinalAssetID,
+		arg.FinalStorageKey,
 	)
 	var i MediaUpload
 	err := row.Scan(
@@ -127,6 +442,14 @@ func (q *Queries) CreateMediaUpload(ctx context.Context, arg CreateMediaUploadPa
 		&i.Status,
 		&i.InitiatedBy,
 		&i.CreatedAt,
+		&i.FinalAssetID,
+		&i.FinalStorageKey,
+		&i.ClaimToken,
+		&i.ClaimExpiresAt,
+		&i.StagingCleanedAt,
+		&i.FailureCode,
+		&i.FailureMessage,
+		&i.UpdatedAt,
 	)
 	return i, err
 }
@@ -192,7 +515,7 @@ func (q *Queries) GetMediaAssetByStorageKey(ctx context.Context, arg GetMediaAss
 }
 
 const getMediaUploadByID = `-- name: GetMediaUploadByID :one
-SELECT id, tenant_id, staging_key, original_name, access_class, expected_mime_type, expected_size_bytes, expires_at, status, initiated_by, created_at FROM media_uploads
+SELECT id, tenant_id, staging_key, original_name, access_class, expected_mime_type, expected_size_bytes, expires_at, status, initiated_by, created_at, final_asset_id, final_storage_key, claim_token, claim_expires_at, staging_cleaned_at, failure_code, failure_message, updated_at FROM media_uploads
 WHERE tenant_id = $1 AND id = $2
 `
 
@@ -216,12 +539,20 @@ func (q *Queries) GetMediaUploadByID(ctx context.Context, arg GetMediaUploadByID
 		&i.Status,
 		&i.InitiatedBy,
 		&i.CreatedAt,
+		&i.FinalAssetID,
+		&i.FinalStorageKey,
+		&i.ClaimToken,
+		&i.ClaimExpiresAt,
+		&i.StagingCleanedAt,
+		&i.FailureCode,
+		&i.FailureMessage,
+		&i.UpdatedAt,
 	)
 	return i, err
 }
 
 const getMediaUploadByStagingKey = `-- name: GetMediaUploadByStagingKey :one
-SELECT id, tenant_id, staging_key, original_name, access_class, expected_mime_type, expected_size_bytes, expires_at, status, initiated_by, created_at FROM media_uploads
+SELECT id, tenant_id, staging_key, original_name, access_class, expected_mime_type, expected_size_bytes, expires_at, status, initiated_by, created_at, final_asset_id, final_storage_key, claim_token, claim_expires_at, staging_cleaned_at, failure_code, failure_message, updated_at FROM media_uploads
 WHERE tenant_id = $1 AND staging_key = $2
 `
 
@@ -245,6 +576,100 @@ func (q *Queries) GetMediaUploadByStagingKey(ctx context.Context, arg GetMediaUp
 		&i.Status,
 		&i.InitiatedBy,
 		&i.CreatedAt,
+		&i.FinalAssetID,
+		&i.FinalStorageKey,
+		&i.ClaimToken,
+		&i.ClaimExpiresAt,
+		&i.StagingCleanedAt,
+		&i.FailureCode,
+		&i.FailureMessage,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
+const getMediaUploadForFinalization = `-- name: GetMediaUploadForFinalization :one
+SELECT
+    id,
+    tenant_id,
+    staging_key,
+    original_name,
+    access_class,
+    expected_mime_type,
+    expected_size_bytes,
+    expires_at,
+    status,
+    initiated_by,
+    created_at,
+    final_asset_id,
+    final_storage_key,
+    claim_token,
+    claim_expires_at,
+    staging_cleaned_at,
+    failure_code,
+    failure_message,
+    updated_at,
+    (expires_at <= now())::boolean AS is_expired,
+    (claim_expires_at IS NOT NULL AND claim_expires_at > now())::boolean AS is_claim_active
+FROM media_uploads
+WHERE tenant_id = $1 AND id = $2
+FOR UPDATE
+`
+
+type GetMediaUploadForFinalizationParams struct {
+	TenantID pgtype.UUID
+	ID       pgtype.UUID
+}
+
+type GetMediaUploadForFinalizationRow struct {
+	ID                pgtype.UUID
+	TenantID          pgtype.UUID
+	StagingKey        string
+	OriginalName      string
+	AccessClass       string
+	ExpectedMimeType  string
+	ExpectedSizeBytes int64
+	ExpiresAt         pgtype.Timestamptz
+	Status            string
+	InitiatedBy       pgtype.UUID
+	CreatedAt         pgtype.Timestamptz
+	FinalAssetID      pgtype.UUID
+	FinalStorageKey   pgtype.Text
+	ClaimToken        pgtype.UUID
+	ClaimExpiresAt    pgtype.Timestamptz
+	StagingCleanedAt  pgtype.Timestamptz
+	FailureCode       pgtype.Text
+	FailureMessage    pgtype.Text
+	UpdatedAt         pgtype.Timestamptz
+	IsExpired         bool
+	IsClaimActive     bool
+}
+
+func (q *Queries) GetMediaUploadForFinalization(ctx context.Context, arg GetMediaUploadForFinalizationParams) (GetMediaUploadForFinalizationRow, error) {
+	row := q.db.QueryRow(ctx, getMediaUploadForFinalization, arg.TenantID, arg.ID)
+	var i GetMediaUploadForFinalizationRow
+	err := row.Scan(
+		&i.ID,
+		&i.TenantID,
+		&i.StagingKey,
+		&i.OriginalName,
+		&i.AccessClass,
+		&i.ExpectedMimeType,
+		&i.ExpectedSizeBytes,
+		&i.ExpiresAt,
+		&i.Status,
+		&i.InitiatedBy,
+		&i.CreatedAt,
+		&i.FinalAssetID,
+		&i.FinalStorageKey,
+		&i.ClaimToken,
+		&i.ClaimExpiresAt,
+		&i.StagingCleanedAt,
+		&i.FailureCode,
+		&i.FailureMessage,
+		&i.UpdatedAt,
+		&i.IsExpired,
+		&i.IsClaimActive,
 	)
 	return i, err
 }
@@ -252,7 +677,10 @@ func (q *Queries) GetMediaUploadByStagingKey(ctx context.Context, arg GetMediaUp
 const getTotalMediaUsageBytes = `-- name: GetTotalMediaUsageBytes :one
 SELECT 
     (COALESCE((SELECT SUM(ma.size_bytes) FROM media_assets ma WHERE ma.tenant_id = $1 AND ma.validation_status = 'verified'), 0) +
-     COALESCE((SELECT SUM(mu.expected_size_bytes) FROM media_uploads mu WHERE mu.tenant_id = $1 AND mu.status = 'reserved' AND mu.expires_at > $2), 0))::bigint AS total_used_bytes
+     COALESCE((SELECT SUM(mu.expected_size_bytes) FROM media_uploads mu WHERE mu.tenant_id = $1 AND (
+         (mu.status = 'reserved' AND mu.expires_at > $2)
+         OR (mu.status = 'finalizing' AND (mu.expires_at > $2 OR mu.claim_expires_at > $2))
+     )), 0))::bigint AS total_used_bytes
 `
 
 type GetTotalMediaUsageBytesParams struct {
@@ -262,6 +690,22 @@ type GetTotalMediaUsageBytesParams struct {
 
 func (q *Queries) GetTotalMediaUsageBytes(ctx context.Context, arg GetTotalMediaUsageBytesParams) (int64, error) {
 	row := q.db.QueryRow(ctx, getTotalMediaUsageBytes, arg.TenantID, arg.ExpiresAt)
+	var total_used_bytes int64
+	err := row.Scan(&total_used_bytes)
+	return total_used_bytes, err
+}
+
+const getTotalMediaUsageBytesNow = `-- name: GetTotalMediaUsageBytesNow :one
+SELECT
+    (COALESCE((SELECT SUM(ma.size_bytes) FROM media_assets ma WHERE ma.tenant_id = $1 AND ma.validation_status = 'verified'), 0) +
+     COALESCE((SELECT SUM(mu.expected_size_bytes) FROM media_uploads mu WHERE mu.tenant_id = $1 AND (
+         (mu.status = 'reserved' AND mu.expires_at > now())
+         OR (mu.status = 'finalizing' AND (mu.expires_at > now() OR mu.claim_expires_at > now()))
+     )), 0))::bigint AS total_used_bytes
+`
+
+func (q *Queries) GetTotalMediaUsageBytesNow(ctx context.Context, tenantID pgtype.UUID) (int64, error) {
+	row := q.db.QueryRow(ctx, getTotalMediaUsageBytesNow, tenantID)
 	var total_used_bytes int64
 	err := row.Scan(&total_used_bytes)
 	return total_used_bytes, err
@@ -305,7 +749,7 @@ func (q *Queries) HasPublicMediaReference(ctx context.Context, arg HasPublicMedi
 }
 
 const listExpiredMediaUploads = `-- name: ListExpiredMediaUploads :many
-SELECT id, tenant_id, staging_key, original_name, access_class, expected_mime_type, expected_size_bytes, expires_at, status, initiated_by, created_at FROM media_uploads
+SELECT id, tenant_id, staging_key, original_name, access_class, expected_mime_type, expected_size_bytes, expires_at, status, initiated_by, created_at, final_asset_id, final_storage_key, claim_token, claim_expires_at, staging_cleaned_at, failure_code, failure_message, updated_at FROM media_uploads
 WHERE status = 'reserved' AND expires_at < $1
 ORDER BY expires_at ASC
 LIMIT $2
@@ -337,6 +781,67 @@ func (q *Queries) ListExpiredMediaUploads(ctx context.Context, arg ListExpiredMe
 			&i.Status,
 			&i.InitiatedBy,
 			&i.CreatedAt,
+			&i.FinalAssetID,
+			&i.FinalStorageKey,
+			&i.ClaimToken,
+			&i.ClaimExpiresAt,
+			&i.StagingCleanedAt,
+			&i.FailureCode,
+			&i.FailureMessage,
+			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listExpiredMediaUploadsByTenant = `-- name: ListExpiredMediaUploadsByTenant :many
+SELECT id, tenant_id, staging_key, original_name, access_class, expected_mime_type, expected_size_bytes, expires_at, status, initiated_by, created_at, final_asset_id, final_storage_key, claim_token, claim_expires_at, staging_cleaned_at, failure_code, failure_message, updated_at FROM media_uploads
+WHERE tenant_id = $1 AND status = 'reserved' AND expires_at < $2
+ORDER BY expires_at ASC
+LIMIT $3
+`
+
+type ListExpiredMediaUploadsByTenantParams struct {
+	TenantID  pgtype.UUID
+	ExpiresAt pgtype.Timestamptz
+	Limit     int32
+}
+
+func (q *Queries) ListExpiredMediaUploadsByTenant(ctx context.Context, arg ListExpiredMediaUploadsByTenantParams) ([]MediaUpload, error) {
+	rows, err := q.db.Query(ctx, listExpiredMediaUploadsByTenant, arg.TenantID, arg.ExpiresAt, arg.Limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []MediaUpload
+	for rows.Next() {
+		var i MediaUpload
+		if err := rows.Scan(
+			&i.ID,
+			&i.TenantID,
+			&i.StagingKey,
+			&i.OriginalName,
+			&i.AccessClass,
+			&i.ExpectedMimeType,
+			&i.ExpectedSizeBytes,
+			&i.ExpiresAt,
+			&i.Status,
+			&i.InitiatedBy,
+			&i.CreatedAt,
+			&i.FinalAssetID,
+			&i.FinalStorageKey,
+			&i.ClaimToken,
+			&i.ClaimExpiresAt,
+			&i.StagingCleanedAt,
+			&i.FailureCode,
+			&i.FailureMessage,
+			&i.UpdatedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -389,18 +894,22 @@ func (q *Queries) ListMediaAssetsByTenant(ctx context.Context, tenantID pgtype.U
 
 const markMediaUploadCompleted = `-- name: MarkMediaUploadCompleted :one
 UPDATE media_uploads
-SET status = 'completed'
-WHERE tenant_id = $1 AND id = $2 AND status = 'reserved'
-RETURNING id, tenant_id, staging_key, original_name, access_class, expected_mime_type, expected_size_bytes, expires_at, status, initiated_by, created_at
+SET status = 'completed',
+    claim_token = NULL,
+    claim_expires_at = NULL,
+    updated_at = now()
+WHERE tenant_id = $1 AND id = $2 AND status = 'finalizing' AND claim_token = $3
+RETURNING id, tenant_id, staging_key, original_name, access_class, expected_mime_type, expected_size_bytes, expires_at, status, initiated_by, created_at, final_asset_id, final_storage_key, claim_token, claim_expires_at, staging_cleaned_at, failure_code, failure_message, updated_at
 `
 
 type MarkMediaUploadCompletedParams struct {
-	TenantID pgtype.UUID
-	ID       pgtype.UUID
+	TenantID   pgtype.UUID
+	ID         pgtype.UUID
+	ClaimToken pgtype.UUID
 }
 
 func (q *Queries) MarkMediaUploadCompleted(ctx context.Context, arg MarkMediaUploadCompletedParams) (MediaUpload, error) {
-	row := q.db.QueryRow(ctx, markMediaUploadCompleted, arg.TenantID, arg.ID)
+	row := q.db.QueryRow(ctx, markMediaUploadCompleted, arg.TenantID, arg.ID, arg.ClaimToken)
 	var i MediaUpload
 	err := row.Scan(
 		&i.ID,
@@ -414,13 +923,22 @@ func (q *Queries) MarkMediaUploadCompleted(ctx context.Context, arg MarkMediaUpl
 		&i.Status,
 		&i.InitiatedBy,
 		&i.CreatedAt,
+		&i.FinalAssetID,
+		&i.FinalStorageKey,
+		&i.ClaimToken,
+		&i.ClaimExpiresAt,
+		&i.StagingCleanedAt,
+		&i.FailureCode,
+		&i.FailureMessage,
+		&i.UpdatedAt,
 	)
 	return i, err
 }
 
 const markMediaUploadExpired = `-- name: MarkMediaUploadExpired :exec
 UPDATE media_uploads
-SET status = 'expired'
+SET status = 'expired',
+    updated_at = now()
 WHERE tenant_id = $1 AND id = $2
 `
 
@@ -431,5 +949,96 @@ type MarkMediaUploadExpiredParams struct {
 
 func (q *Queries) MarkMediaUploadExpired(ctx context.Context, arg MarkMediaUploadExpiredParams) error {
 	_, err := q.db.Exec(ctx, markMediaUploadExpired, arg.TenantID, arg.ID)
+	return err
+}
+
+const markMediaUploadFailed = `-- name: MarkMediaUploadFailed :exec
+UPDATE media_uploads
+SET status = 'failed',
+    claim_token = NULL,
+    claim_expires_at = NULL,
+    failure_code = $4,
+    failure_message = $5,
+    updated_at = now()
+WHERE tenant_id = $1 AND id = $2 AND status = 'finalizing' AND claim_token = $3
+`
+
+type MarkMediaUploadFailedParams struct {
+	TenantID       pgtype.UUID
+	ID             pgtype.UUID
+	ClaimToken     pgtype.UUID
+	FailureCode    pgtype.Text
+	FailureMessage pgtype.Text
+}
+
+func (q *Queries) MarkMediaUploadFailed(ctx context.Context, arg MarkMediaUploadFailedParams) error {
+	_, err := q.db.Exec(ctx, markMediaUploadFailed,
+		arg.TenantID,
+		arg.ID,
+		arg.ClaimToken,
+		arg.FailureCode,
+		arg.FailureMessage,
+	)
+	return err
+}
+
+const markMediaUploadStagingCleaned = `-- name: MarkMediaUploadStagingCleaned :execrows
+UPDATE media_uploads
+SET staging_cleaned_at = COALESCE(staging_cleaned_at, now()),
+    updated_at = now()
+WHERE tenant_id = $1 AND id = $2
+  AND status IN ('completed', 'failed', 'expired')
+  AND staging_cleaned_at IS NULL
+`
+
+type MarkMediaUploadStagingCleanedParams struct {
+	TenantID pgtype.UUID
+	ID       pgtype.UUID
+}
+
+func (q *Queries) MarkMediaUploadStagingCleaned(ctx context.Context, arg MarkMediaUploadStagingCleanedParams) (int64, error) {
+	result, err := q.db.Exec(ctx, markMediaUploadStagingCleaned, arg.TenantID, arg.ID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const releaseMediaUploadCleanupClaim = `-- name: ReleaseMediaUploadCleanupClaim :exec
+UPDATE media_uploads
+SET claim_token = NULL,
+    claim_expires_at = NULL,
+    updated_at = now()
+WHERE tenant_id = $1 AND id = $2 AND claim_token = $3
+`
+
+type ReleaseMediaUploadCleanupClaimParams struct {
+	TenantID   pgtype.UUID
+	ID         pgtype.UUID
+	ClaimToken pgtype.UUID
+}
+
+func (q *Queries) ReleaseMediaUploadCleanupClaim(ctx context.Context, arg ReleaseMediaUploadCleanupClaimParams) error {
+	_, err := q.db.Exec(ctx, releaseMediaUploadCleanupClaim, arg.TenantID, arg.ID, arg.ClaimToken)
+	return err
+}
+
+const releaseMediaUploadFinalizationClaim = `-- name: ReleaseMediaUploadFinalizationClaim :exec
+UPDATE media_uploads
+SET status = 'reserved',
+    claim_token = NULL,
+    claim_expires_at = NULL,
+    updated_at = now()
+WHERE tenant_id = $1 AND id = $2 AND status = 'finalizing' AND claim_token = $3
+`
+
+type ReleaseMediaUploadFinalizationClaimParams struct {
+	TenantID   pgtype.UUID
+	ID         pgtype.UUID
+	ClaimToken pgtype.UUID
+}
+
+func (q *Queries) ReleaseMediaUploadFinalizationClaim(ctx context.Context, arg ReleaseMediaUploadFinalizationClaimParams) error {
+	_, err := q.db.Exec(ctx, releaseMediaUploadFinalizationClaim, arg.TenantID, arg.ID, arg.ClaimToken)
 	return err
 }

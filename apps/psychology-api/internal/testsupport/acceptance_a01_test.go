@@ -151,8 +151,16 @@ func (s *fullMockStore) UpsertSiteAppearance(ctx context.Context, arg settingsdb
 	st.TemplateID = arg.TemplateID
 	st.TemplateVersion = arg.TemplateVersion
 	st.PaletteID = arg.PaletteID
-	st.ThemeRadius = arg.ThemeRadius
-	st.ThemeScale = arg.ThemeScale
+	if arg.ThemeRadius != "" {
+		st.ThemeRadius = arg.ThemeRadius
+	} else if st.ThemeRadius == "" {
+		st.ThemeRadius = "md"
+	}
+	if arg.ThemeScale != "" {
+		st.ThemeScale = arg.ThemeScale
+	} else if st.ThemeScale == "" {
+		st.ThemeScale = "md"
+	}
 	s.settings[key] = st
 	return settingsdb.UpsertSiteAppearanceRow{
 		TenantID:        st.TenantID,

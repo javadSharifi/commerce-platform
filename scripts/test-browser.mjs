@@ -103,17 +103,33 @@ function forward(req, res, upstream, headers = req.headers) {
   req.pipe(outgoing);
 }
 
-try {
+async function runBrowser() {
   profile = await mkdtemp(join(tmpdir(), 'psychology-browser-'));
   signal.throwIfAborted();
   const [site, admin] = await Promise.all([
     astro('psychology-site', apiAddress),
     astro('psychology-admin', apiAddress),
   ]);
+  const buyerSessionOnly = process.env.PSYCHOLOGY_TEST_BROWSER_SCOPE === 'buyer-session';
+  const logoutHost = buyerSessionOnly ? hostA : adminHost;
+  const logoutPath = buyerSessionOnly ? '/v1/account/auth/logout' : '/v1/admin/auth/logout';
+  let failNextLogout = false;
   proxy = http.createServer((req, res) => {
     const host = req.headers.host?.split(':')[0];
     if (![hostA, hostB, adminHost].includes(host)) {
       res.writeHead(404).end();
+      return;
+    }
+    if (failNextLogout && host === logoutHost && req.method === 'POST' && req.url === logoutPath) {
+      failNextLogout = false;
+      res.writeHead(500, { 'Content-Type': 'application/json', 'Cache-Control': 'private, no-store' });
+      res.end(JSON.stringify({ code: 'LOGOUT_FAILED', message: 'خروج انجام نشد. دوباره تلاش کنید.' }));
+      return;
+    }
+    if (buyerSessionOnly && host === hostA && req.method === 'POST' && req.url === '/v1/account/auth/otp/send') {
+      // The disposable database already contains the OTP delivered by the fixture.
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'private, no-store' });
+      res.end('{}');
       return;
     }
     const upstream = req.url.startsWith('/v1/') ? apiAddress : host === adminHost ? admin : site;
@@ -181,6 +197,50 @@ try {
     ), browser);
   }
 
+  if (buyerSessionOnly) {
+    const accountPath = '/account/courses';
+    const phone = process.env.PSYCHOLOGY_FIXTURE_BUYER_PHONE;
+    const otp = process.env.PSYCHOLOGY_FIXTURE_BUYER_OTP;
+    assert.ok(phone && otp, 'fixture buyer login is configured');
+    await navigate(hostA, accountPath);
+    const visible = (id) => evaluate(`!document.getElementById(${JSON.stringify(id)}).classList.contains("hidden")`);
+    await waitFor('buyer login form', () => visible('state-unauthed'), browser);
+    await evaluate(`(() => {
+      document.getElementById('login-phone-input').value = ${JSON.stringify(phone)};
+      document.getElementById('btn-login-send-otp').click();
+    })()`);
+    await waitFor('OTP entry step', () => visible('login-step-verify'), browser);
+    await evaluate(`(() => {
+      document.getElementById('login-code-input').value = ${JSON.stringify(otp)};
+      document.getElementById('btn-login-verify-otp').click();
+    })()`);
+    await waitFor('authenticated buyer account', () => visible('state-authed'), browser);
+    const hasBuyerCookie = async (host) => {
+      const { cookies } = await cdp('Network.getCookies', { urls: [`http://${host}:${port}/`] });
+      return cookies.some(cookie => cookie.name === 'buyer_session_token' && cookie.httpOnly && cookie.path === '/');
+    };
+    assert.ok(await hasBuyerCookie(hostA));
+    assert.ok(await evaluate('!document.cookie.includes("buyer_session_token=")'));
+    await navigate(hostB, accountPath);
+    await waitFor('second clinic stays signed out', () => visible('state-unauthed'), browser);
+    assert.ok(!(await hasBuyerCookie(hostB)));
+    await navigate(hostA, accountPath);
+    await waitFor('first clinic stays signed in', () => visible('state-authed'), browser);
+    failNextLogout = true;
+    await evaluate('document.getElementById("btn-logout").click()');
+    await waitFor('buyer logout failure is visible', () => visible('buyer-logout-error'), browser);
+    assert.equal(await evaluate('document.getElementById("buyer-logout-error").textContent'), 'خروج انجام نشد. دوباره تلاش کنید.');
+    assert.ok(await visible('state-authed'));
+    assert.ok(await hasBuyerCookie(hostA));
+    await evaluate('document.getElementById("btn-logout").click()');
+    await waitFor('successful buyer logout returns to the form', () => visible('state-unauthed'), browser);
+    assert.ok(!(await hasBuyerCookie(hostA)));
+    assert.equal(await evaluate('fetch("/v1/account/auth/me").then(response => response.status)'), 401);
+    assert.ok(!consoleEvents.includes('exception'), 'buyer account had no uncaught browser exception');
+    console.log('Browser buyer session passed OTP, two-host isolation, failed logout and revocation');
+    return;
+  }
+
   await navigate(hostA, '/');
   assert.equal(await evaluate('document.querySelector("h1")?.textContent.trim()'), titleA);
   assert.equal(await evaluate('document.documentElement.dataset.palette'), 'ocean-trust');
@@ -212,10 +272,47 @@ try {
   assert.equal(message, 'ایمیل یا رمز عبور اشتباه است.');
   assert.equal(await evaluate('location.pathname'), '/login');
 
+  const adminURL = `http://${adminHost}:${port}`;
+  await cdp('Network.deleteCookies', { name: 'session_token', url: adminURL });
+  await cdp('Network.deleteCookies', { name: 'tenant_id', url: adminURL });
+  await navigate(adminHost, '/login');
+  const email = process.env.PSYCHOLOGY_FIXTURE_LOGIN_EMAIL;
+  const password = process.env.PSYCHOLOGY_FIXTURE_LOGIN_PASSWORD;
+  assert.ok(email && password, 'fixture login is configured');
+  await evaluate(`(() => {
+    document.getElementById('email').value = ${JSON.stringify(email)};
+    document.getElementById('password').value = ${JSON.stringify(password)};
+    document.getElementById('login-submit-btn').click();
+  })()`);
+  await waitFor('browser login to reach the dashboard', () => evaluate(
+    'location.pathname === "/" && document.getElementById("logout-btn") !== null',
+  ), browser);
+  const browserCookies = () => cdp('Network.getCookies', { urls: [adminURL] });
+  const sessionCookie = (await browserCookies()).cookies.find(cookie => cookie.name === 'session_token');
+  assert.ok(sessionCookie?.httpOnly && sessionCookie.path === '/', 'session cookie is HttpOnly');
+  assert.ok(await evaluate('!document.cookie.includes("session_token=")'));
+  failNextLogout = true;
+  await evaluate('document.getElementById("logout-btn").click()');
+  const logoutFeedback = await waitFor('visible failed logout', () => evaluate(`(() => {
+    const alert = document.getElementById('logout-error');
+    return !alert.classList.contains('hidden') && alert.textContent.trim();
+  })()`), browser);
+  assert.equal(logoutFeedback, 'خروج انجام نشد. دوباره تلاش کنید.');
+  assert.equal(await evaluate('location.pathname'), '/');
+  assert.equal(await evaluate('fetch("/v1/admin/auth/me").then(response => response.status)'), 200);
+  await evaluate('document.getElementById("logout-btn").click()');
+  await waitFor('browser logout to return to login', () => evaluate(
+    'location.pathname === "/login" && document.getElementById("login-form") !== null',
+  ), browser);
+  assert.ok(!(await browserCookies()).cookies.some(cookie => cookie.name === 'session_token'));
+  assert.equal(await evaluate('fetch("/v1/admin/auth/me").then(response => response.status)'), 401);
+  console.log('Browser login and logout used the server-issued session cookie');
+
+  if (process.env.PSYCHOLOGY_TEST_BROWSER_SCOPE === 'panel-session') return;
+
   // Begin with a valid fixture session and selected clinic. Membership is still verified by Go.
   const { PSYCHOLOGY_FIXTURE_SESSION: sessionToken, PSYCHOLOGY_FIXTURE_TENANT: tenantID } = process.env;
   assert.ok(sessionToken && tenantID);
-  const adminURL = `http://${adminHost}:${port}`;
   await cdp('Network.setCookies', { cookies: [{ name: 'session_token', value: sessionToken, url: adminURL, httpOnly: true }] });
   const discovery = await evaluate(`(async () => {
     const response = await fetch('/v1/admin/auth/me');
@@ -380,6 +477,10 @@ try {
   await navigate(adminHost, '/settings');
   assert.equal(await evaluate('document.getElementById("content-title").value'), titleA);
   console.log(JSON.stringify({ hosts: [hostA, hostB], viewport: '1440x900 light', color, login, message, save, stitch, shell, fonts, consoleEvents }));
+}
+
+try {
+  await runBrowser();
 } finally {
   socket?.close();
   proxy?.close();

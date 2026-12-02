@@ -42,6 +42,13 @@ func writeJSON(w http.ResponseWriter, status int, data any) {
 
 func (h *Handler) MountRoutes(r chi.Router) {
 	r.Group(func(admin chi.Router) {
+		admin.Use(func(next http.Handler) http.Handler {
+			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Cache-Control", "private, no-cache, no-store, must-revalidate")
+				w.Header().Set("Pragma", "no-cache")
+				next.ServeHTTP(w, r)
+			})
+		})
 		if h.authService != nil {
 			admin.Use(auth.Authenticate(h.authService))
 			admin.Use(auth.RequireTenantMembership(h.authService))
@@ -70,7 +77,5 @@ func (h *Handler) handleGetTenantMetrics(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	w.Header().Set("Cache-Control", "private, no-cache, no-store, must-revalidate")
-	w.Header().Set("Pragma", "no-cache")
 	writeJSON(w, http.StatusOK, metrics)
 }

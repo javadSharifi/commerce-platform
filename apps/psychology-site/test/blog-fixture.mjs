@@ -11,11 +11,11 @@ const lead = {
 };
 const related = {
   id: 'article-related', slug: relatedSlug, title: 'مقالهٔ هم‌موضوع', seo_description: 'تمرین‌های ارتباطی',
-  category: 'روابط', published_at: '2026-11-16T00:00:00Z',
+  category: 'روابط', is_featured: false, published_at: '2026-11-16T00:00:00Z',
 };
 const articles = [related, lead, {
   id: 'article-b', slug: 'stress-guide', title: 'کاهش استرس محیط کار', seo_description: 'تکنیک تمرکز در جلسه',
-  category: 'اضطراب', published_at: '2026-11-14T00:00:00Z',
+  category: 'اضطراب', is_featured: false, published_at: '2026-11-14T00:00:00Z',
 }];
 const draft = { ...lead, slug: 'hidden-draft', title: 'متن پیش‌نویس محرمانه', status: 'draft', category: 'موضوع پنهان' };
 
@@ -37,6 +37,10 @@ export function blogFixture(path, { empty = false, withMedia = true } = {}) {
   }
   if (path === '/v1/public/blog/hidden-draft') return draft;
   if (path === `/v1/public/blog/${relatedSlug}`) return { ...related, content_blocks: [] };
-  if (path === `/v1/public/media/${videoId}/stream-url`) return { stream_url: 'https://media.example.test/fixture-video' };
-  if (path === `/v1/public/media/${audioId}/stream-url`) return { stream_url: 'https://media.example.test/fixture-audio' };
+  if (path === `/v1/public/media/${videoId}/stream-url`) return {
+    stream_url: 'https://media.example.test/fixture-video', expires_in_seconds: 300, mime_type: 'video/mp4', size_bytes: 128,
+  };
+  if (path === `/v1/public/media/${audioId}/stream-url`) return {
+    stream_url: 'https://media.example.test/fixture-audio', expires_in_seconds: 300, mime_type: 'audio/mpeg', size_bytes: 128,
+  };
 }

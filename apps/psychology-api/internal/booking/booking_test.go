@@ -28,6 +28,7 @@ import (
 type mockBookingQuerier struct {
 	mu            sync.Mutex
 	therapists    map[string]bookingdb.Therapist
+	reviews       map[string]bookingdb.TherapistReview
 	workingHours  map[string]bookingdb.TherapistWorkingHour
 	exceptions    map[string]bookingdb.TherapistScheduleException
 	slots         map[string]bookingdb.AppointmentSlot
@@ -38,6 +39,7 @@ type mockBookingQuerier struct {
 func newMockBookingQuerier() *mockBookingQuerier {
 	return &mockBookingQuerier{
 		therapists:    make(map[string]bookingdb.Therapist),
+		reviews:       make(map[string]bookingdb.TherapistReview),
 		workingHours:  make(map[string]bookingdb.TherapistWorkingHour),
 		exceptions:    make(map[string]bookingdb.TherapistScheduleException),
 		slots:         make(map[string]bookingdb.AppointmentSlot),
@@ -76,6 +78,11 @@ func (m *mockBookingQuerier) CreateTherapist(ctx context.Context, arg bookingdb.
 		AvatarAssetID:          arg.AvatarAssetID,
 		SessionDurationMinutes: arg.SessionDurationMinutes,
 		IsActive:               arg.IsActive,
+		SpecialtyCategory:      arg.SpecialtyCategory,
+		SupportsOnline:         arg.SupportsOnline,
+		LicenseNumber:          arg.LicenseNumber,
+		SupportsPhone:          arg.SupportsPhone,
+		ProfileDetails:         arg.ProfileDetails,
 		CreatedAt:              toPgTimestamptz(time.Now()),
 		UpdatedAt:              toPgTimestamptz(time.Now()),
 	}
@@ -173,9 +180,127 @@ func (m *mockBookingQuerier) UpdateTherapist(ctx context.Context, arg bookingdb.
 	th.AvatarAssetID = arg.AvatarAssetID
 	th.SessionDurationMinutes = arg.SessionDurationMinutes
 	th.IsActive = arg.IsActive
+	th.SpecialtyCategory = arg.SpecialtyCategory
+	th.SupportsOnline = arg.SupportsOnline
+	th.LicenseNumber = arg.LicenseNumber
+	th.SupportsPhone = arg.SupportsPhone
+	th.ProfileDetails = arg.ProfileDetails
 	th.UpdatedAt = toPgTimestamptz(time.Now())
 	m.therapists[id] = th
 	return th, nil
+}
+
+func (m *mockBookingQuerier) CreateTherapistReview(ctx context.Context, arg bookingdb.CreateTherapistReviewParams) (bookingdb.TherapistReview, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	id := uuid.New()
+	now := toPgTimestamptz(time.Now().UTC())
+	row := bookingdb.TherapistReview{
+		ID:          toPgUUID(id),
+		TenantID:    arg.TenantID,
+		TherapistID: arg.TherapistID,
+		AuthorName:  arg.AuthorName,
+		AuthorPhone: arg.AuthorPhone,
+		Rating:      arg.Rating,
+		Comment:     arg.Comment,
+		Status:      "pending",
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	}
+	m.reviews[id.String()] = row
+	return row, nil
+}
+
+func (m *mockBookingQuerier) ListApprovedTherapistReviews(ctx context.Context, arg bookingdb.ListApprovedTherapistReviewsParams) ([]bookingdb.ListApprovedTherapistReviewsRow, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	tID := fromPgUUID(arg.TenantID)
+	thID := fromPgUUID(arg.TherapistID)
+	var out []bookingdb.ListApprovedTherapistReviewsRow
+	for _, r := range m.reviews {
+		if fromPgUUID(r.TenantID) == tID && fromPgUUID(r.TherapistID) == thID && r.Status == "approved" {
+			out = append(out, bookingdb.ListApprovedTherapistReviewsRow{
+				ID:          r.ID,
+				TherapistID: r.TherapistID,
+				AuthorName:  r.AuthorName,
+				Rating:      r.Rating,
+				Comment:     r.Comment,
+				CreatedAt:   r.CreatedAt,
+			})
+		}
+	}
+	return out, nil
+}
+
+func (m *mockBookingQuerier) GetTherapistRatingSummary(ctx context.Context, arg bookingdb.GetTherapistRatingSummaryParams) (bookingdb.GetTherapistRatingSummaryRow, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	tID := fromPgUUID(arg.TenantID)
+	thID := fromPgUUID(arg.TherapistID)
+	var count int64
+	var sum int64
+	for _, r := range m.reviews {
+		if fromPgUUID(r.TenantID) == tID && fromPgUUID(r.TherapistID) == thID && r.Status == "approved" {
+			count++
+			sum += int64(r.Rating)
+		}
+	}
+	avg := 0.0
+	if count > 0 {
+		avg = float64(int(float64(sum)/float64(count)*10+0.5)) / 10
+	}
+	return bookingdb.GetTherapistRatingSummaryRow{ReviewCount: count, AverageRating: avg}, nil
+}
+
+func (m *mockBookingQuerier) ListAdminTherapistReviews(ctx context.Context, arg bookingdb.ListAdminTherapistReviewsParams) ([]bookingdb.ListAdminTherapistReviewsRow, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	tID := fromPgUUID(arg.TenantID)
+	var out []bookingdb.ListAdminTherapistReviewsRow
+	for _, r := range m.reviews {
+		if fromPgUUID(r.TenantID) != tID {
+			continue
+		}
+		if arg.Column2.Valid && fromPgUUID(r.TherapistID) != fromPgUUID(arg.Column2) {
+			continue
+		}
+		if arg.Column3 != "" && r.Status != arg.Column3 {
+			continue
+		}
+		thName := ""
+		if th, ok := m.therapists[fromPgUUID(r.TherapistID).String()]; ok {
+			thName = th.Name
+		}
+		out = append(out, bookingdb.ListAdminTherapistReviewsRow{
+			ID:            r.ID,
+			TenantID:      r.TenantID,
+			TherapistID:   r.TherapistID,
+			AuthorName:    r.AuthorName,
+			AuthorPhone:   r.AuthorPhone,
+			Rating:        r.Rating,
+			Comment:       r.Comment,
+			Status:        r.Status,
+			CreatedAt:     r.CreatedAt,
+			UpdatedAt:     r.UpdatedAt,
+			TherapistName: thName,
+		})
+	}
+	return out, nil
+}
+
+func (m *mockBookingQuerier) UpdateTherapistReviewStatus(ctx context.Context, arg bookingdb.UpdateTherapistReviewStatusParams) (bookingdb.TherapistReview, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	id := fromPgUUID(arg.ID).String()
+	tID := fromPgUUID(arg.TenantID)
+	r, ok := m.reviews[id]
+	if !ok || fromPgUUID(r.TenantID) != tID {
+		return bookingdb.TherapistReview{}, fmt.Errorf("not found")
+	}
+	r.Status = arg.Status
+	r.UpdatedAt = toPgTimestamptz(time.Now().UTC())
+	m.reviews[id] = r
+	return r, nil
 }
 
 func (m *mockBookingQuerier) SoftDeleteTherapist(ctx context.Context, arg bookingdb.SoftDeleteTherapistParams) error {
@@ -452,6 +577,7 @@ func (m *mockBookingQuerier) CreateAppointment(ctx context.Context, arg bookingd
 		GuestLookupHash: arg.GuestLookupHash,
 		Notes:           arg.Notes,
 		ExpiresAt:       arg.ExpiresAt,
+		SessionMode:     arg.SessionMode,
 		CreatedAt:       toPgTimestamptz(time.Now()),
 		UpdatedAt:       toPgTimestamptz(time.Now()),
 	}
@@ -612,6 +738,7 @@ func (m *mockBookingQuerier) GetAppointmentDetail(ctx context.Context, arg booki
 		ConfirmedAt:        app.ConfirmedAt,
 		CancelledAt:        app.CancelledAt,
 		CancellationReason: app.CancellationReason,
+		SessionMode:        app.SessionMode,
 		CreatedAt:          app.CreatedAt,
 		UpdatedAt:          app.UpdatedAt,
 		TherapistName:      th.Name,
@@ -655,6 +782,7 @@ func (m *mockBookingQuerier) ListAdminAppointments(ctx context.Context, arg book
 			ConfirmedAt:        app.ConfirmedAt,
 			CancelledAt:        app.CancelledAt,
 			CancellationReason: app.CancellationReason,
+			SessionMode:        app.SessionMode,
 			CreatedAt:          app.CreatedAt,
 			UpdatedAt:          app.UpdatedAt,
 			TherapistName:      th.Name,
@@ -1744,6 +1872,39 @@ func TestPublicAppointment_RateLimiting(t *testing.T) {
 	}
 }
 
+func TestRateLimiter_BoundedMemoryAndIdleCleanup(t *testing.T) {
+	rl := booking.NewRateLimiter(2, 1*time.Minute).WithMaxKeys(50)
+	t0 := time.Date(2026, 11, 25, 10, 0, 0, 0, time.UTC)
+
+	// Flood 200 distinct keys within the active window: map size must stay <= maxKeys (50).
+	for i := 0; i < 200; i++ {
+		key := fmt.Sprintf("tenantA:192.0.2.%d", i)
+		if !rl.Allow(key, t0.Add(time.Duration(i)*100*time.Millisecond)) {
+			t.Fatalf("expected initial request for %s to be allowed", key)
+		}
+		if rl.Len() > 50 {
+			t.Fatalf("rate limiter exceeded maxKeys bound: len=%d > 50", rl.Len())
+		}
+	}
+
+	// Most recent key remains tracked and enforces maxRequests=2.
+	recent := "tenantA:192.0.2.199"
+	if !rl.Allow(recent, t0.Add(25*time.Second)) {
+		t.Fatal("expected second request for recent key to succeed")
+	}
+	if rl.Allow(recent, t0.Add(26*time.Second)) {
+		t.Fatal("expected third request for recent key within window to be rejected")
+	}
+
+	// Advancing past the window triggers automatic idle cleanup on Allow.
+	if !rl.Allow("tenantA:fresh", t0.Add(3*time.Minute)) {
+		t.Fatal("expected request after window to succeed")
+	}
+	if rl.Len() != 1 {
+		t.Fatalf("expected stale keys to be evicted automatically, got len=%d", rl.Len())
+	}
+}
+
 func TestPublicAppointment_CrossTenantIsolation(t *testing.T) {
 	ctx := context.Background()
 	q := newMockBookingQuerier()
@@ -1886,7 +2047,7 @@ func TestPublicAppointment_HTTPEndpoints(t *testing.T) {
 		t.Errorf("expected 404 Not Found without hash, got %d", rec3.Code)
 	}
 
-	// 4. GET /public/appointments/{id} with valid hash -> 200 OK
+	// 4. GET /public/appointments/{id} with valid hash in header -> 200 OK
 	req4 := httptest.NewRequest("GET", "/public/appointments/"+appID, nil)
 	req4.Host = "clinic-test.ir"
 	req4.Header.Set("X-Guest-Lookup-Hash", hash)
@@ -1895,6 +2056,26 @@ func TestPublicAppointment_HTTPEndpoints(t *testing.T) {
 
 	if rec4.Code != http.StatusOK {
 		t.Fatalf("expected 200 OK, got %d", rec4.Code)
+	}
+
+	// 4b. GET /public/appointments/{id} with valid cookie -> 200 OK
+	req4b := httptest.NewRequest("GET", "/public/appointments/"+appID, nil)
+	req4b.Host = "clinic-test.ir"
+	req4b.AddCookie(&http.Cookie{Name: "appointment_lookup_" + appID, Value: hash})
+	rec4b := httptest.NewRecorder()
+	r.ServeHTTP(rec4b, req4b)
+	if rec4b.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK via scoped cookie, got %d", rec4b.Code)
+	}
+
+	// 4c. GET /public/appointments/{id} with wrong cookie -> 404
+	req4c := httptest.NewRequest("GET", "/public/appointments/"+appID, nil)
+	req4c.Host = "clinic-test.ir"
+	req4c.AddCookie(&http.Cookie{Name: "appointment_lookup_" + appID, Value: "wrong-hash"})
+	rec4c := httptest.NewRecorder()
+	r.ServeHTTP(rec4c, req4c)
+	if rec4c.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 Not Found via wrong cookie, got %d", rec4c.Code)
 	}
 
 	// 5. POST /public/appointments/{id}/cancel with valid hash -> 200 OK
@@ -2448,5 +2629,215 @@ func TestAdminAppointment_HTTPEndpoints(t *testing.T) {
 	_ = json.NewDecoder(rec.Body).Decode(&detailResp)
 	if detailResp["status"] != "cancelled" {
 		t.Errorf("expected cancelled status, got %s", detailResp["status"])
+	}
+}
+
+func TestSessionModeAndSpecialtyCategoryValidation(t *testing.T) {
+	ctx := context.Background()
+	q := newMockBookingQuerier()
+	svc := booking.NewService(q)
+	tenantID := uuid.New()
+
+	// Invalid specialty_category rejected
+	if _, err := svc.CreateTherapist(ctx, tenantID, booking.CreateTherapistInput{
+		Name:              "دکتر تست",
+		Slug:              "dr-invalid-cat",
+		SpecialtyCategory: "invalid_category",
+		IsActive:          true,
+	}); !errors.Is(err, booking.ErrInvalidSpecialtyCategory) {
+		t.Fatalf("expected ErrInvalidSpecialtyCategory, got %v", err)
+	}
+
+	supportsOnlineTrue := true
+	supportsOnlineFalse := false
+	thOnline, err := svc.CreateTherapist(ctx, tenantID, booking.CreateTherapistInput{
+		Name:              "دکتر آنلاین",
+		Slug:              "dr-online",
+		SpecialtyCategory: "family",
+		SupportsOnline:    &supportsOnlineTrue,
+		IsActive:          true,
+	})
+	if err != nil {
+		t.Fatalf("create online therapist: %v", err)
+	}
+	thInPersonOnly, err := svc.CreateTherapist(ctx, tenantID, booking.CreateTherapistInput{
+		Name:              "دکتر حضوری",
+		Slug:              "dr-inperson",
+		SpecialtyCategory: "child",
+		SupportsOnline:    &supportsOnlineFalse,
+		IsActive:          true,
+	})
+	if err != nil {
+		t.Fatalf("create in-person therapist: %v", err)
+	}
+
+	now := time.Now().UTC()
+	slotOnline, _ := q.CreateAppointmentSlot(ctx, bookingdb.CreateAppointmentSlotParams{
+		TenantID: toPgUUID(tenantID), TherapistID: thOnline.ID,
+		StartsAt: toPgTimestamptz(now.Add(24 * time.Hour)), EndsAt: toPgTimestamptz(now.Add(25 * time.Hour)), Status: "available",
+	})
+	slotInPerson, _ := q.CreateAppointmentSlot(ctx, bookingdb.CreateAppointmentSlotParams{
+		TenantID: toPgUUID(tenantID), TherapistID: thInPersonOnly.ID,
+		StartsAt: toPgTimestamptz(now.Add(24 * time.Hour)), EndsAt: toPgTimestamptz(now.Add(25 * time.Hour)), Status: "available",
+	})
+
+	// Online booking succeeds on supporting therapist
+	resOnline, err := svc.CreatePublicAppointment(ctx, tenantID, booking.CreatePublicAppointmentInput{
+		TherapistID: fromPgUUID(thOnline.ID),
+		SlotID:      fromPgUUID(slotOnline.ID),
+		GuestName:   "مراجع آنلاین",
+		GuestPhone:  "09123456789",
+		SessionMode: "online",
+	}, now)
+	if err != nil {
+		t.Fatalf("online booking failed: %v", err)
+	}
+	if resOnline.SessionMode != "online" {
+		t.Fatalf("expected session_mode=online, got %q", resOnline.SessionMode)
+	}
+
+	// Online booking rejected when therapist supports_online=false
+	if _, err := svc.CreatePublicAppointment(ctx, tenantID, booking.CreatePublicAppointmentInput{
+		TherapistID: fromPgUUID(thInPersonOnly.ID),
+		SlotID:      fromPgUUID(slotInPerson.ID),
+		GuestName:   "مراجع تستی",
+		GuestPhone:  "09123456789",
+		SessionMode: "online",
+	}, now); !errors.Is(err, booking.ErrOnlineSessionNotSupported) {
+		t.Fatalf("expected ErrOnlineSessionNotSupported, got %v", err)
+	}
+
+	// Invalid session mode rejected
+	if _, err := svc.CreatePublicAppointment(ctx, tenantID, booking.CreatePublicAppointmentInput{
+		TherapistID: fromPgUUID(thInPersonOnly.ID),
+		SlotID:      fromPgUUID(slotInPerson.ID),
+		GuestName:   "مراجع تستی",
+		GuestPhone:  "09123456789",
+		SessionMode: "telepathy",
+	}, now); !errors.Is(err, booking.ErrInvalidSessionMode) {
+		t.Fatalf("expected ErrInvalidSessionMode, got %v", err)
+	}
+
+	// Empty defaults to in_person
+	resDefault, err := svc.CreatePublicAppointment(ctx, tenantID, booking.CreatePublicAppointmentInput{
+		TherapistID: fromPgUUID(thInPersonOnly.ID),
+		SlotID:      fromPgUUID(slotInPerson.ID),
+		GuestName:   "مراجع حضوری",
+		GuestPhone:  "09123456789",
+	}, now)
+	if err != nil || resDefault.SessionMode != "in_person" {
+		t.Fatalf("expected default in_person booking to succeed, got %v (%+v)", err, resDefault)
+	}
+}
+
+func TestTherapistDetailSlugProfileAndReviewsModeration(t *testing.T) {
+	q := newMockBookingQuerier()
+	svc := booking.NewService(q)
+	tenantID := uuid.New()
+	otherTenantID := uuid.New()
+	ctx := context.Background()
+
+	supportsPhone := true
+	th, err := svc.CreateTherapist(ctx, tenantID, booking.CreateTherapistInput{
+		Name:              "دکتر محبوبه باقری",
+		Slug:              "dr-mahboubeh-bagheri",
+		Title:             "دکترای تخصصی روان‌شناسی خانواده",
+		Bio:               "دارای بیش از ۱۴ سال سابقه تخصصی در زوج‌درمانی هیجان‌مدار",
+		SpecialtyCategory: "family",
+		SupportsPhone:     &supportsPhone,
+		LicenseNumber:     "۴۸۲۹۱",
+		ProfileDetails: &booking.TherapistProfileDetails{
+			YearsExperience: 14,
+			SpecialtyTags:   []string{"زوج‌درمانی و خانواده", "مشاوره پیش از ازدواج"},
+			ExpertiseAreas:  []string{"زوج‌درمانی هیجان‌مدار (EFT)"},
+			Education:       []string{"دکترای تخصصی روان‌شناسی خانواده — دانشگاه شهید بهشتی"},
+			Credentials:     []string{"گواهینامه بین‌المللی ICEEFT"},
+			Publications:    []string{"باقری، محبوبه (۱۴۰۱). اثربخشی زوج‌درمانی هیجان‌مدار."},
+		},
+		IsActive: true,
+	})
+	if err != nil {
+		t.Fatalf("create therapist with profile: %v", err)
+	}
+
+	dq := newMockDomainQuerier()
+	dq.domains["clinic.ir"] = domaindb.Domain{TenantID: toPgUUID(tenantID), Host: "clinic.ir", IsVerified: true}
+	dq.domains["other.ir"] = domaindb.Domain{TenantID: toPgUUID(otherTenantID), Host: "other.ir", IsVerified: true}
+	dr := domain.NewResolver(dq)
+	h := booking.NewHandler(svc, dr, nil)
+	r := chi.NewRouter()
+	h.MountRoutes(r)
+
+	// 1. Public detail resolves by slug and exposes structured profile fields
+	detailReq := httptest.NewRequest(http.MethodGet, "/public/therapists/dr-mahboubeh-bagheri", nil)
+	detailReq.Host = "clinic.ir"
+	detailRec := httptest.NewRecorder()
+	r.ServeHTTP(detailRec, detailReq)
+	if detailRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for slug detail, got %d: %s", detailRec.Code, detailRec.Body.String())
+	}
+	var detailBody map[string]any
+	if err := json.Unmarshal(detailRec.Body.Bytes(), &detailBody); err != nil {
+		t.Fatal(err)
+	}
+	if detailBody["license_number"] != "۴۸۲۹۱" || detailBody["supports_phone"] != true {
+		t.Fatalf("unexpected profile metadata: %+v", detailBody)
+	}
+
+	// 2. Submit public review -> stored pending, phone never returned publicly
+	revPayload := `{"author_name":"مریم رضایی","author_phone":"09120001122","rating":5,"comment":"جلسه بسیار آرامش‌بخش و حرفه‌ای بود."}`
+	postReq := httptest.NewRequest(http.MethodPost, "/public/therapists/dr-mahboubeh-bagheri/reviews", bytes.NewBufferString(revPayload))
+	postReq.Host = "clinic.ir"
+	postRec := httptest.NewRecorder()
+	r.ServeHTTP(postRec, postReq)
+	if postRec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 for review creation, got %d: %s", postRec.Code, postRec.Body.String())
+	}
+	if bytes.Contains(postRec.Body.Bytes(), []byte("09120001122")) {
+		t.Fatalf("public review response leaked author_phone")
+	}
+
+	var createdRev map[string]any
+	if err := json.Unmarshal(postRec.Body.Bytes(), &createdRev); err != nil {
+		t.Fatal(err)
+	}
+	revID, err := uuid.Parse(createdRev["id"].(string))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Pending review is hidden from public detail
+	summaryBefore, revsBefore, err := svc.GetPublicTherapistReviewsAndSummary(ctx, tenantID, fromPgUUID(th.ID), 20)
+	if err != nil || summaryBefore.ReviewCount != 0 || len(revsBefore) != 0 {
+		t.Fatalf("pending review should not appear publicly: %+v %+v %v", summaryBefore, revsBefore, err)
+	}
+
+	// Cross-tenant moderation rejected
+	if _, err := svc.ModerateTherapistReview(ctx, otherTenantID, revID, "approved"); !errors.Is(err, booking.ErrReviewNotFound) {
+		t.Fatalf("cross-tenant review moderation should fail with ErrReviewNotFound, got %v", err)
+	}
+
+	// Owner approves review -> visible in public detail and rating summary
+	if _, err := svc.ModerateTherapistReview(ctx, tenantID, revID, "approved"); err != nil {
+		t.Fatalf("approve review: %v", err)
+	}
+
+	detailAfterReq := httptest.NewRequest(http.MethodGet, "/public/therapists/"+fromPgUUID(th.ID).String(), nil)
+	detailAfterReq.Host = "clinic.ir"
+	detailAfterRec := httptest.NewRecorder()
+	r.ServeHTTP(detailAfterRec, detailAfterReq)
+	if detailAfterRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 after approval, got %d", detailAfterRec.Code)
+	}
+	var afterBody map[string]any
+	if err := json.Unmarshal(detailAfterRec.Body.Bytes(), &afterBody); err != nil {
+		t.Fatal(err)
+	}
+	summaryMap := afterBody["rating_summary"].(map[string]any)
+	if summaryMap["review_count"].(float64) != 1 || summaryMap["average_rating"].(float64) != 5 {
+		t.Fatalf("unexpected rating summary after approval: %+v", summaryMap)
+	}
+	if bytes.Contains(detailAfterRec.Body.Bytes(), []byte("09120001122")) {
+		t.Fatalf("public therapist detail leaked author_phone")
 	}
 }

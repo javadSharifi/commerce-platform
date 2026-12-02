@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -21,12 +22,13 @@ import (
 )
 
 type mockCoursesQuerier struct {
-	accounts     map[string]coursesdb.BuyerAccount
-	sessions     map[string]coursesdb.BuyerSession
-	otps         map[string]coursesdb.BuyerOtpCode
-	courses      map[string]coursesdb.Course
-	lessons      map[string]coursesdb.CourseLesson
-	entitlements map[string]coursesdb.CourseEntitlement
+	accounts         map[string]coursesdb.BuyerAccount
+	sessions         map[string]coursesdb.BuyerSession
+	otps             map[string]coursesdb.BuyerOtpCode
+	courses          map[string]coursesdb.Course
+	lessons          map[string]coursesdb.CourseLesson
+	entitlements     map[string]coursesdb.CourseEntitlement
+	deleteSessionErr error
 }
 
 func newMockCoursesQuerier() *mockCoursesQuerier {
@@ -133,6 +135,9 @@ func (m *mockCoursesQuerier) GetBuyerSessionByTokenHash(ctx context.Context, arg
 }
 
 func (m *mockCoursesQuerier) DeleteBuyerSession(ctx context.Context, arg coursesdb.DeleteBuyerSessionParams) error {
+	if m.deleteSessionErr != nil {
+		return m.deleteSessionErr
+	}
 	for k, v := range m.sessions {
 		if k == arg.TokenHash && v.TenantID == arg.TenantID {
 			delete(m.sessions, k)
@@ -165,41 +170,50 @@ func (m *mockCoursesQuerier) CreateBuyerOTPCode(ctx context.Context, arg courses
 	return otp, nil
 }
 
+func (m *mockCoursesQuerier) LockBuyerOTPIssuance(context.Context, coursesdb.LockBuyerOTPIssuanceParams) error {
+	return nil
+}
+
 func (m *mockCoursesQuerier) GetLatestActiveBuyerOTP(ctx context.Context, arg coursesdb.GetLatestActiveBuyerOTPParams) (coursesdb.BuyerOtpCode, error) {
 	var latest coursesdb.BuyerOtpCode
 	found := false
 	for _, o := range m.otps {
-		if o.TenantID == arg.TenantID && o.Phone == arg.Phone && !o.ConsumedAt.Valid && o.ExpiresAt.Time.After(arg.ExpiresAt.Time) {
-			if !found || o.CreatedAt.Time.After(latest.CreatedAt.Time) {
+		if o.TenantID == arg.TenantID && o.Phone == arg.Phone {
+			if !found || o.CreatedAt.Time.After(latest.CreatedAt.Time) ||
+				(o.CreatedAt.Time.Equal(latest.CreatedAt.Time) && bytes.Compare(o.ID.Bytes[:], latest.ID.Bytes[:]) > 0) {
 				latest = o
 				found = true
 			}
 		}
 	}
-	if !found {
+	if !found || latest.ConsumedAt.Valid || !latest.ExpiresAt.Time.After(arg.ExpiresAt.Time) {
 		return coursesdb.BuyerOtpCode{}, pgx.ErrNoRows
 	}
 	return latest, nil
 }
 
-func (m *mockCoursesQuerier) IncrementBuyerOTPAttempts(ctx context.Context, id pgtype.UUID) error {
-	var uid uuid.UUID
-	copy(uid[:], id.Bytes[:])
-	if otp, ok := m.otps[uid.String()]; ok {
-		otp.Attempts++
-		m.otps[uid.String()] = otp
-	}
-	return nil
-}
-
-func (m *mockCoursesQuerier) ConsumeBuyerOTP(ctx context.Context, arg coursesdb.ConsumeBuyerOTPParams) error {
+func (m *mockCoursesQuerier) IncrementBuyerOTPAttempts(ctx context.Context, arg coursesdb.IncrementBuyerOTPAttemptsParams) (int64, error) {
 	var uid uuid.UUID
 	copy(uid[:], arg.ID.Bytes[:])
-	if otp, ok := m.otps[uid.String()]; ok {
+	if otp, ok := m.otps[uid.String()]; ok && otp.TenantID == arg.TenantID &&
+		!otp.ConsumedAt.Valid && otp.ExpiresAt.Time.After(arg.AttemptedAt.Time) && otp.Attempts < arg.MaxAttempts {
+		otp.Attempts++
+		m.otps[uid.String()] = otp
+		return 1, nil
+	}
+	return 0, nil
+}
+
+func (m *mockCoursesQuerier) ConsumeBuyerOTP(ctx context.Context, arg coursesdb.ConsumeBuyerOTPParams) (int64, error) {
+	var uid uuid.UUID
+	copy(uid[:], arg.ID.Bytes[:])
+	if otp, ok := m.otps[uid.String()]; ok && otp.TenantID == arg.TenantID &&
+		!otp.ConsumedAt.Valid && otp.ExpiresAt.Time.After(arg.ConsumedAt.Time) && otp.Attempts < arg.MaxAttempts {
 		otp.ConsumedAt = arg.ConsumedAt
 		m.otps[uid.String()] = otp
+		return 1, nil
 	}
-	return nil
+	return 0, nil
 }
 
 func (m *mockCoursesQuerier) InvalidateExistingBuyerOTPs(ctx context.Context, arg coursesdb.InvalidateExistingBuyerOTPsParams) error {
@@ -826,6 +840,7 @@ func TestPurchaseWithCurrentAccount_And_OTPRecovery(t *testing.T) {
 }
 
 func TestHTTPHandlers(t *testing.T) {
+	t.Setenv("ENV", "production")
 	tenantID := uuid.New()
 	host := "clinic-test.ir"
 
@@ -851,6 +866,7 @@ func TestHTTPHandlers(t *testing.T) {
 	})
 	req := httptest.NewRequest("POST", "/account/auth/otp/send", bytes.NewReader(sendBody))
 	req.Host = host
+	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
 	r.ServeHTTP(rec, req)
 
@@ -871,6 +887,7 @@ func TestHTTPHandlers(t *testing.T) {
 	})
 	req = httptest.NewRequest("POST", "/account/auth/otp/verify", bytes.NewReader(verifyBody))
 	req.Host = host
+	req.Header.Set("Content-Type", "application/json")
 	rec = httptest.NewRecorder()
 	r.ServeHTTP(rec, req)
 
@@ -880,24 +897,21 @@ func TestHTTPHandlers(t *testing.T) {
 
 	var verifyRes courses.BuyerSessionInfo
 	if err := json.Unmarshal(rec.Body.Bytes(), &verifyRes); err != nil {
-		t.Fatalf("Failed to parse verify response: %v", err)
+		t.Fatal(err)
 	}
-	sessionToken := verifyRes.SessionToken
-	if sessionToken == "" {
-		t.Fatal("Expected session token in verify response")
-	}
-
-	// Check cookie
 	cookies := rec.Result().Cookies()
-	var sessionCookie *http.Cookie
-	for _, c := range cookies {
-		if c.Name == "buyer_session_token" {
-			sessionCookie = c
-			break
-		}
+	if len(cookies) != 1 {
+		t.Fatalf("expected one buyer cookie, got %d", len(cookies))
 	}
-	if sessionCookie == nil || sessionCookie.Value != sessionToken {
-		t.Fatal("Expected buyer_session_token cookie to be set")
+	sessionCookie := cookies[0]
+	sessionToken := sessionCookie.Value
+	if sessionCookie.Name != "buyer_session_token" || sessionToken == "" || sessionCookie.Domain != "" ||
+		sessionCookie.Path != "/" || !sessionCookie.Secure || !sessionCookie.HttpOnly ||
+		sessionCookie.SameSite != http.SameSiteLaxMode {
+		t.Error("invalid production buyer session cookie")
+	}
+	if verifyRes.SessionToken != "" || bytes.Contains(rec.Body.Bytes(), []byte(sessionToken)) {
+		t.Error("buyer token appeared in the response body")
 	}
 
 	// 3. GET /account/auth/me with Bearer token
@@ -930,25 +944,60 @@ func TestHTTPHandlers(t *testing.T) {
 		t.Fatalf("Expected Cache-Control: no-store on account courses, got: %s", rec.Header().Get("Cache-Control"))
 	}
 
-	// 5. POST /account/auth/logout
-	req = httptest.NewRequest("POST", "/account/auth/logout", nil)
-	req.Host = host
-	req.Header.Set("Authorization", "Bearer "+sessionToken)
-	rec = httptest.NewRecorder()
-	r.ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusOK {
-		t.Fatalf("POST /account/auth/logout code = %d, body = %s", rec.Code, rec.Body.String())
+	logout := func(cookie *http.Cookie, bearer, fetchSite string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/account/auth/logout", nil)
+		req.Host = host
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Sec-Fetch-Site", fetchSite)
+		if cookie != nil {
+			req.AddCookie(cookie)
+		}
+		if bearer != "" {
+			req.Header.Set("Authorization", "Bearer "+bearer)
+		}
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+		return rec
 	}
 
-	// 6. Subsequent request should be 401 Unauthorized
-	req = httptest.NewRequest("GET", "/account/auth/me", nil)
-	req.Host = host
-	req.Header.Set("Authorization", "Bearer "+sessionToken)
-	rec = httptest.NewRecorder()
-	r.ServeHTTP(rec, req)
+	if res := logout(sessionCookie, "", "cross-site"); res.Code != http.StatusForbidden {
+		t.Errorf("cross-site buyer logout: %d", res.Code)
+	}
+	// Seed a second session so a failure in the cross-site guard cannot conceal the error-path regression.
+	second, err := q.CreateBuyerSession(context.Background(), coursesdb.CreateBuyerSessionParams{
+		TenantID:  pgtype.UUID{Bytes: tenantID, Valid: true},
+		BuyerID:   pgtype.UUID{Bytes: verifyRes.Account.ID, Valid: true},
+		TokenHash: courses.HashToken("other-buyer-session"),
+		ExpiresAt: pgtype.Timestamptz{Time: time.Now().Add(time.Hour), Valid: true},
+	})
+	if err != nil || !second.BuyerID.Valid {
+		t.Fatalf("seed session: %v", err)
+	}
+	q.deleteSessionErr = errors.New("fixture revocation failure")
+	failed := logout(nil, "other-buyer-session", "")
+	if failed.Code != http.StatusInternalServerError || len(failed.Result().Cookies()) != 0 ||
+		!bytes.Contains([]byte(failed.Header().Get("Cache-Control")), []byte("no-store")) {
+		t.Errorf("failed logout returned %d or changed cookies", failed.Code)
+	}
+	q.deleteSessionErr = nil
 
-	if rec.Code != http.StatusUnauthorized {
-		t.Fatalf("Expected 401 after logout, got: %d", rec.Code)
+	out := logout(sessionCookie, "other-buyer-session", "same-origin")
+	cleared := out.Result().Cookies()
+	if out.Code != http.StatusOK || len(cleared) != 1 || cleared[0].Name != sessionCookie.Name ||
+		cleared[0].Domain != "" || cleared[0].Path != sessionCookie.Path || !cleared[0].Secure ||
+		!cleared[0].HttpOnly || cleared[0].SameSite != http.SameSiteLaxMode || cleared[0].MaxAge >= 0 {
+		t.Errorf("browser logout returned %d or invalid cookie attributes", out.Code)
+	}
+	if _, err := svc.AuthenticateSession(context.Background(), tenantID, sessionToken); err == nil {
+		t.Error("buyer cookie session remained valid")
+	}
+	if _, err := svc.AuthenticateSession(context.Background(), tenantID, "other-buyer-session"); err != nil {
+		t.Error("buyer logout revoked the unselected Bearer session")
+	}
+	if res := logout(nil, "other-buyer-session", ""); res.Code != http.StatusOK {
+		t.Errorf("Bearer buyer logout returned %d", res.Code)
+	}
+	if _, err := svc.AuthenticateSession(context.Background(), tenantID, "other-buyer-session"); err == nil {
+		t.Error("Bearer buyer session remained valid")
 	}
 }

@@ -19,7 +19,12 @@ import (
 	"github.com/google/uuid"
 )
 
-func startFixtureServer(t *testing.T, appearanceOwnerID string) (string, func(http.ResponseWriter, *http.Request)) {
+func startFixtureServer(t *testing.T, appearanceOwnerID string, overrides ...string) (string, func(http.ResponseWriter, *http.Request)) {
+	address, _, serve := startFixtureServerWithLog(t, appearanceOwnerID, overrides...)
+	return address, serve
+}
+
+func startFixtureServerWithLog(t *testing.T, appearanceOwnerID string, overrides ...string) (string, string, func(http.ResponseWriter, *http.Request)) {
 	t.Helper()
 	dir := t.TempDir()
 	binary := filepath.Join(dir, "psychology-api")
@@ -44,14 +49,17 @@ func startFixtureServer(t *testing.T, appearanceOwnerID string) (string, func(ht
 	// Only the disposable fixture connections enter the executable environment.
 	cmd.Env = []string{
 		"ENV=test", "HOST=127.0.0.1", "PORT=0",
+		"PAYMENT_MODE=mock", "BUYER_OTP_MODE=mock", "OUTBOX_MODE=mock",
 		"DATABASE_URL=" + os.Getenv(dbfixture.AppDSN),
 		"WORKER_DATABASE_URL=" + os.Getenv(dbfixture.WorkerDSN),
 		"APPEARANCE_OWNER_USER_ID=" + appearanceOwnerID,
 		"S3_ENDPOINT=https://media.example.test",
 		"S3_BUCKET=psychology-fixture",
+		"S3_REGION=fixture-region",
 		"S3_ACCESS_KEY=" + uuid.NewString(),
 		"S3_SECRET_KEY=" + uuid.NewString(),
 	}
+	cmd.Env = append(cmd.Env, overrides...)
 	cmd.Stdout, cmd.Stderr = logFile, logFile
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("start API executable: %v", err)
@@ -125,7 +133,7 @@ func startFixtureServer(t *testing.T, appearanceOwnerID string) (string, func(ht
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 	t.Cleanup(client.CloseIdleConnections)
-	return address, func(w http.ResponseWriter, request *http.Request) {
+	return address, path, func(w http.ResponseWriter, request *http.Request) {
 		t.Helper()
 		outbound, err := http.NewRequestWithContext(request.Context(), request.Method, "http://"+address+request.URL.RequestURI(), request.Body)
 		if err != nil {
@@ -147,7 +155,7 @@ func startFixtureServer(t *testing.T, appearanceOwnerID string) (string, func(ht
 	}
 }
 
-func runFixtureBrowser(t *testing.T, address, hostA, titleA, hostB, titleB, sessionToken, tenantID string) {
+func runFixtureBrowser(t *testing.T, address, hostA, titleA, hostB, titleB, sessionToken, tenantID, email, password string, buyer buyerLoginFixture) {
 	t.Helper()
 	if os.Getenv("PSYCHOLOGY_TEST_BROWSER") != "1" {
 		return
@@ -163,8 +171,13 @@ func runFixtureBrowser(t *testing.T, address, hostA, titleA, hostB, titleB, sess
 		"CHROME_BIN=" + os.Getenv("CHROME_BIN"),
 		"TMPDIR=" + os.TempDir(),
 		"PHASE1_BROWSER_FAIL_PROBE=" + os.Getenv("PHASE1_BROWSER_FAIL_PROBE"),
+		"PSYCHOLOGY_TEST_BROWSER_SCOPE=" + os.Getenv("PSYCHOLOGY_TEST_BROWSER_SCOPE"),
 		"PSYCHOLOGY_FIXTURE_SESSION=" + sessionToken,
 		"PSYCHOLOGY_FIXTURE_TENANT=" + tenantID,
+		"PSYCHOLOGY_FIXTURE_LOGIN_EMAIL=" + email,
+		"PSYCHOLOGY_FIXTURE_LOGIN_PASSWORD=" + password,
+		"PSYCHOLOGY_FIXTURE_BUYER_PHONE=" + buyer.phone,
+		"PSYCHOLOGY_FIXTURE_BUYER_OTP=" + buyer.code,
 	}
 	output, err := browser.CombinedOutput()
 	if err != nil {

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -23,6 +24,7 @@ type mockAuthQuerier struct {
 	identities  map[string]authdb.PanelIdentity
 	sessions    map[string]authdb.PanelSession
 	memberships map[string]authdb.Membership
+	deleteError error
 }
 
 func newMockAuthQuerier() *mockAuthQuerier {
@@ -79,6 +81,9 @@ func (m *mockAuthQuerier) GetPanelSessionByTokenHash(ctx context.Context, tokenH
 }
 
 func (m *mockAuthQuerier) DeletePanelSession(ctx context.Context, tokenHash string) error {
+	if m.deleteError != nil {
+		return m.deleteError
+	}
 	delete(m.sessions, tokenHash)
 	return nil
 }
@@ -384,6 +389,17 @@ func TestAuthHTTPHandlers(t *testing.T) {
 		t.Fatal("expected session_token cookie to be set")
 	}
 
+	var loginBody map[string]json.RawMessage
+	if err := json.Unmarshal(rrOk.Body.Bytes(), &loginBody); err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := loginBody["token"]; exists || bytes.Contains(rrOk.Body.Bytes(), []byte(sessionCookie.Value)) {
+		t.Error("login exposed the session credential in the response body")
+	}
+	if rrOk.Header().Get("Cache-Control") != "private, no-store" || rrWrong.Header().Get("Cache-Control") != "private, no-store" {
+		t.Error("panel login responses must be private and non-cacheable")
+	}
+
 	// 3. Call /admin/auth/me with cookie -> 200
 	reqMe := httptest.NewRequest(http.MethodGet, "/admin/auth/me", nil)
 	reqMe.AddCookie(sessionCookie)
@@ -396,6 +412,7 @@ func TestAuthHTTPHandlers(t *testing.T) {
 	// 4. Logout -> 200 + cleared cookie
 	reqLogout := httptest.NewRequest(http.MethodPost, "/admin/auth/logout", nil)
 	reqLogout.AddCookie(sessionCookie)
+	reqLogout.Header.Set("Content-Type", "application/json")
 	rrLogout := httptest.NewRecorder()
 	r.ServeHTTP(rrLogout, reqLogout)
 	if rrLogout.Code != http.StatusOK {
@@ -461,5 +478,73 @@ func TestAuthCookie_SecureFlag(t *testing.T) {
 	}
 	if !prodCookie.Secure {
 		t.Errorf("expected prod cookie to have Secure=true, got false")
+	}
+}
+
+func TestPanelLogoutRevokesSelectedCredential(t *testing.T) {
+	q := newMockAuthQuerier()
+	service := auth.NewService(q)
+	user := uuid.New()
+	q.identities[user.String()] = authdb.PanelIdentity{ID: toPgUUID(user), Status: "active"}
+	handler := auth.NewHandler(service)
+	handler.SetCookieSecure(true)
+	router := chi.NewRouter()
+	handler.MountRoutes(router)
+	seed := func(token string) {
+		t.Helper()
+		_, err := q.CreatePanelSession(context.Background(), authdb.CreatePanelSessionParams{
+			ID: toPgUUID(uuid.New()), UserID: toPgUUID(user), TokenHash: auth.HashToken(token),
+			ExpiresAt: pgtype.Timestamptz{Time: time.Now().Add(time.Hour), Valid: true},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	send := func(cookie, bearer, site string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/admin/auth/logout", nil)
+		if cookie != "" {
+			req.AddCookie(&http.Cookie{Name: "session_token", Value: cookie})
+		}
+		if bearer != "" {
+			req.Header.Set("Authorization", "Bearer "+bearer)
+		}
+		req.Header.Set("Sec-Fetch-Site", site)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		return rec
+	}
+	seed("cookie-fixture")
+	seed("bearer-fixture")
+	if res := send("cookie-fixture", "", "cross-site"); res.Code != http.StatusForbidden {
+		t.Errorf("cross-site logout: %d", res.Code)
+	}
+	q.deleteError = errors.New("fixture database error")
+	if res := send("cookie-fixture", "", "same-origin"); res.Code != http.StatusInternalServerError ||
+		res.Header().Get("Set-Cookie") != "" || res.Header().Get("Cache-Control") != "private, no-store" {
+		t.Errorf("failed logout returned status %d or mutated the cookie", res.Code)
+	}
+	if _, err := service.ValidateSession(context.Background(), "cookie-fixture"); err != nil {
+		t.Fatal(err)
+	}
+	q.deleteError = nil
+	res := send("cookie-fixture", "bearer-fixture", "same-origin")
+	cookies := res.Result().Cookies()
+	if res.Code != http.StatusOK || len(cookies) != 1 || cookies[0].Name != "session_token" ||
+		cookies[0].Path != "/" || cookies[0].Domain != "" || !cookies[0].Secure || !cookies[0].HttpOnly ||
+		cookies[0].SameSite != http.SameSiteLaxMode || cookies[0].MaxAge >= 0 {
+		t.Errorf("cookie logout returned status %d or an invalid clearing cookie", res.Code)
+	}
+	if _, err := service.ValidateSession(context.Background(), "cookie-fixture"); err == nil {
+		t.Error("cookie session remained valid")
+	}
+	if _, err := service.ValidateSession(context.Background(), "bearer-fixture"); err != nil {
+		t.Fatal("logout revoked a different credential")
+	}
+	if res := send("", "bearer-fixture", ""); res.Code != http.StatusOK {
+		t.Errorf("Bearer logout: %d", res.Code)
+	}
+	if _, err := service.ValidateSession(context.Background(), "bearer-fixture"); err == nil {
+		t.Error("Bearer session remained valid")
 	}
 }

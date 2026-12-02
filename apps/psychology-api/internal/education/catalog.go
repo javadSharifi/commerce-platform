@@ -49,12 +49,11 @@ func InvalidateCatalog(ctx context.Context, tx pgx.Tx, tenantID uuid.UUID, paths
 	if err != nil {
 		return err
 	}
+	hosts := make([]string, 0, len(domains))
 	for _, domain := range domains {
 		if domain.IsVerified {
-			if err := cache.InsertCacheInvalidationEvent(ctx, tx, tenantID, "education.updated", domain.Host, paths); err != nil {
-				return err
-			}
+			hosts = append(hosts, domain.Host)
 		}
 	}
-	return nil
+	return cache.InsertCacheInvalidationEventsForHosts(ctx, tx, tenantID, "education.updated", hosts, paths)
 }

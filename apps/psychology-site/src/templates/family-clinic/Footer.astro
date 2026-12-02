@@ -1,0 +1,73 @@
+---
+import type { FooterVM } from '../view-models.js';
+
+interface Props extends FooterVM {}
+
+const { clinicName, copyrightYear, description, phone, address, officeHours } = Astro.props;
+const telHref = phone ? `tel:${phone.replace(/[^+\d]/g, '')}` : undefined;
+---
+
+<footer class="w-full bg-neutral text-neutral-content mt-16 border-t border-base-300/20">
+  <div class="site-container py-12 md:py-16">
+    <div class="grid grid-cols-1 md:grid-cols-12 gap-8 lg:gap-10 border-b border-neutral-content/15 pb-10">
+      <div class="md:col-span-5 flex flex-col gap-4">
+        <div class="flex items-center gap-3">
+          <span class="inline-flex items-center justify-center w-10 h-10 rounded-full bg-primary text-primary-content shrink-0">
+            <svg xmlns="http://www.w3.org/2000/svg" class="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true">
+              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" d="M12 4.5a6.5 6.5 0 0 0-6.5 6.5c0 2.15 1.04 4.06 2.65 5.25.55.41.85 1.08.85 1.77V19.5h6v-1.48c0-.69.3-1.36.85-1.77A6.49 6.49 0 0 0 18.5 11 6.5 6.5 0 0 0 12 4.5Z" />
+              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" d="M9.5 19.5h5M12 8.5v4m-2-2h4" />
+            </svg>
+          </span>
+          <span class="text-lg font-bold text-neutral-content">{clinicName}</span>
+        </div>
+        {description && (
+          <p class="text-sm text-neutral-content/80 leading-relaxed max-w-md text-pretty">
+            {description}
+          </p>
+        )}
+      </div>
+
+      <nav class="md:col-span-3 flex flex-col gap-3" aria-labelledby="fc-footer-links">
+        <h2 id="fc-footer-links" class="text-sm font-bold text-neutral-content">دسترسی سریع</h2>
+        <ul class="flex flex-col gap-2 text-sm text-neutral-content/80">
+          <li><a href="/" class="hover:text-neutral-content transition-colors">صفحه اصلی</a></li>
+          <li><a href="/therapists" class="hover:text-neutral-content transition-colors">مشاوران و درمانگران</a></li>
+          <li><a href="/booking" class="hover:text-neutral-content transition-colors">رزرو نوبت آنلاین و حضوری</a></li>
+          <li><a href="/courses" class="hover:text-neutral-content transition-colors">دوره‌های آموزشی</a></li>
+          <li><a href="/workshops" class="hover:text-neutral-content transition-colors">کارگاه‌های تخصصی</a></li>
+          <li><a href="/blog" class="hover:text-neutral-content transition-colors">مجله و مقالات</a></li>
+          <li><a href="/about" class="hover:text-neutral-content transition-colors">درباره و تماس با ما</a></li>
+        </ul>
+      </nav>
+
+      <div class="md:col-span-4 flex flex-col gap-3">
+        <h2 class="text-sm font-bold text-neutral-content">نشانی و ساعات پاسخگویی</h2>
+        <address class="flex flex-col gap-2.5 text-sm not-italic text-neutral-content/80">
+          {address && (
+            <p class="leading-relaxed">{address}</p>
+          )}
+          {officeHours && (
+            <p class="leading-relaxed whitespace-pre-line">{officeHours}</p>
+          )}
+          {phone && (
+            <p class="pt-1">
+              {telHref ? (
+                <a href={telHref} class="inline-flex items-center gap-2 font-semibold text-neutral-content hover:underline">
+                  <span>تلفن نوبت‌دهی:</span>
+                  <bdi dir="ltr">{phone}</bdi>
+                </a>
+              ) : (
+                <span>تلفن نوبت‌دهی: <bdi dir="ltr">{phone}</bdi></span>
+              )}
+            </p>
+          )}
+        </address>
+      </div>
+    </div>
+
+    <div class="pt-6 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs text-neutral-content/70">
+      <p>© {copyrightYear} {clinicName} — تمامی حقوق محفوظ است.</p>
+      <a href="/account/courses" class="hover:text-neutral-content transition-colors">ورود به پنل مراجع</a>
+    </div>
+  </div>
+</footer>

@@ -80,3 +80,19 @@ sql:
         package: "reportsdb"
         out: "internal/reports/reportsdb"
         sql_package: "pgx/v5"
+  - engine: "postgresql"
+    schema: "migrations"
+    queries: "internal/platform/cache/queries.sql"
+    gen:
+      go:
+        package: "cachedb"
+        out: "internal/platform/cache/cachedb"
+        sql_package: "pgx/v5"
+  - engine: "postgresql"
+    schema: "migrations"
+    queries: "internal/platform/retention/queries.sql"
+    gen:
+      go:
+        package: "retentiondb"
+        out: "internal/platform/retention/retentiondb"
+        sql_package: "pgx/v5"

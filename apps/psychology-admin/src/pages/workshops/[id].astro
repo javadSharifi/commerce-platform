@@ -1,104 +1,53 @@
 ---
 import AdminLayout from '../../layouts/AdminLayout.astro';
+import type { AdminRegistrationItem, AdminWorkshopDetail } from '@psychology/api-client';
+import {
+  createVerifiedAdminClient,
+  mapAdminUpstreamError,
+  PRIVATE_PAGE_NO_STORE,
+} from '../../lib/admin-context.js';
+
+Astro.response.headers.set('Cache-Control', PRIVATE_PAGE_NO_STORE);
 
 const { id } = Astro.params;
+const client = createVerifiedAdminClient(Astro.request, Astro.locals);
 
-// Fallback sample data for SSR/preview
-const fallbackWorkshop = {
-  id: id || 'f47ac10b-58cc-4372-a567-0e02b2c3d479',
-  title: 'کارگاه روان‌درمانی تحلیلی و تنظیم هیجان',
-  slug: 'analytic-psychotherapy-workshop',
-  description: 'در این کارگاه چهار ساعته، به بررسی الگوهای دفاعی ناخودآگاه، شناسایی تله‌های هیجانی و تکنیک‌های عملی تنظیم خشم و اضطراب می‌پردازیم.',
-  instructor_name: 'دکتر مریم علوی',
-  topic: '',
-  starts_at: '2026-12-10T14:00:00Z',
-  ends_at: '2026-12-10T18:00:00Z',
-  registration_deadline: '2026-12-09T23:59:00Z',
-  location: 'تهران، سالن کنفرانس کلینیک مهر',
-  capacity: 20,
-  confirmed_count: 14,
-  pending_count: 2,
-  price_rials: 5000000,
-  status: 'published',
-  created_at: '2026-11-20T10:00:00Z',
-  updated_at: '2026-11-20T10:00:00Z',
-};
+let workshop: AdminWorkshopDetail | null = null;
+let registrations: AdminRegistrationItem[] = [];
+let workshopError: { status: number; message: string } | null = null;
+let registrationsError: string | null = null;
 
-const fallbackRegistrations = [
-  {
-    id: 'reg-001-uuid',
-    guest_name: 'سارا محمدی',
-    guest_phone: '09121112233',
-    status: 'confirmed',
-    purchase_id: 'pur-001-uuid',
-    expires_at: null,
-    created_at: '2026-11-20T11:30:00Z',
-  },
-  {
-    id: 'reg-002-uuid',
-    guest_name: 'امیرحسین رضایی',
-    guest_phone: '09359998877',
-    status: 'pending_payment',
-    purchase_id: 'pur-002-uuid',
-    expires_at: '2026-11-21T14:15:00Z',
-    created_at: '2026-11-21T14:00:00Z',
-  },
-  {
-    id: 'reg-003-uuid',
-    guest_name: 'نیلوفر کاظمی',
-    guest_phone: '09123334455',
-    status: 'expired',
-    purchase_id: null,
-    expires_at: '2026-11-20T16:15:00Z',
-    created_at: '2026-11-20T16:00:00Z',
-  },
-  {
-    id: 'reg-004-uuid',
-    guest_name: 'مهدی حسینی',
-    guest_phone: '09194445566',
-    status: 'cancelled',
-    purchase_id: null,
-    expires_at: null,
-    created_at: '2026-11-20T09:00:00Z',
-  },
-];
+if (!client) {
+  workshopError = { status: 401, message: 'نشست کاربری یا مطب فعال معتبر یافت نشد.' };
+} else if (!id) {
+  workshopError = { status: 400, message: 'شناسهٔ کارگاه نامعتبر است.' };
+} else {
+  const [wResult, rResult] = await Promise.allSettled([
+    client.getAdminWorkshop(id),
+    client.listAdminRegistrations(id),
+  ]);
 
-let workshop = fallbackWorkshop;
-let registrations = fallbackRegistrations;
-
-const apiBase = import.meta.env.INTERNAL_API_URL || import.meta.env.PUBLIC_API_URL || 'http://localhost:8080';
-const sessionToken = Astro.cookies.get('session_token')?.value;
-const host = Astro.request.headers.get('host') || 'localhost:3001';
-
-if (sessionToken && id) {
-  try {
-    const [wRes, rRes] = await Promise.all([
-      fetch(`${apiBase}/v1/admin/workshops/${id}`, {
-        headers: {
-          Host: host,
-          Cookie: `session_token=${sessionToken}`,
-        },
-        signal: AbortSignal.timeout(1500),
-      }),
-      fetch(`${apiBase}/v1/admin/workshops/${id}/registrations`, {
-        headers: {
-          Host: host,
-          Cookie: `session_token=${sessionToken}`,
-        },
-        signal: AbortSignal.timeout(1500),
-      }),
-    ]);
-    if (wRes.ok) {
-      const wData = await wRes.json();
-      if (wData && wData.id) workshop = wData;
-    }
-    if (rRes.ok) {
-      const rData = await rRes.json();
-      if (Array.isArray(rData)) registrations = rData;
-    }
-  } catch {
-    // Keep fallback
+  if (wResult.status === 'fulfilled' && wResult.value && wResult.value.id) {
+    workshop = wResult.value;
+  } else {
+    const reason = wResult.status === 'rejected' ? wResult.reason : new Error('Invalid workshop response');
+    const mapped = mapAdminUpstreamError(reason);
+    workshopError = { status: mapped.status, message: mapped.message };
   }
+
+  if (rResult.status === 'fulfilled' && Array.isArray(rResult.value)) {
+    registrations = rResult.value;
+  } else if (rResult.status === 'rejected') {
+    const mappedReg = mapAdminUpstreamError(rResult.reason);
+    registrationsError = mappedReg.message;
+  } else {
+    registrationsError = 'پاسخ فهرست شرکت‌کنندگان نامعتبر است.';
+  }
+}
+
+if (workshopError || !workshop) {
+  Astro.response.status = workshopError?.status || 502;
+  Astro.response.headers.set('Cache-Control', PRIVATE_PAGE_NO_STORE);
 }
 
 function formatDateTehran(dateStr: string) {
@@ -149,302 +98,372 @@ function getRegBadge(st: string) {
   }
 }
 
-const statusBadge = getStatusBadge(workshop.status);
-const activeReservations = workshop.confirmed_count + workshop.pending_count;
-const remainingSeats = Math.max(0, workshop.capacity - activeReservations);
+const statusBadge = workshop ? getStatusBadge(workshop.status) : null;
+const activeReservations = workshop ? workshop.confirmed_count + workshop.pending_count : 0;
+const remainingSeats = workshop ? Math.max(0, workshop.capacity - activeReservations) : 0;
 ---
 
-<AdminLayout title={`مدیریت کارگاه: ${workshop.title}`} currentNav="workshops">
+<AdminLayout title={workshop ? `مدیریت کارگاه: ${workshop.title}` : 'مدیریت کارگاه'} currentNav="workshops">
   <div class="mb-4">
     <a href="/workshops" class="btn btn-ghost btn-xs text-base-content/70">
       ← بازگشت به فهرست کارگاه‌ها
     </a>
   </div>
 
-  <!-- Header Banner -->
-  <div class="card bg-base-100 border border-base-200 rounded-box p-6 shadow-xs mb-6">
-    <div class="flex justify-between items-start flex-wrap gap-4 mb-5">
-      <div>
-        <div class="flex items-center gap-3 mb-2 flex-wrap">
-          <h1 class="text-xl font-bold text-base-content">
-            {workshop.title}
-          </h1>
-          <span class={`badge ${statusBadge.badgeClass} badge-sm font-medium`}>
-            {statusBadge.text}
+  {(!workshop || workshopError) ? (
+    <div id="workshop-unavailable" role="alert" class="alert alert-error shadow-xs text-sm max-w-2xl">
+      <span>{workshopError?.message || 'بارگذاری اطلاعات کارگاه از سرویس اصلی ناموفق بود.'}</span>
+    </div>
+  ) : (
+    <>
+      <div id="workshop-action-msg" role="alert" class="hidden alert text-xs font-medium mb-4"></div>
+
+      <!-- Header Banner -->
+      <div class="card bg-base-100 border border-base-200 rounded-box p-6 shadow-xs mb-6">
+        <div class="flex justify-between items-start flex-wrap gap-4 mb-5">
+          <div>
+            <div class="flex items-center gap-3 mb-2 flex-wrap">
+              <h2 class="text-xl font-bold text-base-content" id="workshop-title">
+                {workshop.title}
+              </h2>
+              {statusBadge && (
+                <span id="workshop-status-badge" class={`badge ${statusBadge.badgeClass} badge-sm font-medium`}>
+                  {statusBadge.text}
+                </span>
+              )}
+            </div>
+            <p class="text-xs text-base-content/70">
+              مدرس: <strong class="text-base-content">{workshop.instructor_name}</strong> |
+              محل: <strong class="text-base-content">{workshop.location}</strong>
+            </p>
+          </div>
+
+          <!-- Action Buttons -->
+          <div class="flex gap-2 flex-wrap" id="action-buttons">
+            {workshop.status === 'draft' && (
+              <button id="btn-publish" type="button" class="btn btn-success btn-sm font-medium">
+                انتشار کارگاه در وب‌سایت
+              </button>
+            )}
+
+            {workshop.status === 'published' && (
+              <button id="btn-close" type="button" class="btn btn-warning btn-sm font-medium">
+                پایان مهلت ثبت‌نام (بستن)
+              </button>
+            )}
+
+            {workshop.status !== 'cancelled' && (
+              <button id="btn-cancel" type="button" class="btn btn-error btn-outline btn-sm font-medium">
+                لغو کل کارگاه (مالک)
+              </button>
+            )}
+          </div>
+        </div>
+
+        <!-- Quick Stats -->
+        <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3 pt-4 border-t border-base-200">
+          <div class="bg-base-200/50 p-3 rounded-lg">
+            <span class="block text-xs text-base-content/70 mb-0.5">ظرفیت کل صندلی‌ها</span>
+            <strong class="text-base font-bold text-base-content">{workshop.capacity} نفر</strong>
+          </div>
+          <div class="bg-success/10 p-3 rounded-lg text-success">
+            <span class="block text-xs opacity-80 mb-0.5">ثبت‌نام‌های قطعی</span>
+            <strong class="text-base font-bold">{workshop.confirmed_count} نفر</strong>
+          </div>
+          <div class="bg-info/10 p-3 rounded-lg text-info">
+            <span class="block text-xs opacity-80 mb-0.5">رزروهای موقت درگاه</span>
+            <strong class="text-base font-bold">{workshop.pending_count} نفر</strong>
+          </div>
+          <div class="bg-secondary/10 p-3 rounded-lg text-secondary">
+            <span class="block text-xs opacity-80 mb-0.5">صندلی‌های خالی</span>
+            <strong class="text-base font-bold">{remainingSeats} صندلی</strong>
+          </div>
+          <div class="bg-base-200/50 p-3 rounded-lg">
+            <span class="block text-xs text-base-content/70 mb-0.5">شهریه هر نفر</span>
+            <strong class="text-base font-bold text-primary">{formatPriceToman(workshop.price_rials)}</strong>
+          </div>
+        </div>
+      </div>
+
+      <!-- Capacity Management Card -->
+      <div class="card bg-base-100 border border-base-200 rounded-box p-6 shadow-xs mb-6 max-w-xl">
+        <h3 class="text-sm font-bold text-base-content mb-1">
+          ظرفیت و موضوع کارگاه
+        </h3>
+        <p class="text-xs text-base-content/70 mb-4">
+          طبق قوانین سامانه، کاهش ظرفیت به کمتر از مجموع ثبت‌نام‌های قطعی و رزروهای موقت فعال ({activeReservations} صندلی) مجاز نمی‌باشد.
+        </p>
+
+        <form id="capacity-form" class="flex flex-wrap items-end gap-3" novalidate>
+          <div class="flex-1">
+            <label for="capacity-input" class="block text-xs font-medium text-base-content/80 mb-1">
+              ظرفیت جدید (حداقل {activeReservations})
+            </label>
+            <input
+              id="capacity-input"
+              name="capacity"
+              type="number"
+              min={activeReservations}
+              value={workshop.capacity}
+              class="input input-bordered input-sm w-full"
+            />
+          </div>
+          <div class="flex-1">
+            <label for="topic-input" class="block text-xs font-medium text-base-content/80 mb-1">موضوع آموزش (اختیاری)</label>
+            <input id="topic-input" name="topic" type="text" maxlength="80" value={workshop.topic ?? ''} class="input input-bordered input-sm w-full" />
+          </div>
+          <button id="capacity-submit-btn" type="submit" class="btn btn-primary btn-sm font-medium">
+            ذخیره
+          </button>
+        </form>
+        <div id="capacity-msg" role="alert" class="hidden mt-3 text-xs font-medium"></div>
+      </div>
+
+      <!-- Attendees / Registrations List -->
+      <div class="card bg-base-100 border border-base-200 rounded-box shadow-xs overflow-x-auto">
+        <div class="p-4 sm:p-5 border-b border-base-200 flex justify-between items-center flex-wrap gap-2">
+          <h3 class="text-sm font-bold text-base-content">
+            فهرست ثبت‌نام‌کنندگان و شرکت‌کنندگان ({registrationsError ? '—' : `${registrations.length} رکورد`})
+          </h3>
+          <span class="text-xs text-base-content/60">
+            امکان لغو ثبت‌نام و آزادسازی فوری صندلی توسط مسئول پذیرش یا مالک
           </span>
         </div>
-        <p class="text-xs text-base-content/70">
-          مدرس: <strong class="text-base-content">{workshop.instructor_name}</strong> |
-          محل: <strong class="text-base-content">{workshop.location}</strong>
-        </p>
-      </div>
 
-      <!-- Action Buttons -->
-      <div class="flex gap-2 flex-wrap" id="action-buttons">
-        {workshop.status === 'draft' && (
-          <button id="btn-publish" class="btn btn-success btn-sm font-medium">
-            انتشار کارگاه در وب‌سایت
-          </button>
+        {registrationsError ? (
+          <div id="registrations-unavailable" role="alert" class="m-4 alert alert-warning text-xs font-medium">
+            <span>{registrationsError}</span>
+          </div>
+        ) : registrations.length === 0 ? (
+          <div id="registrations-empty" class="p-6 text-center text-xs text-base-content/60">
+            هنوز ثبت‌نامی برای این کارگاه ثبت نشده است.
+          </div>
+        ) : (
+          <table class="table table-zebra w-full text-start text-xs">
+            <thead>
+              <tr class="bg-base-200/50 text-base-content/70">
+                <th>نام شرکت‌کننده</th>
+                <th>شماره همراه</th>
+                <th>وضعیت ثبت‌نام</th>
+                <th>زمان ثبت‌نام</th>
+                <th>مهلت انقضای رزرو</th>
+                <th class="text-end">عملیات پذیرش</th>
+              </tr>
+            </thead>
+            <tbody>
+              {registrations.map((reg) => {
+                const badge = getRegBadge(reg.status);
+                const isCancelable = reg.status === 'confirmed' || reg.status === 'pending_payment';
+                return (
+                  <tr class="hover">
+                    <td class="font-bold text-base-content">
+                      {reg.guest_name}
+                    </td>
+                    <td class="font-mono text-base-content/80" dir="ltr">
+                      {reg.guest_phone}
+                    </td>
+                    <td>
+                      <span class={`badge ${badge.badgeClass} badge-xs font-medium`}>
+                        {badge.text}
+                      </span>
+                    </td>
+                    <td class="text-base-content/70">
+                      {formatDateTehran(reg.created_at)}
+                    </td>
+                    <td class="text-base-content/70">
+                      {reg.expires_at ? formatDateTehran(reg.expires_at) : '—'}
+                    </td>
+                    <td class="text-end">
+                      {isCancelable ? (
+                        <button
+                          type="button"
+                          class="btn-cancel-reg btn btn-error btn-outline btn-xs font-medium"
+                          data-reg-id={reg.id}
+                          data-guest-name={reg.guest_name}
+                        >
+                          لغو ثبت‌نام و آزادسازی صندلی
+                        </button>
+                      ) : (
+                        <span class="text-base-content/40 text-[11px]">غیرفعال</span>
+                      )}
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
         )}
-
-        {workshop.status === 'published' && (
-          <button id="btn-close" class="btn btn-warning btn-sm font-medium">
-            پایان مهلت ثبت‌نام (بستن)
-          </button>
-        )}
-
-        {workshop.status !== 'cancelled' && (
-          <button id="btn-cancel" class="btn btn-error btn-outline btn-sm font-medium">
-            لغو کل کارگاه (مالک)
-          </button>
-        )}
       </div>
-    </div>
 
-    <!-- Quick Stats -->
-    <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3 pt-4 border-t border-base-200">
-      <div class="bg-base-200/50 p-3 rounded-lg">
-        <span class="block text-xs text-base-content/70 mb-0.5">ظرفیت کل صندلی‌ها</span>
-        <strong class="text-base font-bold text-base-content">{workshop.capacity} نفر</strong>
-      </div>
-      <div class="bg-success/10 p-3 rounded-lg text-success">
-        <span class="block text-xs opacity-80 mb-0.5">ثبت‌نام‌های قطعی</span>
-        <strong class="text-base font-bold">{workshop.confirmed_count} نفر</strong>
-      </div>
-      <div class="bg-info/10 p-3 rounded-lg text-info">
-        <span class="block text-xs opacity-80 mb-0.5">رزروهای موقت درگاه</span>
-        <strong class="text-base font-bold">{workshop.pending_count} نفر</strong>
-      </div>
-      <div class="bg-secondary/10 p-3 rounded-lg text-secondary">
-        <span class="block text-xs opacity-80 mb-0.5">صندلی‌های خالی</span>
-        <strong class="text-base font-bold">{remainingSeats} صندلی</strong>
-      </div>
-      <div class="bg-base-200/50 p-3 rounded-lg">
-        <span class="block text-xs text-base-content/70 mb-0.5">شهریه هر نفر</span>
-        <strong class="text-base font-bold text-primary">{formatPriceToman(workshop.price_rials)}</strong>
-      </div>
-    </div>
-  </div>
+      <script define:vars={{ workshopId: workshop.id }}>
+        const actionMsg = document.getElementById('workshop-action-msg');
+        let mutationInFlight = false;
 
-  <!-- Capacity Management Card -->
-  <div class="card bg-base-100 border border-base-200 rounded-box p-6 shadow-xs mb-6 max-w-xl">
-    <h3 class="text-sm font-bold text-base-content mb-1">
-      ظرفیت و موضوع کارگاه
-    </h3>
-    <p class="text-xs text-base-content/70 mb-4">
-      طبق قوانین سامانه، کاهش ظرفیت به کمتر از مجموع ثبت‌نام‌های قطعی و رزروهای موقت فعال ({activeReservations} صندلی) مجاز نمی‌باشد.
-    </p>
-
-    <form id="capacity-form" class="flex flex-wrap items-end gap-3">
-      <div class="flex-1">
-        <label for="capacity-input" class="block text-xs font-medium text-base-content/80 mb-1">
-          ظرفیت جدید (حداقل {activeReservations})
-        </label>
-        <input
-          id="capacity-input"
-          type="number"
-          min={activeReservations}
-          value={workshop.capacity}
-          class="input input-bordered input-sm w-full"
-        />
-      </div>
-      <div class="flex-1">
-        <label for="topic-input" class="block text-xs font-medium text-base-content/80 mb-1">موضوع آموزش (اختیاری)</label>
-        <input id="topic-input" type="text" maxlength="80" value={workshop.topic} class="input input-bordered input-sm w-full" />
-      </div>
-      <button type="submit" class="btn btn-primary btn-sm font-medium">
-        ذخیره
-      </button>
-    </form>
-    <div id="capacity-msg" class="hidden mt-3 text-xs font-medium"></div>
-  </div>
-
-  <!-- Attendees / Registrations List -->
-  <div class="card bg-base-100 border border-base-200 rounded-box shadow-xs overflow-x-auto">
-    <div class="p-4 sm:p-5 border-b border-base-200 flex justify-between items-center flex-wrap gap-2">
-      <h3 class="text-sm font-bold text-base-content">
-        فهرست ثبت‌نام‌کنندگان و شرکت‌کنندگان ({registrations.length} رکورد)
-      </h3>
-      <span class="text-xs text-base-content/60">
-        امکان لغو ثبت‌نام و آزادسازی فوری صندلی توسط مسئول پذیرش یا مالک
-      </span>
-    </div>
-
-    <table class="table table-zebra w-full text-start text-xs">
-      <thead>
-        <tr class="bg-base-200/50 text-base-content/70">
-          <th>نام شرکت‌کننده</th>
-          <th>شماره همراه</th>
-          <th>وضعیت ثبت‌نام</th>
-          <th>زمان ثبت‌نام</th>
-          <th>مهلت انقضای رزرو</th>
-          <th class="text-end">عملیات پذیرش</th>
-        </tr>
-      </thead>
-      <tbody>
-        {registrations.map((reg) => {
-          const badge = getRegBadge(reg.status);
-          const isCancelable = reg.status === 'confirmed' || reg.status === 'pending_payment';
-          return (
-            <tr class="hover">
-              <td class="font-bold text-base-content">
-                {reg.guest_name}
-              </td>
-              <td class="font-mono text-base-content/80" dir="ltr">
-                {reg.guest_phone}
-              </td>
-              <td>
-                <span class={`badge ${badge.badgeClass} badge-xs font-medium`}>
-                  {badge.text}
-                </span>
-              </td>
-              <td class="text-base-content/70">
-                {formatDateTehran(reg.created_at)}
-              </td>
-              <td class="text-base-content/70">
-                {reg.expires_at ? formatDateTehran(reg.expires_at) : '—'}
-              </td>
-              <td class="text-end">
-                {isCancelable ? (
-                  <button
-                    class="btn-cancel-reg btn btn-error btn-outline btn-xs font-medium"
-                    data-reg-id={reg.id}
-                    data-guest-name={reg.guest_name}
-                  >
-                    لغو ثبت‌نام و آزادسازی صندلی
-                  </button>
-                ) : (
-                  <span class="text-base-content/40 text-[11px]">غیرفعال</span>
-                )}
-              </td>
-            </tr>
-          );
-        })}
-      </tbody>
-    </table>
-  </div>
-
-  <script define:vars={{ workshopId: workshop.id, activeReservations }}>
-    // Action: Publish
-    const btnPublish = document.getElementById('btn-publish');
-    if (btnPublish) {
-      btnPublish.addEventListener('click', async () => {
-        if (!confirm('آیا از انتشار این کارگاه در وب‌سایت مطمئن هستید؟ پس از انتشار متقاضیان امکان ثبت‌نام خواهند داشت.')) return;
-        try {
-          const res = await fetch(`/v1/admin/workshops/${workshopId}/publish`, { method: 'POST' });
-          if (res.ok) window.location.reload();
-          else alert('خطا در انتشار کارگاه.');
-        } catch {
-          alert('خطا در ارتباط با سرور.');
+        function showActionBanner(message, isSuccess) {
+          if (!actionMsg) return;
+          actionMsg.textContent = message;
+          actionMsg.className = `alert text-xs font-medium mb-4 ${isSuccess ? 'alert-success' : 'alert-error'}`;
         }
-      });
-    }
 
-    // Action: Close
-    const btnClose = document.getElementById('btn-close');
-    if (btnClose) {
-      btnClose.addEventListener('click', async () => {
-        if (!confirm('آیا مایل به پایان مهلت ثبت‌نام هستید؟ پس از بستن، ثبت‌نام جدید پذیرفته نمی‌شود.')) return;
-        try {
-          const res = await fetch(`/v1/admin/workshops/${workshopId}/close`, { method: 'POST' });
-          if (res.ok) window.location.reload();
-          else alert('خطا در بستن ثبت‌نام کارگاه.');
-        } catch {
-          alert('خطا در ارتباط با سرور.');
+        function hideActionBanner() {
+          if (!actionMsg) return;
+          actionMsg.className = 'hidden alert text-xs font-medium mb-4';
         }
-      });
-    }
 
-    // Action: Cancel Workshop (Owner only)
-    const btnCancel = document.getElementById('btn-cancel');
-    if (btnCancel) {
-      btnCancel.addEventListener('click', async () => {
-        const confirmed = confirm(
-          'هشدار جدی: آیا از لغو کامل کارگاه اطمینان دارید؟\n' +
-          'با لغو کارگاه، تمام صندلی‌های فعال آزاد شده و خریدهای پرداخت‌شده به صف پیگیری بازپرداخت (refund_required) مالک منتقل می‌گردند.'
-        );
-        if (!confirmed) return;
+        async function parseErrorMessage(res, fallback) {
+          const data = await res.json().catch(() => null);
+          return (data && typeof data.message === 'string' && data.message) ? data.message : fallback;
+        }
 
-        try {
-          const res = await fetch(`/v1/admin/workshops/${workshopId}/cancel`, { method: 'POST' });
-          if (res.ok) window.location.reload();
-          else {
-            const data = await res.json().catch(() => ({}));
-            alert(data.message || 'خطا در لغو کارگاه. فقط مالک دسترسی این عملیات را دارد.');
+        async function runWorkshopPost(btn, endpoint, pendingLabel, successMessage, fallbackError) {
+          if (mutationInFlight || !btn) return;
+          mutationInFlight = true;
+          hideActionBanner();
+          const originalLabel = btn.textContent || '';
+          btn.disabled = true;
+          btn.textContent = pendingLabel;
+
+          let succeeded = false;
+          try {
+            const res = await fetch(endpoint, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: '{}',
+            });
+            if (res.ok) {
+              succeeded = true;
+              showActionBanner(successMessage, true);
+              window.location.reload();
+              return;
+            }
+            const errText = await parseErrorMessage(res, fallbackError);
+            showActionBanner(errText, false);
+          } catch {
+            showActionBanner('خطا در برقراری ارتباط با سرور.', false);
+          } finally {
+            if (!succeeded) {
+              mutationInFlight = false;
+              btn.disabled = false;
+              btn.textContent = originalLabel;
+            }
           }
-        } catch {
-          alert('خطا در ارتباط با سرور.');
-        }
-      });
-    }
-
-    // Capacity Form
-    const capForm = document.getElementById('capacity-form');
-    const capInput = document.getElementById('capacity-input');
-    const capMsg = document.getElementById('capacity-msg');
-    const topicInput = document.getElementById('topic-input');
-
-    if (capForm && capInput && capMsg && topicInput) {
-      capForm.addEventListener('submit', async (e) => {
-        e.preventDefault();
-        capMsg.classList.add('hidden');
-
-        const newCap = parseInt(capInput.value, 10);
-        if (newCap < activeReservations) {
-          capMsg.textContent = `کاهش ظرفیت به کمتر از ${activeReservations} صندلی فعال مجاز نمی‌باشد.`;
-          capMsg.className = 'mt-3 text-xs font-medium text-error block';
-          return;
         }
 
-        try {
-          const res = await fetch(`/v1/admin/workshops/${workshopId}`, {
-            method: 'PUT',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ capacity: newCap, topic: topicInput.value }),
+        const btnPublish = document.getElementById('btn-publish');
+        if (btnPublish instanceof HTMLButtonElement) {
+          btnPublish.addEventListener('click', () => {
+            runWorkshopPost(
+              btnPublish,
+              `/api/admin/workshops/${workshopId}/publish`,
+              'در حال انتشار...',
+              'کارگاه با موفقیت منتشر شد.',
+              'خطا در انتشار کارگاه.'
+            );
           });
-
-          if (res.ok) {
-            capMsg.textContent = 'تغییرات کارگاه ذخیره شد.';
-            capMsg.className = 'mt-3 text-xs font-medium text-success block';
-            setTimeout(() => window.location.reload(), 800);
-          } else {
-            const d = await res.json().catch(() => ({}));
-            capMsg.textContent = d.message || 'خطا در ذخیرهٔ تغییرات کارگاه.';
-            capMsg.className = 'mt-3 text-xs font-medium text-error block';
-          }
-        } catch {
-          capMsg.textContent = 'خطای ارتباط با سرور.';
-          capMsg.className = 'mt-3 text-xs font-medium text-error block';
-        }
-      });
-    }
-
-    // Cancel Individual Registration (Receptionist / Owner)
-    document.querySelectorAll('.btn-cancel-reg').forEach((btn) => {
-      btn.addEventListener('click', async () => {
-        const regId = btn.getAttribute('data-reg-id');
-        const guestName = btn.getAttribute('data-guest-name');
-
-        if (!confirm(`آیا از لغو ثبت‌نام «${guestName}» اطمینان دارید؟ صندلی مربوطه بلافاصله برای سایر متقاضیان آزاد خواهد شد.`)) {
-          return;
         }
 
-        try {
-          const res = await fetch(`/v1/admin/workshops/${workshopId}/registrations/${regId}/cancel`, {
-            method: 'POST',
+        const btnClose = document.getElementById('btn-close');
+        if (btnClose instanceof HTMLButtonElement) {
+          btnClose.addEventListener('click', () => {
+            runWorkshopPost(
+              btnClose,
+              `/api/admin/workshops/${workshopId}/close`,
+              'در حال بستن...',
+              'ثبت‌نام کارگاه بسته شد.',
+              'خطا در بستن ثبت‌نام کارگاه.'
+            );
           });
-
-          if (res.ok) {
-            alert('ثبت‌نام با موفقیت لغو و صندلی آزاد گردید.');
-            window.location.reload();
-          } else {
-            const d = await res.json().catch(() => ({}));
-            alert(d.message || 'خطا در لغو ثبت‌نام.');
-          }
-        } catch {
-          alert('خطا در ارتباط با سرور.');
         }
-      });
-    });
-  </script>
+
+        const btnCancel = document.getElementById('btn-cancel');
+        if (btnCancel instanceof HTMLButtonElement) {
+          btnCancel.addEventListener('click', () => {
+            runWorkshopPost(
+              btnCancel,
+              `/api/admin/workshops/${workshopId}/cancel`,
+              'در حال لغو...',
+              'کارگاه لغو شد و صف استرداد در صورت وجود ثبت گردید.',
+              'خطا در لغو کارگاه.'
+            );
+          });
+        }
+
+        const capForm = document.getElementById('capacity-form');
+        const capInput = document.getElementById('capacity-input');
+        const capMsg = document.getElementById('capacity-msg');
+        const topicInput = document.getElementById('topic-input');
+        const capSubmitBtn = document.getElementById('capacity-submit-btn');
+
+        if (
+          capForm instanceof HTMLFormElement &&
+          capInput instanceof HTMLInputElement &&
+          capMsg &&
+          topicInput instanceof HTMLInputElement &&
+          capSubmitBtn instanceof HTMLButtonElement
+        ) {
+          capForm.addEventListener('submit', async (e) => {
+            e.preventDefault();
+            if (mutationInFlight) return;
+            capMsg.className = 'hidden mt-3 text-xs font-medium';
+
+            const trimmedCap = capInput.value.trim();
+            const newCap = Number(trimmedCap);
+            if (!trimmedCap || !Number.isInteger(newCap) || newCap < 1) {
+              capMsg.textContent = 'ظرفیت کارگاه باید عدد صحیح مثبت باشد.';
+              capMsg.className = 'mt-3 text-xs font-medium text-error block';
+              return;
+            }
+
+            mutationInFlight = true;
+            const originalLabel = capSubmitBtn.textContent || 'ذخیره';
+            capSubmitBtn.disabled = true;
+            capSubmitBtn.textContent = 'در حال ذخیره...';
+            let succeeded = false;
+
+            try {
+              const res = await fetch(`/api/admin/workshops/${workshopId}`, {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ capacity: newCap, topic: topicInput.value }),
+              });
+
+              if (res.ok) {
+                succeeded = true;
+                capMsg.textContent = 'تغییرات کارگاه ذخیره شد.';
+                capMsg.className = 'mt-3 text-xs font-medium text-success block';
+                window.location.reload();
+                return;
+              }
+              capMsg.textContent = await parseErrorMessage(res, 'خطا در ذخیرهٔ تغییرات کارگاه.');
+              capMsg.className = 'mt-3 text-xs font-medium text-error block';
+            } catch {
+              capMsg.textContent = 'خطای ارتباط با سرور.';
+              capMsg.className = 'mt-3 text-xs font-medium text-error block';
+            } finally {
+              if (!succeeded) {
+                mutationInFlight = false;
+                capSubmitBtn.disabled = false;
+                capSubmitBtn.textContent = originalLabel;
+              }
+            }
+          });
+        }
+
+        document.querySelectorAll('.btn-cancel-reg').forEach((btn) => {
+          if (!(btn instanceof HTMLButtonElement)) return;
+          btn.addEventListener('click', () => {
+            const regId = btn.getAttribute('data-reg-id');
+            if (!regId) return;
+            runWorkshopPost(
+              btn,
+              `/api/admin/workshops/${workshopId}/registrations/${regId}/cancel`,
+              'در حال لغو...',
+              'ثبت‌نام لغو و صندلی آزاد شد.',
+              'خطا در لغو ثبت‌نام.'
+            );
+          });
+        });
+      </script>
+    </>
+  )}
 </AdminLayout>

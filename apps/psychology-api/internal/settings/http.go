@@ -31,11 +31,18 @@ func NewHandler(s *Service, dr *domain.Resolver, as *auth.Service) *Handler {
 }
 
 func (h *Handler) SetAppearanceOwnerUserID(id uuid.UUID) {
+	if id == uuid.Nil {
+		h.appearanceOwnerUserID = nil
+		return
+	}
 	h.appearanceOwnerUserID = &id
 }
 
 func (h *Handler) getAppearanceOwnerUserID() (uuid.UUID, bool) {
 	if h.appearanceOwnerUserID != nil {
+		if *h.appearanceOwnerUserID == uuid.Nil {
+			return uuid.Nil, false
+		}
 		return *h.appearanceOwnerUserID, true
 	}
 	raw := strings.TrimSpace(os.Getenv("APPEARANCE_OWNER_USER_ID"))
@@ -43,7 +50,7 @@ func (h *Handler) getAppearanceOwnerUserID() (uuid.UUID, bool) {
 		return uuid.Nil, false
 	}
 	id, err := uuid.Parse(raw)
-	if err != nil {
+	if err != nil || id == uuid.Nil {
 		return uuid.Nil, false
 	}
 	return id, true
@@ -247,6 +254,9 @@ func (h *Handler) handleUpdateAdminSite(w http.ResponseWriter, r *http.Request) 
 			return
 		case ErrInvalidPortrait:
 			writeJSONError(w, http.StatusBadRequest, "INVALID_PORTRAIT", "پرتره باید تصویر عمومی تأییدشدهٔ همین مطب باشد.")
+			return
+		case ErrInvalidAboutMedia:
+			writeJSONError(w, http.StatusBadRequest, "INVALID_ABOUT_MEDIA", "تصویر بخش درباره کلینیک باید تصویر عمومی تأییدشدهٔ همین مطب باشد.")
 			return
 		default:
 			writeJSONError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "خطا در به‌روزرسانی تنظیمات محتوایی.")

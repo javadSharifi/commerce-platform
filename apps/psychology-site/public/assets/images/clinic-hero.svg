@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 640" role="img" aria-label="تصویرسازی فضای آرام کلینیک">
+  <defs>
+    <linearGradient id="hc-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#E7F1F4"/>
+      <stop offset="55%" stop-color="#D7E6EC"/>
+      <stop offset="100%" stop-color="#CBE3DB"/>
+    </linearGradient>
+    <linearGradient id="hc-arch" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.92"/>
+      <stop offset="100%" stop-color="#F1F6F8" stop-opacity="0.88"/>
+    </linearGradient>
+  </defs>
+  <rect width="800" height="640" rx="32" fill="url(#hc-bg)"/>
+  <circle cx="640" cy="130" r="95" fill="#8FF3CE" fill-opacity="0.38"/>
+  <circle cx="145" cy="510" r="120" fill="#005C70" fill-opacity="0.08"/>
+  <!-- Sunlit Window Arch -->
+  <path d="M210 560V245c0-105 85-190 190-190s190 85 190 190v315H210Z" fill="url(#hc-arch)"/>
+  <path d="M242 560V250c0-87 71-158 158-158s158 71 158 158v310" fill="none" stroke="#BEC8CC" stroke-opacity="0.45" stroke-width="2"/>
+  <!-- Botanical leaves -->
+  <path d="M168 488c-8-62 12-122 52-164 16 54 4 114-36 158l-16 6Z" fill="#006C52" fill-opacity="0.82"/>
+  <path d="M204 494c14-56 54-102 104-122-4 54-36 102-88 124l-16-2Z" fill="#0F768E" fill-opacity="0.65"/>
+  <rect x="148" y="485" width="76" height="75" rx="16" fill="#995F22" fill-opacity="0.72"/>
+  <!-- Comfortable Sofa / Therapy Lounge -->
+  <rect x="275" y="395" width="320" height="125" rx="28" fill="#005C70"/>
+  <rect x="255" y="438" width="360" height="82" rx="22" fill="#0F768E"/>
+  <rect x="305" y="422" width="128" height="44" rx="14" fill="#D6F4FF" fill-opacity="0.9"/>
+  <rect x="445" y="422" width="128" height="44" rx="14" fill="#D6F4FF" fill-opacity="0.78"/>
+  <!-- Cushion & Warm Accent -->
+  <rect x="290" y="380" width="54" height="58" rx="14" fill="#FFECDE"/>
+  <!-- Coffee table -->
+  <rect x="330" y="538" width="210" height="14" rx="7" fill="#7C4709" fill-opacity="0.8"/>
+  <rect x="408" y="512" width="36" height="26" rx="8" fill="#FFFFFF" fill-opacity="0.95"/>
+  <!-- Subtle floor line -->
+  <line x1="90" y1="560" x2="710" y2="560" stroke="#005C70" stroke-opacity="0.16" stroke-width="4" stroke-linecap="round"/>
+</svg>

@@ -22,7 +22,7 @@
    - اکشن‌ها و وضعیت‌ها: `btn-primary`, `btn-secondary`, `badge-success`, `alert-error`
 3. **قانون اجباری RTL (پراپرتی‌های منطقی):** استفاده از `ml-`, `mr-`, `pl-`, `pr-`, `left-`, `right-`, `text-left`, `text-right` ممنوع است. فقط از `ms-`, `me-`, `ps-`, `pe-`, `start-`, `end-`, `text-start`, `text-end` استفاده کن.
 4. **صفر کیلوبایت JS اضافه روی صفحات محتوایی:** کامپوننت‌های نمایشی قالب با `.astro` و SSR رندر می‌شوند. برای بخش‌های تعاملی (مثل منوی موبایل، مودال، سلکت یا تقویم شمسی) فقط کامپوننت آماده را از `@psychology/ui` ایمپورت کن و در سایت عمومی فقط با `client:visible` یا `client:idle` هیدریت کن.
-5. **ممنوعیت اجرای کد دلخواه مشتری (قانون ۱۲ `AGENTS.md`):** قالب فقط با شناسه ثبت‌شده در `registry.ts` انتخاب می‌شود. هر `template_id` نامعتبر باید بدون خطا به قالب پیش‌فرض (`minimal`) برگردد (Safe Fallback).
+5. **ممنوعیت اجرای کد دلخواه مشتری (`AGENTS.md`):** قالب فقط با شناسه ثبت‌شده در `registry.ts` انتخاب می‌شود. هر `template_id` نامعتبر باید بدون خطا به قالب پیش‌فرض (`minimal`) برگردد (Safe Fallback).
 6. **تزریق امن توکن‌ها در SSR (بدون FOUC):** رنگ برند (`primary_color`) قبل از تزریق در `BaseLayout.astro` باید دوباره با Regex معتبر `#RRGGBB` چک شود. مقادیر `theme_radius` و `theme_scale` فقط از مجموعه‌های مجاز (`sm | md | lg`) پذیرفته می‌شوند.
 7. **بررسی API کتابخانه‌ها قبل از کدنویسی:** هنگام استفاده از `daisyui`، `react-aria-components` یا `@internationalized/date`، هرگز نام export یا props را حدس نزن؛ فایل `.d.ts` نصب‌شده در `node_modules` را چک کن.
 8. **منبع مشترک قالب‌ها:** پنل و سایت متادیتا را از `packages/ui/src/template-catalog.ts` می‌خوانند. رجیستری سایت پیاده‌سازی هر شناسه را نگه می‌دارد و تست نگهبان برابری دقیق شناسه‌های کاتالوگ و رجیستری را بررسی می‌کند.
@@ -82,7 +82,7 @@ apps/psychology-site/src/templates/
 // packages/ui/src/template-catalog.ts
 export interface TemplateMeta {
   id: string;
-  version: string;          // مثال: "1.0.0" (مطابق قانون ۱۲ AGENTS.md)
+  version: string;          // مثال: "1.0.0" (نسخه‌دار طبق AGENTS.md)
   labelFa: string;          // نام فارسی نمایشی در پنل ادمین
   descriptionFa: string;    // توضیح کوتاه برای روان‌شناس
   daisyTheme: string;       // نام [data-theme] در theme.css این قالب

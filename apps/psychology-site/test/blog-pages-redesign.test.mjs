@@ -4,14 +4,16 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import http from 'node:http';
 import { fetchOnHost } from './http-host.mjs';
-import { articleSlug, blogFixture, coverId, relatedSlug } from './blog-fixture.mjs';
+import { articleSlug, audioId, blogFixture, coverId, relatedSlug, videoId } from './blog-fixture.mjs';
 
 test('PSY-7.7.6: published blog search, categories, featured and related posts, and strict Host isolation', async () => {
   const hostA = 'blog-a.test';
   const hostB = 'blog-b.test';
   const errorHost = 'api-error.test';
+  let streamUrlCalls = 0;
   const api = http.createServer((req, res) => {
     res.setHeader('Content-Type', 'application/json');
+    if (req.url?.includes('/stream-url')) streamUrlCalls += 1;
     if (req.url === '/v1/public/site') return res.end(JSON.stringify({
       name: req.headers.host, title: req.headers.host, template_id: 'editorial', palette_id: 'stitch-editorial',
     }));
@@ -44,6 +46,8 @@ test('PSY-7.7.6: published blog search, categories, featured and related posts, 
     assert.equal(listing.html.match(new RegExp('href="/blog/' + articleSlug + '"', 'g'))?.length, 1);
     assert.match(listing.html, /type="search"[^>]*name="search"/);
     assert.match(listing.html, /href="\/booking"/);
+    assert.match(listing.html, /<nav aria-label="دسته‌بندی مقالات"/);
+    assert.doesNotMatch(listing.html, /href=["']#["']|role=["']tab["']/);
     assert.doesNotMatch(listing.html, /متن پیش‌نویس|موضوع پنهان/);
 
     const category = await page('/blog?category=' + encodeURIComponent('روابط'));
@@ -59,20 +63,23 @@ test('PSY-7.7.6: published blog search, categories, featured and related posts, 
     const noMatch = await page('/blog?search=nonexistent');
     assert.match(noMatch.html, /مقاله‌ای با این جست‌وجو پیدا نشد/);
 
-    const article = await page('/blog/' + articleSlug + '?status=draft');
+    const article = await page('/blog/' + articleSlug);
     assert.equal(article.status, 200);
-    assert.match(article.cache, /no-store/, 'signed stream URLs must not be cached in the HTML');
+    assert.equal(streamUrlCalls, 0, 'article SSR must not embed short-lived signed stream URLs');
+    assert.match(article.cache, /public[\s\S]*s-maxage=3600/, 'reusable article HTML without embedded grants stays cacheable');
     assert.match(article.html, /بازگشت به فهرست مقالات/);
     assert.match(article.html, /نویسندهٔ مقاله، فرزانه امینی/);
     assert.match(article.html, /بررسی راهکارهای علمی و روان‌شناختی/);
     assert.match(article.html, /مقدمه‌ای بر هوش هیجانی و ارتباط سالم/);
     assert.match(article.html, new RegExp('/v1/public/media/' + coverId + '/image'));
-    assert.match(article.html, /<audio[\s\S]*fixture-audio/);
-    assert.match(article.html, /<video[\s\S]*fixture-video/);
+    assert.match(article.html, new RegExp('<audio[\\s\\S]*/v1/public/media/' + audioId + '/playback'));
+    assert.match(article.html, new RegExp('<video[\\s\\S]*/v1/public/media/' + videoId + '/playback'));
+    assert.match(article.html, new RegExp('href="/v1/public/media/' + audioId + '/playback"'));
+    assert.match(article.html, new RegExp('href="/v1/public/media/' + videoId + '/playback"'));
     assert.match(article.html, /شنیدن پادکست آموزشی مرتبط/);
     assert.match(article.html, /مشاهده ویدئوی تشریح مدل هیجانی/);
     assert.match(article.html, new RegExp('مطالب مرتبط[\\s\\S]*href="/blog/' + relatedSlug + '"'));
-    assert.doesNotMatch(article.html, /stress-guide|unauthorized-block-marker|unscreened\.png|src="(?:null)?"/);
+    assert.doesNotMatch(article.html, /fixture-audio|fixture-video|X-Amz-Signature|stress-guide|unauthorized-block-marker|unscreened\.png|src="(?:null)?"/);
 
     const noCover = await page('/blog/' + relatedSlug);
     assert.equal(noCover.status, 200);

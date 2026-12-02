@@ -1,0 +1,147 @@
+---
+import type { HomeHeroVM } from '../view-models.js';
+
+interface Props extends HomeHeroVM {}
+
+const {
+  badgeText,
+  title,
+  description,
+  portraitUrl,
+  portraitAlt,
+  highlights = ['جلسات ۵۰ دقیقه‌ای ساختاریافته', 'تضمین محرمانگی کامل', 'مشاوره حضوری و آنلاین'],
+  availableSlotsCount,
+  topicOptions = [
+    { label: 'اضطراب و حملات پانیک', value: 'individual' },
+    { label: 'وسواس فکری و عملی (OCD)', value: 'individual' },
+    { label: 'درمان بی‌خوابی (CBT-I)', value: 'individual' },
+    { label: 'روابط و مرزبندی سالم', value: 'family' },
+  ],
+  modeOptions = [
+    { label: 'حضوری در مطب', value: 'in_person' },
+    { label: 'آنلاین (تصویری / صوتی)', value: 'online' },
+  ],
+} = Astro.props;
+
+const slotCountFa =
+  typeof availableSlotsCount === 'number' && availableSlotsCount > 0
+    ? `${new Intl.NumberFormat('fa-IR').format(availableSlotsCount)} سانس آزاد آماده رزرو`
+    : 'نوبت‌های حضوری و آنلاین این هفته فعال است';
+---
+
+<section class="site-container pt-8 pb-12 md:pt-12 md:pb-16">
+  <div class="grid grid-cols-1 lg:grid-cols-12 gap-8 lg:gap-12 items-center">
+    <!-- Start Column (RTL Right): Solo Therapist Intro + Direct Quick Booking -->
+    <div class="lg:col-span-7 flex flex-col items-start gap-5">
+      {badgeText && (
+        <div class="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full fc-badge-tint text-xs font-semibold">
+          <svg xmlns="http://www.w3.org/2000/svg" class="w-4 h-4 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true">
+            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12.75 11.25 15 15 9.75m-3-7.036A11.959 11.959 0 0 1 3.598 6 11.99 11.99 0 0 0 3 9.749c0 5.592 3.824 10.29 9 11.623 5.176-1.332 9-6.03 9-11.622 0-1.31-.21-2.571-.598-3.751h-.152c-3.196 0-6.1-1.248-8.25-3.285Z" />
+          </svg>
+          <span>{badgeText}</span>
+        </div>
+      )}
+
+      <h1 class="text-[28px] leading-[40px] md:text-[42px] md:leading-[56px] font-extrabold text-base-content text-balance">
+        {title}
+      </h1>
+
+      {description && (
+        <p class="text-sm sm:text-base fc-muted leading-relaxed max-w-xl text-pretty">
+          {description}
+        </p>
+      )}
+
+      <!-- Quick Personal Session Booking Bar -->
+      <form
+        action="/booking"
+        method="get"
+        class="w-full fc-hero-booking rounded-2xl lg:rounded-full p-4 lg:p-2 flex flex-col lg:flex-row items-stretch lg:items-center gap-3 lg:gap-2"
+      >
+        <div class="flex-1 px-3 py-1 lg:border-e lg:border-base-300/70">
+          <label for="solo-hero-topic" class="block text-xs fc-muted mb-1">موضوع جلسه</label>
+          <select
+            id="solo-hero-topic"
+            name="topic"
+            class="w-full bg-transparent border-0 p-0 text-sm font-semibold text-base-content focus:outline-none cursor-pointer"
+          >
+            {topicOptions.map((opt) => (
+              <option value={opt.value}>{opt.label}</option>
+            ))}
+          </select>
+        </div>
+
+        <div class="flex-1 px-3 py-1 border-t lg:border-t-0 border-base-300/60 pt-3 lg:pt-1">
+          <label for="solo-hero-mode" class="block text-xs fc-muted mb-1">شیوه برگزاری</label>
+          <select
+            id="solo-hero-mode"
+            name="mode"
+            class="w-full bg-transparent border-0 p-0 text-sm font-semibold text-base-content focus:outline-none cursor-pointer"
+          >
+            {modeOptions.map((opt) => (
+              <option value={opt.value}>{opt.label}</option>
+            ))}
+          </select>
+        </div>
+
+        <button
+          type="submit"
+          class="btn btn-secondary rounded-xl lg:rounded-full px-6 py-3 h-auto min-h-12 text-sm font-bold inline-flex items-center justify-center gap-2 shrink-0"
+        >
+          <span>رزرو مستقیم وقت</span>
+          <svg xmlns="http://www.w3.org/2000/svg" class="w-4 h-4 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true">
+            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10.5 19.5 3 12m0 0 7.5-7.5M3 12h18" />
+          </svg>
+        </button>
+      </form>
+
+      {highlights.length > 0 && (
+        <ul class="flex flex-wrap items-center gap-x-5 gap-y-2 pt-1 text-xs font-medium fc-muted">
+          {highlights.map((item) => (
+            <li class="inline-flex items-center gap-1.5">
+              <span class="inline-block w-2 h-2 rounded-full bg-secondary shrink-0" aria-hidden="true"></span>
+              <span>{item}</span>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+
+    <!-- End Column (RTL Left): Framed Solo Therapist Portrait + Floating Availability Badge -->
+    <div class="lg:col-span-5">
+      <div class="relative rounded-3xl overflow-hidden bg-base-200 aspect-[4/5] max-w-md mx-auto shadow-md border border-base-300/50">
+        {portraitUrl ? (
+          <img
+            src={portraitUrl}
+            alt={portraitAlt ?? ''}
+            class="w-full h-full object-cover object-top"
+          />
+        ) : (
+          <div data-portrait-placeholder class="w-full h-full">
+            <img
+              src="/assets/images/therapist-avatar.svg"
+              alt={portraitAlt || 'تصویر درمانگر'}
+              class="w-full h-full object-cover object-top"
+            />
+          </div>
+        )}
+
+        <div class="fc-surface-card rounded-2xl shadow-lg p-3.5 sm:p-4 border backdrop-blur-md flex items-center justify-between gap-3 absolute inset-x-3 bottom-3 sm:inset-x-4 sm:bottom-4">
+          <div class="flex flex-col gap-0.5 min-w-0">
+            <div class="flex items-center gap-2">
+              <span class="inline-block w-2.5 h-2.5 rounded-full bg-secondary shrink-0" aria-hidden="true"></span>
+              <span class="text-xs sm:text-sm font-bold text-base-content truncate">نوبت‌دهی مستقیم</span>
+            </div>
+            <span class="text-xs fc-muted truncate">{slotCountFa}</span>
+          </div>
+          <a
+            href="/booking"
+            class="btn btn-primary btn-xs sm:btn-sm rounded-full px-4 font-bold shrink-0"
+          >
+            انتخاب سانس
+          </a>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>

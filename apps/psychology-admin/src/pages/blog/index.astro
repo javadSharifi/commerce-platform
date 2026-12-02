@@ -1,66 +1,46 @@
 ---
 import AdminLayout from '../../layouts/AdminLayout.astro';
 import type { AdminBlogPostItem, BlogPostStatus } from '@psychology/api-client';
+import {
+  createVerifiedAdminClient,
+  mapAdminUpstreamError,
+  PRIVATE_PAGE_NO_STORE,
+} from '../../lib/admin-context.js';
 
-const statusFilter = Astro.url.searchParams.get('status') as BlogPostStatus | null;
-const apiBase = import.meta.env.INTERNAL_API_URL || import.meta.env.PUBLIC_API_URL || 'http://localhost:8080';
-const tenantId = Astro.cookies.get('tenant_id')?.value || '4f3b7b51-7890-4e12-b345-67890abcdef1';
-const sessionToken = Astro.cookies.get('session_token')?.value || '';
-const host = Astro.request.headers.get('host') || 'localhost:3001';
+Astro.response.headers.set('Cache-Control', PRIVATE_PAGE_NO_STORE);
 
-// Fallback demo posts for dev/preview
-const fallbackPosts: AdminBlogPostItem[] = [
-  {
-    id: 'b1111111-1111-1111-1111-111111111111',
-    title: 'نقش خودآگاهی و تنظیم هیجان در روابط بین‌فردی',
-    slug: 'self-awareness-and-emotional-regulation',
-    status: 'published',
-    published_at: '2026-11-15T10:00:00Z',
-    created_at: '2026-11-14T08:00:00Z',
-  },
-  {
-    id: 'b2222222-2222-2222-2222-222222222222',
-    title: 'چگونه اضطراب عملکرد را در موقعیت‌های حساس مدیریت کنیم؟',
-    slug: 'managing-performance-anxiety',
-    status: 'published',
-    published_at: '2026-11-18T14:30:00Z',
-    created_at: '2026-11-17T11:00:00Z',
-  },
-  {
-    id: 'b3333333-3333-3333-3333-333333333333',
-    title: 'راهنمای عملی خواب سالم و کاهش نشخوار فکری شبانه',
-    slug: 'sleep-hygiene-and-rumination',
-    status: 'draft',
-    published_at: null,
-    created_at: '2026-11-20T16:20:00Z',
-  },
-];
+const VALID_FILTERS = new Set<BlogPostStatus>(['published', 'draft']);
+const rawFilter = Astro.url.searchParams.get('status') || '';
+const statusFilter: BlogPostStatus | null = VALID_FILTERS.has(rawFilter as BlogPostStatus)
+  ? (rawFilter as BlogPostStatus)
+  : null;
 
-let posts = fallbackPosts;
+const client = createVerifiedAdminClient(Astro.request, Astro.locals);
+let allPosts: AdminBlogPostItem[] = [];
+let loadError: { status: number; message: string } | null = null;
 
-try {
-  const res = await fetch(`${apiBase}/v1/admin/blog`, {
-    headers: {
-      Host: host,
-      ...(sessionToken ? { Cookie: `session_token=${sessionToken}` } : {}),
-      'X-Tenant-ID': tenantId,
-      'Authorization': `Bearer ${sessionToken}`,
-    },
-    signal: AbortSignal.timeout(1000),
-  });
-  if (res.ok) {
-    const data = await res.json();
-    if (Array.isArray(data)) {
-      posts = data;
+if (!client) {
+  loadError = { status: 401, message: 'نشست کاربری یا مطب فعال معتبر یافت نشد.' };
+} else {
+  try {
+    const data = await client.listAdminBlogPosts();
+    if (!Array.isArray(data)) {
+      loadError = { status: 502, message: 'پاسخ فهرست مقالات نامعتبر است.' };
+    } else {
+      allPosts = data;
     }
+  } catch (err: unknown) {
+    const mapped = mapAdminUpstreamError(err);
+    loadError = { status: mapped.status, message: mapped.message };
   }
-} catch {
-  // Graceful fallback to preview data
 }
 
-if (statusFilter) {
-  posts = posts.filter((p) => p.status === statusFilter);
+if (loadError) {
+  Astro.response.status = loadError.status;
+  Astro.response.headers.set('Cache-Control', PRIVATE_PAGE_NO_STORE);
 }
+
+const posts = statusFilter ? allPosts.filter((p) => p.status === statusFilter) : allPosts;
 
 function formatDatePersian(dateStr?: string | null) {
   if (!dateStr) return '—';
@@ -96,7 +76,7 @@ function getStatusBadge(status: BlogPostStatus) {
           href="/blog"
           class={`tab text-xs sm:text-sm font-medium ${!statusFilter ? 'tab-active !bg-primary !text-primary-content' : 'text-base-content/70'}`}
         >
-          همه ({fallbackPosts.length})
+          همه{!loadError ? ` (${allPosts.length})` : ''}
         </a>
         <a
           href="/blog?status=published"
@@ -114,36 +94,46 @@ function getStatusBadge(status: BlogPostStatus) {
 
       <div class="flex gap-2">
         <a href="/media" class="btn btn-ghost btn-sm text-base-content/80 font-medium">
-          📁 کتابخانه رسانه‌ها
+          کتابخانه رسانه‌ها
         </a>
         <a href="/blog/new" class="btn btn-primary btn-sm rounded-lg font-medium">
-          ✍️ نوشتن مقاله جدید
+          نوشتن مقاله جدید
         </a>
       </div>
     </div>
 
-    <!-- Posts Table -->
-    <div class="card bg-base-100 border border-base-200 rounded-box shadow-xs overflow-x-auto">
-      <table class="table table-zebra w-full text-start text-xs">
-        <thead>
-          <tr class="bg-base-200/50 text-base-content/70">
-            <th>عنوان مقاله</th>
-            <th>نامک (Slug)</th>
-            <th>وضعیت</th>
-            <th>تاریخ انتشار</th>
-            <th>تاریخ ایجاد</th>
-            <th class="text-center">عملیات</th>
-          </tr>
-        </thead>
-        <tbody>
-          {posts.length === 0 ? (
-            <tr>
-              <td colspan="6" class="py-8 text-center text-base-content/60">
-                مقاله‌ای با این مشخصات یافت نشد.
-              </td>
+    <div id="blog-action-msg" role="alert" class="hidden alert text-xs font-medium"></div>
+
+    {loadError ? (
+      <div id="blog-unavailable" role="alert" class="alert alert-error shadow-xs text-sm">
+        <span>{loadError.message}</span>
+      </div>
+    ) : posts.length === 0 ? (
+      <div id="blog-empty" class="card bg-base-100 border border-base-200 rounded-box p-8 text-center shadow-xs">
+        <p class="text-sm text-base-content/70 mb-3">
+          مقاله‌ای برای این مطب با این فیلتر یافت نشد.
+        </p>
+        <div>
+          <a href="/blog/new" class="btn btn-primary btn-sm font-medium">
+            + نوشتن اولین مقاله
+          </a>
+        </div>
+      </div>
+    ) : (
+      <div class="card bg-base-100 border border-base-200 rounded-box shadow-xs overflow-x-auto">
+        <table class="table table-zebra w-full text-start text-xs">
+          <thead>
+            <tr class="bg-base-200/50 text-base-content/70">
+              <th>عنوان مقاله</th>
+              <th>نامک (Slug)</th>
+              <th>وضعیت</th>
+              <th>تاریخ انتشار</th>
+              <th>تاریخ ایجاد</th>
+              <th class="text-center">عملیات</th>
             </tr>
-          ) : (
-            posts.map((post) => {
+          </thead>
+          <tbody>
+            {posts.map((post) => {
               const badge = getStatusBadge(post.status);
               return (
                 <tr class="hover">
@@ -176,6 +166,7 @@ function getStatusBadge(status: BlogPostStatus) {
                       </a>
                       {post.status === 'published' ? (
                         <button
+                          type="button"
                           class="action-btn-unpublish btn btn-warning btn-xs font-medium"
                           data-id={post.id}
                         >
@@ -183,6 +174,7 @@ function getStatusBadge(status: BlogPostStatus) {
                         </button>
                       ) : (
                         <button
+                          type="button"
                           class="action-btn-publish btn btn-success btn-xs font-medium"
                           data-id={post.id}
                         >
@@ -190,9 +182,9 @@ function getStatusBadge(status: BlogPostStatus) {
                         </button>
                       )}
                       <button
+                        type="button"
                         class="action-btn-delete btn btn-error btn-outline btn-xs font-medium"
                         data-id={post.id}
-                        data-title={post.title}
                       >
                         حذف
                       </button>
@@ -200,78 +192,119 @@ function getStatusBadge(status: BlogPostStatus) {
                   </td>
                 </tr>
               );
-            })
-          )}
-        </tbody>
-      </table>
-    </div>
+            })}
+          </tbody>
+        </table>
+      </div>
+    )}
   </div>
 
   <script>
-    document.querySelectorAll('.action-btn-publish').forEach((btn) => {
-      btn.addEventListener('click', async (e) => {
-        const id = (e.currentTarget as HTMLElement).dataset.id;
-        try {
-          const res = await fetch(`/v1/admin/blog/${id}/publish`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-          });
-          if (res.ok) {
-            alert('مقاله با موفقیت منتشر شد و بلافاصله به سایت عمومی و سایت‌مپ اضافه گردید.');
-            window.location.reload();
-          } else {
-            const err = await res.json();
-            alert('خطا در انتشار: ' + (err.message || 'خطا'));
-          }
-        } catch {
-          alert('خطای ارتباط با سرور.');
+    const actionMsg = document.getElementById('blog-action-msg');
+    let mutationInFlight = false;
+
+    function showBanner(message: string, isSuccess: boolean) {
+      if (!actionMsg) return;
+      actionMsg.textContent = message;
+      actionMsg.className = `alert text-xs font-medium ${isSuccess ? 'alert-success' : 'alert-error'}`;
+    }
+
+    function hideBanner() {
+      if (!actionMsg) return;
+      actionMsg.className = 'hidden alert text-xs font-medium';
+    }
+
+    async function parseErrorMessage(res: Response, fallback: string) {
+      const data = await res.json().catch(() => null);
+      return data && typeof data.message === 'string' && data.message ? data.message : fallback;
+    }
+
+    async function runBlogAction(
+      btn: HTMLButtonElement,
+      endpoint: string,
+      method: 'POST' | 'DELETE',
+      pendingLabel: string,
+      successMessage: string,
+      fallbackErr: string
+    ) {
+      if (mutationInFlight) return;
+      mutationInFlight = true;
+      hideBanner();
+      const originalLabel = btn.textContent || '';
+      btn.disabled = true;
+      btn.textContent = pendingLabel;
+
+      let succeeded = false;
+      try {
+        const res = await fetch(endpoint, {
+          method,
+          headers: { 'Content-Type': 'application/json' },
+          ...(method === 'POST' ? { body: '{}' } : {}),
+        });
+        if (res.ok) {
+          succeeded = true;
+          showBanner(successMessage, true);
+          window.location.reload();
+          return;
         }
+        const errText = await parseErrorMessage(res, fallbackErr);
+        showBanner(errText, false);
+      } catch {
+        showBanner('خطای ارتباط با سرور.', false);
+      } finally {
+        if (!succeeded) {
+          mutationInFlight = false;
+          btn.disabled = false;
+          btn.textContent = originalLabel;
+        }
+      }
+    }
+
+    document.querySelectorAll('.action-btn-publish').forEach((btn) => {
+      if (!(btn instanceof HTMLButtonElement)) return;
+      btn.addEventListener('click', () => {
+        const id = btn.dataset.id;
+        if (!id) return;
+        void runBlogAction(
+          btn,
+          `/api/admin/blog/${id}/publish`,
+          'POST',
+          'در حال انتشار...',
+          'مقاله منتشر شد.',
+          'خطا در انتشار مقاله.'
+        );
       });
     });
 
     document.querySelectorAll('.action-btn-unpublish').forEach((btn) => {
-      btn.addEventListener('click', async (e) => {
-        const id = (e.currentTarget as HTMLElement).dataset.id;
-        try {
-          const res = await fetch(`/v1/admin/blog/${id}/unpublish`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-          });
-          if (res.ok) {
-            alert('مقاله از حالت انتشار خارج شد و از سایت عمومی و سایت‌مپ حذف گردید.');
-            window.location.reload();
-          } else {
-            const err = await res.json();
-            alert('خطا در لغو انتشار: ' + (err.message || 'خطا'));
-          }
-        } catch {
-          alert('خطای ارتباط با سرور.');
-        }
+      if (!(btn instanceof HTMLButtonElement)) return;
+      btn.addEventListener('click', () => {
+        const id = btn.dataset.id;
+        if (!id) return;
+        void runBlogAction(
+          btn,
+          `/api/admin/blog/${id}/unpublish`,
+          'POST',
+          'در حال لغو...',
+          'انتشار مقاله لغو شد.',
+          'خطا در لغو انتشار.'
+        );
       });
     });
 
     document.querySelectorAll('.action-btn-delete').forEach((btn) => {
-      btn.addEventListener('click', async (e) => {
-        const target = e.currentTarget as HTMLElement;
-        const id = target.dataset.id;
-        const title = target.dataset.title;
-        if (!confirm(`آیا از حذف مقاله "${title}" اطمینان دارید؟`)) return;
-
-        try {
-          const res = await fetch(`/v1/admin/blog/${id}`, {
-            method: 'DELETE',
-            headers: { 'Content-Type': 'application/json' },
-          });
-          if (res.ok) {
-            alert('مقاله حذف شد.');
-            window.location.reload();
-          } else {
-            const err = await res.json();
-            alert('خطا در حذف: ' + (err.message || 'خطا'));
-          }
-        } catch {
-          alert('خطای ارتباط با سرور.');
-        }
+      if (!(btn instanceof HTMLButtonElement)) return;
+      btn.addEventListener('click', () => {
+        const id = btn.dataset.id;
+        if (!id) return;
+        void runBlogAction(
+          btn,
+          `/api/admin/blog/${id}`,
+          'DELETE',
+          'در حال حذف...',
+          'مقاله حذف شد.',
+          'خطا در حذف مقاله.'
+        );
       });
     });
   </script>

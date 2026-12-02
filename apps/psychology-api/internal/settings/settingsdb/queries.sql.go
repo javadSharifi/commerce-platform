@@ -11,6 +11,42 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const checkRuntimeSchema = `-- name: CheckRuntimeSchema :one
+SELECT (
+    NOT EXISTS (
+        SELECT FROM unnest(ARRAY['tenants','domains','site_settings','panel_identities','panel_sessions',
+            'memberships','workshops','workshop_registrations','purchases','payment_attempts','refunds',
+            'blog_posts','media_assets','media_uploads','therapists','therapist_working_hours',
+            'therapist_schedule_exceptions','appointment_slots','appointments','appointment_status_history',
+            'buyer_accounts','buyer_sessions','buyer_otp_codes','courses','course_lessons',
+            'course_entitlements','outbox_events']) AS required(name)
+        WHERE to_regclass('public.' || required.name) IS NULL
+    )
+    AND EXISTS (
+        SELECT FROM pg_catalog.pg_policies
+        WHERE schemaname = 'public' AND tablename = 'memberships'
+          AND policyname = 'panel_membership_discovery'
+    )
+    AND NOT EXISTS (
+        SELECT FROM (VALUES ('site_settings','palette_id'), ('site_settings','home_profile'),
+            ('site_settings','portrait_media_id'), ('site_settings','about_media_id'), ('courses','topic'), ('workshops','topic'),
+            ('blog_posts','author_name'), ('blog_posts','category'), ('blog_posts','is_featured'),
+            ('appointments','session_mode'), ('therapists','specialty_category'), ('therapists','supports_online')) AS required(tab, col)
+        WHERE NOT EXISTS (
+            SELECT FROM pg_catalog.pg_attribute
+            WHERE attrelid = to_regclass('public.' || required.tab) AND attname = required.col AND NOT attisdropped
+        )
+    )
+)::boolean AS compatible
+`
+
+func (q *Queries) CheckRuntimeSchema(ctx context.Context) (bool, error) {
+	row := q.db.QueryRow(ctx, checkRuntimeSchema)
+	var compatible bool
+	err := row.Scan(&compatible)
+	return compatible, err
+}
+
 const getPrimaryVerifiedDomain = `-- name: GetPrimaryVerifiedDomain :one
 SELECT host
 FROM domains
@@ -29,12 +65,12 @@ func (q *Queries) GetPrimaryVerifiedDomain(ctx context.Context, tenantID pgtype.
 const getPublicSiteProfile = `-- name: GetPublicSiteProfile :one
 SELECT t.name as clinic_name,
        s.title, s.description, s.phone, s.address, s.primary_color, s.logo_media_id,
-       COALESCE(s.template_id, 'minimal')::text as template_id,
+       COALESCE(s.template_id, 'family-clinic')::text as template_id,
        COALESCE(s.template_version, '1.0.0')::text as template_version,
        COALESCE(s.theme_radius, 'md')::text as theme_radius,
        COALESCE(s.theme_scale, 'md')::text as theme_scale,
-       COALESCE(s.palette_id, 'calm-sage')::text as palette_id,
-       COALESCE(s.home_profile, '{}'::jsonb)::text AS home_profile, s.portrait_media_id
+       COALESCE(s.palette_id, 'teal-emerald')::text as palette_id,
+       COALESCE(s.home_profile, '{}'::jsonb)::text AS home_profile, s.portrait_media_id, s.about_media_id
 FROM tenants t
 LEFT JOIN site_settings s ON s.tenant_id = t.id
 WHERE t.id = $1 AND t.status = 'active'
@@ -55,6 +91,7 @@ type GetPublicSiteProfileRow struct {
 	PaletteID       string
 	HomeProfile     string
 	PortraitMediaID pgtype.UUID
+	AboutMediaID    pgtype.UUID
 }
 
 func (q *Queries) GetPublicSiteProfile(ctx context.Context, id pgtype.UUID) (GetPublicSiteProfileRow, error) {
@@ -75,6 +112,7 @@ func (q *Queries) GetPublicSiteProfile(ctx context.Context, id pgtype.UUID) (Get
 		&i.PaletteID,
 		&i.HomeProfile,
 		&i.PortraitMediaID,
+		&i.AboutMediaID,
 	)
 	return i, err
 }
@@ -115,7 +153,7 @@ func (q *Queries) GetSiteAppearance(ctx context.Context, tenantID pgtype.UUID) (
 const getSiteSettings = `-- name: GetSiteSettings :one
 SELECT tenant_id, title, description, phone, address, primary_color, logo_media_id,
        template_id, template_version, theme_radius, theme_scale, palette_id, created_at, updated_at,
-       home_profile::text AS home_profile, portrait_media_id
+       home_profile::text AS home_profile, portrait_media_id, about_media_id
 FROM site_settings
 WHERE tenant_id = $1
 `
@@ -137,6 +175,7 @@ type GetSiteSettingsRow struct {
 	UpdatedAt       pgtype.Timestamptz
 	HomeProfile     string
 	PortraitMediaID pgtype.UUID
+	AboutMediaID    pgtype.UUID
 }
 
 func (q *Queries) GetSiteSettings(ctx context.Context, tenantID pgtype.UUID) (GetSiteSettingsRow, error) {
@@ -159,21 +198,69 @@ func (q *Queries) GetSiteSettings(ctx context.Context, tenantID pgtype.UUID) (Ge
 		&i.UpdatedAt,
 		&i.HomeProfile,
 		&i.PortraitMediaID,
+		&i.AboutMediaID,
 	)
 	return i, err
+}
+
+const listPublishedContentRoutes = `-- name: ListPublishedContentRoutes :many
+SELECT kind, route_key FROM (
+    SELECT 'blog'::text AS kind, bp.slug::text AS route_key
+    FROM blog_posts bp
+    WHERE bp.tenant_id = $1 AND bp.status = 'published'
+    UNION ALL
+    SELECT 'course'::text AS kind, c.slug::text AS route_key
+    FROM courses c
+    WHERE c.tenant_id = $1 AND c.status = 'published' AND c.deleted_at IS NULL
+    UNION ALL
+    SELECT 'workshop'::text AS kind, w.id::text AS route_key
+    FROM workshops w
+    WHERE w.tenant_id = $1 AND w.status IN ('published', 'closed') AND w.ends_at >= now()
+) AS routes
+ORDER BY kind ASC, route_key ASC
+`
+
+type ListPublishedContentRoutesRow struct {
+	Kind     string
+	RouteKey string
+}
+
+func (q *Queries) ListPublishedContentRoutes(ctx context.Context, tenantID pgtype.UUID) ([]ListPublishedContentRoutesRow, error) {
+	rows, err := q.db.Query(ctx, listPublishedContentRoutes, tenantID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListPublishedContentRoutesRow
+	for rows.Next() {
+		var i ListPublishedContentRoutesRow
+		if err := rows.Scan(&i.Kind, &i.RouteKey); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const upsertSiteAppearance = `-- name: UpsertSiteAppearance :one
 INSERT INTO site_settings (
     tenant_id, template_id, template_version, palette_id, theme_radius, theme_scale, updated_at
 )
-VALUES ($1, $2, $3, $4, $5, $6, now())
+VALUES (
+    $1, $2, $3, $4,
+    COALESCE(NULLIF($5::text, ''), 'md'),
+    COALESCE(NULLIF($6::text, ''), 'md'),
+    now()
+)
 ON CONFLICT (tenant_id) DO UPDATE
 SET template_id = EXCLUDED.template_id,
     template_version = EXCLUDED.template_version,
     palette_id = EXCLUDED.palette_id,
-    theme_radius = EXCLUDED.theme_radius,
-    theme_scale = EXCLUDED.theme_scale,
+    theme_radius = COALESCE(NULLIF($5::text, ''), site_settings.theme_radius),
+    theme_scale = COALESCE(NULLIF($6::text, ''), site_settings.theme_scale),
     updated_at = now()
 RETURNING tenant_id, template_id, template_version, palette_id, theme_radius, theme_scale, created_at, updated_at
 `
@@ -224,10 +311,10 @@ func (q *Queries) UpsertSiteAppearance(ctx context.Context, arg UpsertSiteAppear
 const upsertSiteProfile = `-- name: UpsertSiteProfile :one
 INSERT INTO site_settings (
     tenant_id, title, description, phone, address, primary_color, logo_media_id, updated_at,
-    home_profile, portrait_media_id
+    home_profile, portrait_media_id, about_media_id
 )
 VALUES ($1, $2, $3, $4, $5, $6, $7, now(),
-        COALESCE($8::text::jsonb, '{}'::jsonb), $9)
+        COALESCE($8::text::jsonb, '{}'::jsonb), $9, $10)
 ON CONFLICT (tenant_id) DO UPDATE
 SET title = EXCLUDED.title,
     description = EXCLUDED.description,
@@ -238,10 +325,12 @@ SET title = EXCLUDED.title,
     home_profile = COALESCE($8::text::jsonb, site_settings.home_profile),
     portrait_media_id = CASE WHEN $8::text IS NOT NULL
         THEN EXCLUDED.portrait_media_id ELSE site_settings.portrait_media_id END,
+    about_media_id = CASE WHEN $8::text IS NOT NULL
+        THEN EXCLUDED.about_media_id ELSE site_settings.about_media_id END,
     updated_at = now()
 RETURNING tenant_id, title, description, phone, address, primary_color, logo_media_id,
           template_id, template_version, theme_radius, theme_scale, palette_id, created_at, updated_at,
-          home_profile::text AS home_profile, portrait_media_id
+          home_profile::text AS home_profile, portrait_media_id, about_media_id
 `
 
 type UpsertSiteProfileParams struct {
@@ -254,6 +343,7 @@ type UpsertSiteProfileParams struct {
 	LogoMediaID     pgtype.UUID
 	HomeProfile     pgtype.Text
 	PortraitMediaID pgtype.UUID
+	AboutMediaID    pgtype.UUID
 }
 
 type UpsertSiteProfileRow struct {
@@ -273,6 +363,7 @@ type UpsertSiteProfileRow struct {
 	UpdatedAt       pgtype.Timestamptz
 	HomeProfile     string
 	PortraitMediaID pgtype.UUID
+	AboutMediaID    pgtype.UUID
 }
 
 func (q *Queries) UpsertSiteProfile(ctx context.Context, arg UpsertSiteProfileParams) (UpsertSiteProfileRow, error) {
@@ -286,6 +377,7 @@ func (q *Queries) UpsertSiteProfile(ctx context.Context, arg UpsertSiteProfilePa
 		arg.LogoMediaID,
 		arg.HomeProfile,
 		arg.PortraitMediaID,
+		arg.AboutMediaID,
 	)
 	var i UpsertSiteProfileRow
 	err := row.Scan(
@@ -305,6 +397,7 @@ func (q *Queries) UpsertSiteProfile(ctx context.Context, arg UpsertSiteProfilePa
 		&i.UpdatedAt,
 		&i.HomeProfile,
 		&i.PortraitMediaID,
+		&i.AboutMediaID,
 	)
 	return i, err
 }

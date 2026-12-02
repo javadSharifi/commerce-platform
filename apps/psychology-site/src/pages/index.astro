@@ -1,14 +1,13 @@
 ---
 import BaseLayout from '../layouts/BaseLayout.astro';
 import HomePageContent from '../components/HomePageContent.astro';
-import { fetchPublicSite } from '../lib/site.js';
 import { getHomeContent } from '../lib/home.js';
 
-// Fetch published tenant settings for the current Host
-const site = Astro.locals.site || (await fetchPublicSite(Astro.request));
+// Resolved once in middleware from the validated Host (Hard Rule 1)
+const site = Astro.locals.site!;
 const content = await getHomeContent(Astro.request);
 Astro.response.headers.set('Cache-Control', content.unavailable
-  ? 'no-store'
+  ? 'private, no-store'
   : 'public, max-age=0, s-maxage=3600, stale-while-revalidate=60');
 ---
 
@@ -17,6 +16,7 @@ Astro.response.headers.set('Cache-Control', content.unavailable
   description={site.description}
   paletteId={site.palette_id}
   templateId={site.template_id}
+  templateVersion={site.template_version}
   themeRadius={site.theme_radius}
   themeScale={site.theme_scale}
 >

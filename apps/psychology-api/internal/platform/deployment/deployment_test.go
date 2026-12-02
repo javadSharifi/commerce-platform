@@ -3,6 +3,7 @@ package deployment
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -43,6 +44,7 @@ func TestDockerCompose_StructureAndServices(t *testing.T) {
 	// Check required services
 	requiredServices := []string{
 		"postgres:",
+		"migrate:",
 		"api:",
 		"admin:",
 		"site:",
@@ -53,6 +55,23 @@ func TestDockerCompose_StructureAndServices(t *testing.T) {
 	for _, svc := range requiredServices {
 		if !strings.Contains(content, svc) {
 			t.Errorf("docker-compose.yml missing service %s", svc)
+		}
+	}
+
+	if !strings.Contains(content, `command: ["migrate", "up"]`) {
+		t.Errorf("docker-compose.yml migrate service must execute migrate up")
+	}
+	if !strings.Contains(content, "condition: service_completed_successfully") {
+		t.Errorf("docker-compose.yml api service must depend on migrate completion")
+	}
+	backupSection := strings.SplitN(strings.SplitN(content, "\n  backup:\n", 2)[1], "\nvolumes:\n", 2)[0]
+	if !strings.Contains(backupSection, "migrate:") || !strings.Contains(backupSection, "service_completed_successfully") {
+		t.Errorf("docker-compose.yml backup service must wait for migrate completion")
+	}
+	apiSection := strings.SplitN(strings.SplitN(content, "\n  api:\n", 2)[1], "\n  admin:\n", 2)[0]
+	for _, forbidden := range []string{"DB_ADMIN_PASSWORD", "PGPASSWORD", "MIGRATION_DATABASE_URL"} {
+		if strings.Contains(apiSection, forbidden) {
+			t.Errorf("docker-compose.yml api service must not receive release credential %s", forbidden)
 		}
 	}
 
@@ -82,14 +101,20 @@ func TestCaddyfile_CachingAndSecurityHeaders(t *testing.T) {
 	}
 
 	// 2. Private routes no-store policy
-	if !strings.Contains(content, "no-store, no-cache, must-revalidate, private") {
+	privateStart := strings.Index(content, "@private {")
+	privateEnd := strings.Index(content, "header @private {")
+	if privateStart < 0 || privateEnd <= privateStart {
+		t.Fatal("Caddyfile missing named private route matcher or header rule")
+	}
+	privateMatcher := strings.Fields(content[privateStart:privateEnd])
+	privateHeader := strings.SplitN(content[privateEnd:], "\n\t}", 2)[0]
+	if !strings.Contains(privateHeader, `>Cache-Control "private, no-store"`) {
 		t.Errorf("Caddyfile missing no-store cache-control for private/dynamic routes")
 	}
-	if !strings.Contains(content, "/account*") || !strings.Contains(content, "/appointments*") {
-		t.Errorf("Caddyfile @private block missing account or appointments paths")
-	}
-	if !strings.Contains(content, "/preview*") {
-		t.Errorf("Caddyfile @private block missing /preview* path")
+	for _, route := range []string{"/account", "/account/*", "/appointments", "/appointments/*", "/preview", "/preview/*"} {
+		if !slices.Contains(privateMatcher, route) {
+			t.Errorf("Caddyfile @private block missing route: %s", route)
+		}
 	}
 
 	// 3. Security headers
@@ -104,9 +129,14 @@ func TestCaddyfile_CachingAndSecurityHeaders(t *testing.T) {
 		}
 	}
 
-	// 4. Host preservation for multi-tenancy
-	if !strings.Contains(content, "header_up Host {host}") {
-		t.Errorf("Caddyfile missing Host header preservation")
+	// 4. All three upstreams share the header policy and rely on Caddy's default Host preservation.
+	if strings.Count(content, "import origin_headers") != 3 {
+		t.Errorf("Caddyfile must apply the same request header policy to all three upstreams")
+	}
+	for _, field := range []string{"Host", "+Host", "-Host", "X-Forwarded-Host", "+X-Forwarded-Host"} {
+		if strings.Contains(content, "header_up "+field+" ") || strings.Contains(content, "header_up "+field+"\n") {
+			t.Errorf("Caddyfile must preserve the request authority without overriding %s", field)
+		}
 	}
 
 	// 5. API routes coverage
@@ -134,7 +164,7 @@ func TestCaddyfile_CachingAndSecurityHeaders(t *testing.T) {
 	}
 
 	// 6. Admin panel host routing without manual path restriction and with valid Caddy syntax
-	if !strings.Contains(content, "host panel.* admin.*") {
+	if !strings.Contains(content, `{http.request.host}.matches("(?i)^(panel|admin)[.]")`) {
 		t.Errorf("Caddyfile missing Host matcher for admin panel")
 	}
 	if strings.Contains(content, "header Host panel.* admin.*") {
@@ -188,8 +218,13 @@ func TestBackupAndRestoreScripts_Integrity(t *testing.T) {
 	if !strings.Contains(contentBkp, "pg_dump") || !strings.Contains(contentBkp, "-Fc") {
 		t.Errorf("backup.sh does not execute pg_dump -Fc")
 	}
-	if !strings.Contains(contentBkp, "RETENTION_DAYS") {
-		t.Errorf("backup.sh missing retention cleanup")
+	if !strings.Contains(contentBkp, "pg_restore -l") {
+		t.Errorf("backup.sh does not verify archive readability with pg_restore -l")
+	}
+	for _, marker := range []string{"RETENTION_DAYS", ".sha256", ".manifest", "latest_data_at_utc", "schema_version"} {
+		if !strings.Contains(contentBkp, marker) {
+			t.Errorf("backup.sh missing manifest/checksum marker %s", marker)
+		}
 	}
 
 	restorePath := filepath.Join(infraDir, "scripts", "restore.sh")
@@ -199,25 +234,65 @@ func TestBackupAndRestoreScripts_Integrity(t *testing.T) {
 	}
 	contentRst := string(dataRst)
 
-	if !strings.Contains(contentRst, "pg_restore") {
-		t.Errorf("restore.sh does not execute pg_restore")
+	if !strings.Contains(contentRst, "pg_restore") || !strings.Contains(contentRst, "--exit-on-error") {
+		t.Errorf("restore.sh must execute pg_restore with --exit-on-error")
+	}
+	if strings.Contains(contentRst, "--no-privileges") {
+		t.Errorf("restore.sh must preserve runtime role grants instead of passing --no-privileges")
+	}
+	for _, line := range strings.Split(contentRst, "\n") {
+		if strings.Contains(line, "pg_restore") && strings.Contains(line, "|| true") {
+			t.Errorf("restore.sh must not ignore pg_restore failures with || true: %s", line)
+		}
+	}
+	for _, guard := range []string{"RESTORE_TARGET_CONFIRMED", "ALLOW_ACTIVE_RESTORE", "sha256sum", ".manifest"} {
+		if !strings.Contains(contentRst, guard) {
+			t.Errorf("restore.sh missing safety guard or artifact check %s", guard)
+		}
 	}
 	if !strings.Contains(contentRst, "relrowsecurity = true") || !strings.Contains(contentRst, "relforcerowsecurity = true") {
 		t.Errorf("restore.sh does not verify forced RLS enforcement post-restore")
 	}
-
-	requiredRLSTables := []string{
-		"'workshops'",
-		"'appointments'",
-		"'therapists'",
-		"'courses'",
-		"'course_entitlements'",
-		"'buyer_otp_codes'",
-		"'outbox_events'",
+	for _, roleCheck := range []string{"app_user", "worker_user", "lookup_user", "rolbypassrls"} {
+		if !strings.Contains(contentRst, roleCheck) {
+			t.Errorf("restore.sh missing restored role verification %s", roleCheck)
+		}
 	}
-	for _, tbl := range requiredRLSTables {
+
+	requiredTables := []string{
+		"'tenants'",
+		"'domains'",
+		"'site_settings'",
+		"'panel_identities'",
+		"'memberships'",
+		"'panel_sessions'",
+		"'password_resets'",
+		"'workshops'",
+		"'purchases'",
+		"'workshop_registrations'",
+		"'payment_attempts'",
+		"'refunds'",
+		"'blog_posts'",
+		"'media_assets'",
+		"'media_uploads'",
+		"'therapists'",
+		"'therapist_working_hours'",
+		"'therapist_schedule_exceptions'",
+		"'appointment_slots'",
+		"'appointments'",
+		"'appointment_status_history'",
+		"'buyer_accounts'",
+		"'buyer_sessions'",
+		"'buyer_otp_codes'",
+		"'courses'",
+		"'course_lessons'",
+		"'course_entitlements'",
+		"'outbox_events'",
+		"'schema_migrations'",
+	}
+	for _, tbl := range requiredTables {
 		if !strings.Contains(contentRst, tbl) {
-			t.Errorf("restore.sh missing RLS verification for table %s", tbl)
+			t.Errorf("restore.sh missing verification for table %s", tbl)
 		}
 	}
 }

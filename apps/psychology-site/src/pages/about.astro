@@ -1,0 +1,22 @@
+---
+import BaseLayout from '../layouts/BaseLayout.astro';
+import AboutPageContent from '../components/AboutPageContent.astro';
+import { getApiBaseUrl } from '../lib/site.js';
+
+const site = Astro.locals.site!;
+const isOfflineDemo = !getApiBaseUrl() && (process.env.HOST === '127.0.0.1' || import.meta.env.DEV);
+
+Astro.response.headers.set('Cache-Control', 'public, max-age=0, s-maxage=3600, stale-while-revalidate=60');
+---
+
+<BaseLayout
+  title={`درباره و تماس با ${site.name}`}
+  description={site.description}
+  paletteId={site.palette_id}
+  templateId={site.template_id}
+  templateVersion={site.template_version}
+  themeRadius={site.theme_radius}
+  themeScale={site.theme_scale}
+>
+  <AboutPageContent site={site} isOfflineDemo={isOfflineDemo} />
+</BaseLayout>

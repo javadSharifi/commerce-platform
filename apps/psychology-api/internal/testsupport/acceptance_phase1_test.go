@@ -426,6 +426,20 @@ func (p *pilotPaymentsStore) UpdatePurchaseStatus(ctx context.Context, arg payme
 	return pur, nil
 }
 
+func (p *pilotPaymentsStore) MarkPurchaseRefunded(ctx context.Context, arg paymentsdb.MarkPurchaseRefundedParams) (paymentsdb.Purchase, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	pur, ok := p.purchases[fromPgUUID(arg.ID).String()]
+	if !ok || fromPgUUID(pur.TenantID) != fromPgUUID(arg.TenantID) ||
+		(pur.Status != "refund_required" && pur.Status != "completed") {
+		return paymentsdb.Purchase{}, pgx.ErrNoRows
+	}
+	pur.Status = "refunded"
+	pur.UpdatedAt = pgtype.Timestamptz{Time: time.Now(), Valid: true}
+	p.purchases[fromPgUUID(arg.ID).String()] = pur
+	return pur, nil
+}
+
 func (p *pilotPaymentsStore) ListPurchases(ctx context.Context, arg paymentsdb.ListPurchasesParams) ([]paymentsdb.Purchase, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -452,10 +466,11 @@ func (p *pilotPaymentsStore) CreatePaymentAttempt(ctx context.Context, arg payme
 		Provider:       arg.Provider,
 		Authority:      arg.Authority,
 		AmountRials:    arg.AmountRials,
-		Status:         arg.Status,
-		IdempotencyKey: arg.IdempotencyKey,
-		CreatedAt:      pgtype.Timestamptz{Time: now, Valid: true},
-		UpdatedAt:      pgtype.Timestamptz{Time: now, Valid: true},
+		Status:          arg.Status,
+		IdempotencyKey:  arg.IdempotencyKey,
+		MerchantBinding: arg.MerchantBinding,
+		CreatedAt:       pgtype.Timestamptz{Time: now, Valid: true},
+		UpdatedAt:       pgtype.Timestamptz{Time: now, Valid: true},
 	}
 	p.paymentAttempts[id.String()] = pa
 	return pa, nil
@@ -465,11 +480,77 @@ func (p *pilotPaymentsStore) GetPaymentAttemptByAuthority(ctx context.Context, a
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for _, pa := range p.paymentAttempts {
-		if fromPgUUID(pa.TenantID) == fromPgUUID(arg.TenantID) && pa.Authority == arg.Authority {
+		if fromPgUUID(pa.TenantID) == fromPgUUID(arg.TenantID) && pa.Authority.Valid && pa.Authority.String == arg.Authority {
 			return pa, nil
 		}
 	}
 	return paymentsdb.PaymentAttempt{}, pgx.ErrNoRows
+}
+
+func (p *pilotPaymentsStore) GetPaymentAttemptByID(ctx context.Context, arg paymentsdb.GetPaymentAttemptByIDParams) (paymentsdb.PaymentAttempt, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	pa, ok := p.paymentAttempts[fromPgUUID(arg.ID).String()]
+	if !ok || fromPgUUID(pa.TenantID) != fromPgUUID(arg.TenantID) {
+		return paymentsdb.PaymentAttempt{}, pgx.ErrNoRows
+	}
+	return pa, nil
+}
+
+func (p *pilotPaymentsStore) GetPaymentAttemptByIDForUpdate(ctx context.Context, arg paymentsdb.GetPaymentAttemptByIDForUpdateParams) (paymentsdb.PaymentAttempt, error) {
+	return p.GetPaymentAttemptByID(ctx, paymentsdb.GetPaymentAttemptByIDParams{
+		TenantID: arg.TenantID,
+		ID:       arg.ID,
+	})
+}
+
+func (p *pilotPaymentsStore) CompletePaymentAttemptInitiation(ctx context.Context, arg paymentsdb.CompletePaymentAttemptInitiationParams) (paymentsdb.PaymentAttempt, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	pa, ok := p.paymentAttempts[fromPgUUID(arg.ID).String()]
+	if !ok || fromPgUUID(pa.TenantID) != fromPgUUID(arg.TenantID) ||
+		(pa.Status != "initiating" && pa.Status != "initiation_uncertain") || pa.Authority.Valid {
+		return paymentsdb.PaymentAttempt{}, pgx.ErrNoRows
+	}
+	pa.Status = "initiated"
+	pa.Authority = pgtype.Text{String: arg.Authority, Valid: true}
+	pa.ErrorMessage = pgtype.Text{}
+	pa.UpdatedAt = pgtype.Timestamptz{Time: time.Now(), Valid: true}
+	p.paymentAttempts[fromPgUUID(arg.ID).String()] = pa
+	return pa, nil
+}
+
+func (p *pilotPaymentsStore) MarkPaymentAttemptInitiationUncertain(ctx context.Context, arg paymentsdb.MarkPaymentAttemptInitiationUncertainParams) (paymentsdb.PaymentAttempt, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	pa, ok := p.paymentAttempts[fromPgUUID(arg.ID).String()]
+	if !ok || fromPgUUID(pa.TenantID) != fromPgUUID(arg.TenantID) || pa.Status != "initiating" || pa.Authority.Valid {
+		return paymentsdb.PaymentAttempt{}, pgx.ErrNoRows
+	}
+	pa.Status = "initiation_uncertain"
+	if arg.ErrorMessage.Valid {
+		pa.ErrorMessage = arg.ErrorMessage
+	}
+	pa.UpdatedAt = pgtype.Timestamptz{Time: time.Now(), Valid: true}
+	p.paymentAttempts[fromPgUUID(arg.ID).String()] = pa
+	return pa, nil
+}
+
+func (p *pilotPaymentsStore) MarkPaymentAttemptInitiationFailed(ctx context.Context, arg paymentsdb.MarkPaymentAttemptInitiationFailedParams) (paymentsdb.PaymentAttempt, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	pa, ok := p.paymentAttempts[fromPgUUID(arg.ID).String()]
+	if !ok || fromPgUUID(pa.TenantID) != fromPgUUID(arg.TenantID) ||
+		(pa.Status != "initiating" && pa.Status != "initiation_uncertain") || pa.Authority.Valid {
+		return paymentsdb.PaymentAttempt{}, pgx.ErrNoRows
+	}
+	pa.Status = "failed"
+	if arg.ErrorMessage.Valid {
+		pa.ErrorMessage = arg.ErrorMessage
+	}
+	pa.UpdatedAt = pgtype.Timestamptz{Time: time.Now(), Valid: true}
+	p.paymentAttempts[fromPgUUID(arg.ID).String()] = pa
+	return pa, nil
 }
 
 func (p *pilotPaymentsStore) GetPaymentAttemptByIdempotencyKey(ctx context.Context, arg paymentsdb.GetPaymentAttemptByIdempotencyKeyParams) (paymentsdb.PaymentAttempt, error) {
@@ -511,7 +592,7 @@ func (p *pilotPaymentsStore) GetActivePaymentAttemptByPurchase(ctx context.Conte
 	for _, pa := range p.paymentAttempts {
 		if fromPgUUID(pa.TenantID) == fromPgUUID(arg.TenantID) &&
 			fromPgUUID(pa.PurchaseID) == fromPgUUID(arg.PurchaseID) &&
-			pa.Status == "initiated" {
+			(pa.Status == "initiating" || pa.Status == "initiated" || pa.Status == "initiation_uncertain") {
 			return pa, nil
 		}
 	}
@@ -778,6 +859,9 @@ func (m *pilotMediaStore) CreateMediaUpload(ctx context.Context, arg mediadb.Cre
 		ExpiresAt:         arg.ExpiresAt,
 		InitiatedBy:       arg.InitiatedBy,
 		CreatedAt:         pgtype.Timestamptz{Time: now, Valid: true},
+		FinalAssetID:      arg.FinalAssetID,
+		FinalStorageKey:   arg.FinalStorageKey,
+		UpdatedAt:         pgtype.Timestamptz{Time: now, Valid: true},
 	}
 	m.uploads[id.String()] = u
 	return u, nil
@@ -793,6 +877,39 @@ func (m *pilotMediaStore) GetMediaUploadByID(ctx context.Context, arg mediadb.Ge
 	return u, nil
 }
 
+func (m *pilotMediaStore) GetMediaUploadForFinalization(ctx context.Context, arg mediadb.GetMediaUploadForFinalizationParams) (mediadb.GetMediaUploadForFinalizationRow, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	u, ok := m.uploads[fromPgUUID(arg.ID).String()]
+	if !ok || fromPgUUID(u.TenantID) != fromPgUUID(arg.TenantID) {
+		return mediadb.GetMediaUploadForFinalizationRow{}, pgx.ErrNoRows
+	}
+	now := time.Now().UTC()
+	return mediadb.GetMediaUploadForFinalizationRow{
+		ID:                u.ID,
+		TenantID:          u.TenantID,
+		StagingKey:        u.StagingKey,
+		OriginalName:      u.OriginalName,
+		AccessClass:       u.AccessClass,
+		ExpectedMimeType:  u.ExpectedMimeType,
+		ExpectedSizeBytes: u.ExpectedSizeBytes,
+		ExpiresAt:         u.ExpiresAt,
+		Status:            u.Status,
+		InitiatedBy:       u.InitiatedBy,
+		CreatedAt:         u.CreatedAt,
+		FinalAssetID:      u.FinalAssetID,
+		FinalStorageKey:   u.FinalStorageKey,
+		ClaimToken:        u.ClaimToken,
+		ClaimExpiresAt:    u.ClaimExpiresAt,
+		StagingCleanedAt:  u.StagingCleanedAt,
+		FailureCode:       u.FailureCode,
+		FailureMessage:    u.FailureMessage,
+		UpdatedAt:         u.UpdatedAt,
+		IsExpired:         !u.ExpiresAt.Time.After(now),
+		IsClaimActive:     u.ClaimExpiresAt.Valid && u.ClaimExpiresAt.Time.After(now),
+	}, nil
+}
+
 func (m *pilotMediaStore) GetMediaUploadByStagingKey(ctx context.Context, arg mediadb.GetMediaUploadByStagingKeyParams) (mediadb.MediaUpload, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -804,24 +921,105 @@ func (m *pilotMediaStore) GetMediaUploadByStagingKey(ctx context.Context, arg me
 	return mediadb.MediaUpload{}, pgx.ErrNoRows
 }
 
-func (m *pilotMediaStore) MarkMediaUploadCompleted(ctx context.Context, arg mediadb.MarkMediaUploadCompletedParams) (mediadb.MediaUpload, error) {
+func (m *pilotMediaStore) ClaimMediaUploadForFinalization(ctx context.Context, arg mediadb.ClaimMediaUploadForFinalizationParams) (mediadb.MediaUpload, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	u, ok := m.uploads[fromPgUUID(arg.ID).String()]
 	if !ok || fromPgUUID(u.TenantID) != fromPgUUID(arg.TenantID) {
 		return mediadb.MediaUpload{}, pgx.ErrNoRows
 	}
-	u.Status = "completed"
+	now := time.Now().UTC()
+	if !u.ExpiresAt.Time.After(now) {
+		return mediadb.MediaUpload{}, pgx.ErrNoRows
+	}
+	canClaim := u.Status == "reserved" || (u.Status == "finalizing" && (!u.ClaimExpiresAt.Valid || !u.ClaimExpiresAt.Time.After(now)))
+	if !canClaim {
+		return mediadb.MediaUpload{}, pgx.ErrNoRows
+	}
+	u.Status = "finalizing"
+	u.ClaimToken = arg.ClaimToken
+	u.ClaimExpiresAt = pgtype.Timestamptz{Time: now.Add(time.Duration(arg.ClaimTtlSeconds) * time.Second), Valid: true}
+	if !u.FinalAssetID.Valid {
+		u.FinalAssetID = arg.FallbackAssetID
+	}
+	if !u.FinalStorageKey.Valid || u.FinalStorageKey.String == "" {
+		u.FinalStorageKey = pgtype.Text{String: arg.FallbackStorageKey, Valid: true}
+	}
+	u.UpdatedAt = pgtype.Timestamptz{Time: now, Valid: true}
 	m.uploads[fromPgUUID(arg.ID).String()] = u
 	return u, nil
 }
 
-func (m *pilotMediaStore) MarkMediaUploadExpired(ctx context.Context, arg mediadb.MarkMediaUploadExpiredParams) error {
+func (m *pilotMediaStore) ReleaseMediaUploadFinalizationClaim(ctx context.Context, arg mediadb.ReleaseMediaUploadFinalizationClaimParams) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	u, ok := m.uploads[fromPgUUID(arg.ID).String()]
+	if !ok || fromPgUUID(u.TenantID) != fromPgUUID(arg.TenantID) || u.Status != "finalizing" || fromPgUUID(u.ClaimToken) != fromPgUUID(arg.ClaimToken) {
+		return nil
+	}
+	u.Status = "reserved"
+	u.ClaimToken = pgtype.UUID{}
+	u.ClaimExpiresAt = pgtype.Timestamptz{}
+	m.uploads[fromPgUUID(arg.ID).String()] = u
 	return nil
 }
 
-func (m *pilotMediaStore) ListExpiredMediaUploads(ctx context.Context, arg mediadb.ListExpiredMediaUploadsParams) ([]mediadb.MediaUpload, error) {
+func (m *pilotMediaStore) MarkMediaUploadFailed(ctx context.Context, arg mediadb.MarkMediaUploadFailedParams) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	u, ok := m.uploads[fromPgUUID(arg.ID).String()]
+	if !ok || fromPgUUID(u.TenantID) != fromPgUUID(arg.TenantID) || u.Status != "finalizing" || fromPgUUID(u.ClaimToken) != fromPgUUID(arg.ClaimToken) {
+		return nil
+	}
+	u.Status = "failed"
+	u.ClaimToken = pgtype.UUID{}
+	u.ClaimExpiresAt = pgtype.Timestamptz{}
+	u.FailureCode = arg.FailureCode
+	u.FailureMessage = arg.FailureMessage
+	m.uploads[fromPgUUID(arg.ID).String()] = u
+	return nil
+}
+
+func (m *pilotMediaStore) MarkMediaUploadCompleted(ctx context.Context, arg mediadb.MarkMediaUploadCompletedParams) (mediadb.MediaUpload, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	u, ok := m.uploads[fromPgUUID(arg.ID).String()]
+	if !ok || fromPgUUID(u.TenantID) != fromPgUUID(arg.TenantID) || u.Status != "finalizing" || fromPgUUID(u.ClaimToken) != fromPgUUID(arg.ClaimToken) {
+		return mediadb.MediaUpload{}, pgx.ErrNoRows
+	}
+	u.Status = "completed"
+	u.ClaimToken = pgtype.UUID{}
+	u.ClaimExpiresAt = pgtype.Timestamptz{}
+	m.uploads[fromPgUUID(arg.ID).String()] = u
+	return u, nil
+}
+
+func (m *pilotMediaStore) MarkMediaUploadStagingCleaned(ctx context.Context, arg mediadb.MarkMediaUploadStagingCleanedParams) (int64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	u, ok := m.uploads[fromPgUUID(arg.ID).String()]
+	if !ok || fromPgUUID(u.TenantID) != fromPgUUID(arg.TenantID) || u.StagingCleanedAt.Valid {
+		return 0, nil
+	}
+	u.StagingCleanedAt = pgtype.Timestamptz{Time: time.Now().UTC(), Valid: true}
+	m.uploads[fromPgUUID(arg.ID).String()] = u
+	return 1, nil
+}
+
+func (m *pilotMediaStore) ClaimMediaUploadsForCleanup(ctx context.Context, arg mediadb.ClaimMediaUploadsForCleanupParams) ([]mediadb.MediaUpload, error) {
 	return nil, nil
+}
+
+func (m *pilotMediaStore) ClaimMediaUploadsForCleanupByTenant(ctx context.Context, arg mediadb.ClaimMediaUploadsForCleanupByTenantParams) ([]mediadb.MediaUpload, error) {
+	return nil, nil
+}
+
+func (m *pilotMediaStore) CompleteMediaUploadCleanup(ctx context.Context, arg mediadb.CompleteMediaUploadCleanupParams) (int64, error) {
+	return 0, nil
+}
+
+func (m *pilotMediaStore) ReleaseMediaUploadCleanupClaim(ctx context.Context, arg mediadb.ReleaseMediaUploadCleanupClaimParams) error {
+	return nil
 }
 
 func (m *pilotMediaStore) GetTotalMediaUsageBytes(ctx context.Context, arg mediadb.GetTotalMediaUsageBytesParams) (int64, error) {
@@ -834,7 +1032,7 @@ func (m *pilotMediaStore) GetTotalMediaUsageBytes(ctx context.Context, arg media
 		}
 	}
 	for _, u := range m.uploads {
-		if fromPgUUID(u.TenantID) == fromPgUUID(arg.TenantID) && u.Status == "reserved" && u.ExpiresAt.Time.After(arg.ExpiresAt.Time) {
+		if fromPgUUID(u.TenantID) == fromPgUUID(arg.TenantID) && ((u.Status == "reserved" && u.ExpiresAt.Time.After(arg.ExpiresAt.Time)) || u.Status == "finalizing") {
 			total += u.ExpectedSizeBytes
 		}
 	}
@@ -842,9 +1040,21 @@ func (m *pilotMediaStore) GetTotalMediaUsageBytes(ctx context.Context, arg media
 }
 
 func (m *pilotMediaStore) CreateMediaAsset(ctx context.Context, arg mediadb.CreateMediaAssetParams) (mediadb.MediaAsset, error) {
+	return m.CreateMediaAssetWithID(ctx, mediadb.CreateMediaAssetWithIDParams{
+		ID: toPgUUID(uuid.New()), TenantID: arg.TenantID, StorageKey: arg.StorageKey,
+		OriginalName: arg.OriginalName, MimeType: arg.MimeType, SizeBytes: arg.SizeBytes,
+		AccessClass: arg.AccessClass, ValidationStatus: arg.ValidationStatus,
+		UploadedBy: arg.UploadedBy, VerifiedAt: arg.VerifiedAt,
+	})
+}
+
+func (m *pilotMediaStore) CreateMediaAssetWithID(ctx context.Context, arg mediadb.CreateMediaAssetWithIDParams) (mediadb.MediaAsset, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	id := uuid.New()
+	id := fromPgUUID(arg.ID)
+	if id == uuid.Nil {
+		id = uuid.New()
+	}
 	now := time.Now().UTC()
 	a := mediadb.MediaAsset{
 		ID:               toPgUUID(id),
@@ -1327,7 +1537,7 @@ func TestAcceptance_PSY_A04_PaymentIdempotencyAndRefundRouting(t *testing.T) {
 	// Authority from attempts map
 	var authID string
 	for _, pa := range f.paymentsStore.paymentAttempts {
-		authID = pa.Authority
+		authID = pa.Authority.String
 		break
 	}
 
@@ -1371,8 +1581,8 @@ func TestAcceptance_PSY_A04_PaymentIdempotencyAndRefundRouting(t *testing.T) {
 	// Find the second authority
 	var authID2 string
 	for _, pa := range f.paymentsStore.paymentAttempts {
-		if pa.Authority != authID {
-			authID2 = pa.Authority
+		if pa.Authority.String != authID {
+			authID2 = pa.Authority.String
 			break
 		}
 	}
@@ -1535,6 +1745,7 @@ func TestAcceptance_PSY_A06_MediaStorageValidationAndQuota(t *testing.T) {
 		Key:         stagingKey,
 		Size:        1048576,
 		ContentType: "image/jpeg",
+		Data:        []byte{0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 'J', 'F', 'I', 'F', 0x00},
 	})
 
 	// Finalize upload

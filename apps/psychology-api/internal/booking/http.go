@@ -68,6 +68,7 @@ func (h *Handler) MountRoutes(r chi.Router) {
 	// Public routes (Resolved by Host Domain)
 	r.Get("/public/therapists", h.handleListPublicTherapists)
 	r.Get("/public/therapists/{id}", h.handleGetPublicTherapistDetail)
+	r.Post("/public/therapists/{id}/reviews", h.handleCreatePublicTherapistReview)
 	r.Get("/public/therapists/{id}/slots", h.handleListPublicTherapistSlots)
 	r.Post("/public/appointments", h.handleCreatePublicAppointment)
 	r.Get("/public/appointments/{id}", h.handleGetPublicAppointmentStatus)
@@ -86,6 +87,7 @@ func (h *Handler) MountRoutes(r chi.Router) {
 			ro.Get("/admin/therapists/{id}/working-hours", h.handleGetAdminWorkingHours)
 			ro.Get("/admin/therapists/{id}/exceptions", h.handleGetAdminScheduleExceptions)
 			ro.Get("/admin/therapists/{id}/slots", h.handleListAdminAppointmentSlots)
+			ro.Get("/admin/therapist-reviews", h.handleListAdminTherapistReviews)
 
 			ro.Get("/admin/appointments", h.handleListAdminAppointments)
 			ro.Get("/admin/appointments/{id}", h.handleGetAdminAppointment)
@@ -105,6 +107,13 @@ func (h *Handler) MountRoutes(r chi.Router) {
 			staff.Post("/admin/appointments/{id}/confirm", h.handleConfirmAdminAppointment)
 			staff.Post("/admin/appointments/{id}/cancel", h.handleCancelAdminAppointment)
 			staff.Post("/admin/appointments/{id}/reschedule", h.handleRescheduleAdminAppointment)
+		})
+
+		// Owner & Receptionist: Moderate therapist reviews
+		admin.Group(func(mod chi.Router) {
+			mod.Use(auth.RequireRole("owner", "receptionist"))
+			mod.Use(auth.CSRFProtection())
+			mod.Post("/admin/therapist-reviews/{id}/moderate", h.handleModerateAdminTherapistReview)
 		})
 
 		// Owner only: Create, Update, Delete therapists
@@ -130,8 +139,8 @@ func (h *Handler) handleListPublicTherapists(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	therapists, err := publicBooking(r.Context(), h, tenantID, func(svc *Service) ([]bookingdb.Therapist, error) {
-		return svc.ListActiveTherapists(r.Context(), tenantID)
+	therapists, err := publicBooking(r.Context(), h, tenantID, func(svc *Service) ([]PublicTherapistSummary, error) {
+		return svc.ListActiveTherapistsWithNextSlot(r.Context(), tenantID)
 	})
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "خطای دریافت لیست درمانگران")
@@ -141,14 +150,21 @@ func (h *Handler) handleListPublicTherapists(w http.ResponseWriter, r *http.Requ
 	resp := make([]map[string]any, 0, len(therapists))
 	for _, th := range therapists {
 		item := map[string]any{
-			"id":                       fromPgUUID(th.ID).String(),
+			"id":                       th.ID.String(),
 			"name":                     th.Name,
 			"slug":                     th.Slug,
 			"title":                    th.Title,
 			"session_duration_minutes": th.SessionDurationMinutes,
+			"specialty_category":       th.SpecialtyCategory,
+			"supports_online":          th.SupportsOnline,
+			"supports_phone":           th.SupportsPhone,
+			"license_number":           th.LicenseNumber,
 		}
-		if th.AvatarAssetID.Valid {
-			item["avatar_asset_id"] = fromPgUUID(th.AvatarAssetID).String()
+		if th.AvatarAssetID != nil {
+			item["avatar_asset_id"] = th.AvatarAssetID.String()
+		}
+		if th.NextAvailableSlotAt != nil {
+			item["next_available_slot_at"] = th.NextAvailableSlotAt.UTC().Format(time.RFC3339)
 		}
 		resp = append(resp, item)
 	}
@@ -163,21 +179,57 @@ func (h *Handler) handleGetPublicTherapistDetail(w http.ResponseWriter, r *http.
 		return
 	}
 
-	idStr := chi.URLParam(r, "id")
-	therapistID, err := uuid.Parse(idStr)
-	if err != nil {
+	idOrSlug := strings.TrimSpace(chi.URLParam(r, "id"))
+	if idOrSlug == "" {
 		writeJSONError(w, http.StatusBadRequest, "INVALID_ID", "شناسه درمانگر نامعتبر است.")
 		return
 	}
 
-	th, err := publicBooking(r.Context(), h, tenantID, func(svc *Service) (*bookingdb.Therapist, error) {
-		return svc.GetTherapistByID(r.Context(), tenantID, therapistID)
+	type detailResult struct {
+		therapist *bookingdb.Therapist
+		summary   TherapistRatingSummary
+		reviews   []PublicTherapistReview
+		nextSlot  *time.Time
+	}
+
+	res, err := publicBooking(r.Context(), h, tenantID, func(svc *Service) (*detailResult, error) {
+		var th *bookingdb.Therapist
+		var err error
+		if therapistID, parseErr := uuid.Parse(idOrSlug); parseErr == nil {
+			th, err = svc.GetTherapistByID(r.Context(), tenantID, therapistID)
+		} else {
+			th, err = svc.GetTherapistBySlug(r.Context(), tenantID, idOrSlug)
+		}
+		if err != nil || !th.IsActive {
+			return nil, ErrTherapistNotFound
+		}
+		thUUID := fromPgUUID(th.ID)
+		summary, reviews, revErr := svc.GetPublicTherapistReviewsAndSummary(r.Context(), tenantID, thUUID, 20)
+		if revErr != nil {
+			return nil, revErr
+		}
+		var nextSlot *time.Time
+		if slots, slotErr := svc.ListAvailableSlots(r.Context(), tenantID, thUUID, time.Now().UTC()); slotErr == nil && len(slots) > 0 {
+			t := slots[0].StartsAt.Time
+			nextSlot = &t
+		}
+		return &detailResult{
+			therapist: th,
+			summary:   summary,
+			reviews:   reviews,
+			nextSlot:  nextSlot,
+		}, nil
 	})
-	if err != nil || !th.IsActive {
+	if err != nil {
 		writeJSONError(w, http.StatusNotFound, "NOT_FOUND", "درمانگر یافت نشد.")
 		return
 	}
 
+	th := res.therapist
+	reviewsOut := res.reviews
+	if reviewsOut == nil {
+		reviewsOut = []PublicTherapistReview{}
+	}
 	resp := map[string]any{
 		"id":                       fromPgUUID(th.ID).String(),
 		"name":                     th.Name,
@@ -185,12 +237,96 @@ func (h *Handler) handleGetPublicTherapistDetail(w http.ResponseWriter, r *http.
 		"title":                    th.Title,
 		"bio":                      th.Bio,
 		"session_duration_minutes": th.SessionDurationMinutes,
+		"specialty_category":       th.SpecialtyCategory,
+		"supports_online":          th.SupportsOnline,
+		"supports_phone":           th.SupportsPhone,
+		"license_number":           th.LicenseNumber,
+		"profile_details":          ParseProfileDetails(th.ProfileDetails),
+		"rating_summary":           res.summary,
+		"reviews":                  reviewsOut,
 	}
 	if th.AvatarAssetID.Valid {
 		resp["avatar_asset_id"] = fromPgUUID(th.AvatarAssetID).String()
 	}
+	if res.nextSlot != nil {
+		resp["next_available_slot_at"] = res.nextSlot.UTC().Format(time.RFC3339)
+	}
 
 	writeJSON(w, http.StatusOK, resp)
+}
+
+type CreateTherapistReviewRequest struct {
+	AuthorName  string `json:"author_name"`
+	AuthorPhone string `json:"author_phone"`
+	Rating      int16  `json:"rating"`
+	Comment     string `json:"comment"`
+}
+
+func (h *Handler) handleCreatePublicTherapistReview(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate, private")
+	tenantID, err := h.domainResolver.Resolve(r.Context(), r.Host)
+	if err != nil {
+		writeJSONError(w, http.StatusNotFound, "NOT_FOUND", "دامنه کلینیک یافت نشد.")
+		return
+	}
+
+	idOrSlug := strings.TrimSpace(chi.URLParam(r, "id"))
+	if idOrSlug == "" {
+		writeJSONError(w, http.StatusBadRequest, "INVALID_ID", "شناسه درمانگر نامعتبر است.")
+		return
+	}
+
+	var req CreateTherapistReviewRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "INVALID_REQUEST", "فرمت درخواست نامعتبر است.")
+		return
+	}
+
+	in := CreateTherapistReviewInput{
+		AuthorName:  req.AuthorName,
+		AuthorPhone: req.AuthorPhone,
+		Rating:      req.Rating,
+		Comment:     req.Comment,
+		ClientIP:    getClientIP(r),
+	}
+	if therapistID, parseErr := uuid.Parse(idOrSlug); parseErr == nil {
+		in.TherapistID = therapistID
+	} else {
+		in.TherapistSlug = idOrSlug
+	}
+
+	ctx := tenantctx.With(r.Context(), tenantID)
+	created, err := h.service.CreatePublicTherapistReview(ctx, tenantID, in, time.Now().UTC())
+	if err != nil {
+		switch {
+		case errors.Is(err, ErrRateLimitExceeded):
+			w.Header().Set("Retry-After", "60")
+			writeJSONError(w, http.StatusTooManyRequests, "RATE_LIMIT_EXCEEDED", "تعداد درخواست‌های شما بیش از حد مجاز است. لطفاً کمی بعد تلاش کنید.")
+		case errors.Is(err, ErrInvalidGuestName):
+			writeJSONError(w, http.StatusBadRequest, "INVALID_AUTHOR_NAME", "نام وارد شده معتبر نیست.")
+		case errors.Is(err, ErrInvalidPhone):
+			writeJSONError(w, http.StatusBadRequest, "INVALID_PHONE", "شماره تماس وارد شده نامعتبر است.")
+		case errors.Is(err, ErrInvalidReviewRating):
+			writeJSONError(w, http.StatusBadRequest, "INVALID_RATING", "امتیاز باید بین ۱ تا ۵ باشد.")
+		case errors.Is(err, ErrInvalidReviewComment):
+			writeJSONError(w, http.StatusBadRequest, "INVALID_COMMENT", "متن دیدگاه یا پرسش نمی‌تواند خالی باشد.")
+		case errors.Is(err, ErrTherapistNotFound):
+			writeJSONError(w, http.StatusNotFound, "NOT_FOUND", "درمانگر یافت نشد.")
+		default:
+			writeJSONError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "ثبت دیدگاه موقتاً ممکن نیست.")
+		}
+		return
+	}
+
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"id":           fromPgUUID(created.ID).String(),
+		"therapist_id": fromPgUUID(created.TherapistID).String(),
+		"author_name":  created.AuthorName,
+		"rating":       created.Rating,
+		"comment":      created.Comment,
+		"status":       created.Status,
+		"created_at":   created.CreatedAt.Time.Format(time.RFC3339),
+	})
 }
 
 func (h *Handler) handleListPublicTherapistSlots(w http.ResponseWriter, r *http.Request) {
@@ -251,11 +387,27 @@ func (h *Handler) handleListPublicTherapistSlots(w http.ResponseWriter, r *http.
 	writeJSON(w, http.StatusOK, resp)
 }
 
+func publicAppointmentPayload(res *AppointmentResult) map[string]any {
+	return map[string]any{
+		"id":                res.ID.String(),
+		"therapist_id":      res.TherapistID.String(),
+		"slot_id":           res.SlotID.String(),
+		"guest_name":        res.GuestName,
+		"guest_lookup_hash": res.GuestLookupHash,
+		"status":            res.Status,
+		"session_mode":      res.SessionMode,
+		"expires_at":        res.ExpiresAt.Format(time.RFC3339),
+		"starts_at":         res.StartsAt.Format(time.RFC3339),
+		"ends_at":           res.EndsAt.Format(time.RFC3339),
+	}
+}
+
 type CreateAppointmentRequest struct {
 	TherapistID string `json:"therapist_id"`
 	SlotID      string `json:"slot_id"`
 	GuestName   string `json:"guest_name"`
 	GuestPhone  string `json:"guest_phone"`
+	SessionMode string `json:"session_mode"`
 }
 
 func (h *Handler) handleCreatePublicAppointment(w http.ResponseWriter, r *http.Request) {
@@ -286,15 +438,15 @@ func (h *Handler) handleCreatePublicAppointment(w http.ResponseWriter, r *http.R
 
 	clientIP := getClientIP(r)
 
-	res, err := publicBooking(r.Context(), h, tenantID, func(svc *Service) (*AppointmentResult, error) {
-		return svc.CreatePublicAppointment(r.Context(), tenantID, CreatePublicAppointmentInput{
-			TherapistID: therapistID,
-			SlotID:      slotID,
-			GuestName:   req.GuestName,
-			GuestPhone:  req.GuestPhone,
-			ClientIP:    clientIP,
-		}, time.Now().UTC())
-	})
+	ctx := tenantctx.With(r.Context(), tenantID)
+	res, err := h.service.CreatePublicAppointment(ctx, tenantID, CreatePublicAppointmentInput{
+		TherapistID: therapistID,
+		SlotID:      slotID,
+		GuestName:   req.GuestName,
+		GuestPhone:  req.GuestPhone,
+		SessionMode: req.SessionMode,
+		ClientIP:    clientIP,
+	}, time.Now().UTC())
 
 	if err != nil {
 		switch {
@@ -309,6 +461,10 @@ func (h *Handler) handleCreatePublicAppointment(w http.ResponseWriter, r *http.R
 			writeJSONError(w, http.StatusBadRequest, "INVALID_GUEST_NAME", "نام مراجع الزامی است.")
 		case errors.Is(err, ErrInvalidPhone):
 			writeJSONError(w, http.StatusBadRequest, "INVALID_PHONE", "شماره موبایل وارد شده نامعتبر است.")
+		case errors.Is(err, ErrInvalidSessionMode):
+			writeJSONError(w, http.StatusBadRequest, "INVALID_SESSION_MODE", "نوع جلسه باید حضوری یا آنلاین باشد.")
+		case errors.Is(err, ErrOnlineSessionNotSupported):
+			writeJSONError(w, http.StatusBadRequest, "ONLINE_SESSION_NOT_SUPPORTED", "این درمانگر در حال حاضر نوبت آنلاین ارائه نمی‌دهد.")
 		case errors.Is(err, ErrTherapistNotFound), errors.Is(err, ErrTherapistInactive):
 			writeJSONError(w, http.StatusNotFound, "THERAPIST_NOT_FOUND", "درمانگر یافت نشد.")
 		case errors.Is(err, ErrSlotNotFound):
@@ -325,17 +481,7 @@ func (h *Handler) handleCreatePublicAppointment(w http.ResponseWriter, r *http.R
 		Secure: r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https" ||
 			strings.EqualFold(os.Getenv("APP_ENV"), "production"),
 	})
-	writeJSON(w, http.StatusCreated, map[string]any{
-		"id":                res.ID.String(),
-		"therapist_id":      res.TherapistID.String(),
-		"slot_id":           res.SlotID.String(),
-		"guest_name":        res.GuestName,
-		"guest_lookup_hash": res.GuestLookupHash,
-		"status":            res.Status,
-		"expires_at":        res.ExpiresAt.Format(time.RFC3339),
-		"starts_at":         res.StartsAt.Format(time.RFC3339),
-		"ends_at":           res.EndsAt.Format(time.RFC3339),
-	})
+	writeJSON(w, http.StatusCreated, publicAppointmentPayload(res))
 }
 
 func (h *Handler) handleGetPublicAppointmentStatus(w http.ResponseWriter, r *http.Request) {
@@ -355,6 +501,16 @@ func (h *Handler) handleGetPublicAppointmentStatus(w http.ResponseWriter, r *htt
 
 	lookupHash := strings.TrimSpace(r.Header.Get("X-Guest-Lookup-Hash"))
 	if lookupHash == "" {
+		if c, err := r.Cookie("appointment_lookup_" + idStr); err == nil && c != nil {
+			lookupHash = strings.TrimSpace(c.Value)
+		}
+	}
+	if lookupHash == "" {
+		if c, err := r.Cookie("appointment_lookup"); err == nil && c != nil {
+			lookupHash = strings.TrimSpace(c.Value)
+		}
+	}
+	if lookupHash == "" {
 		lookupHash = strings.TrimSpace(r.URL.Query().Get("hash"))
 	}
 	if lookupHash == "" {
@@ -365,9 +521,8 @@ func (h *Handler) handleGetPublicAppointmentStatus(w http.ResponseWriter, r *htt
 		return
 	}
 
-	res, err := publicBooking(r.Context(), h, tenantID, func(svc *Service) (*AppointmentResult, error) {
-		return svc.GetPublicAppointmentStatus(r.Context(), tenantID, appointmentID, lookupHash, time.Now().UTC())
-	})
+	ctx := tenantctx.With(r.Context(), tenantID)
+	res, err := h.service.GetPublicAppointmentStatus(ctx, tenantID, appointmentID, lookupHash, time.Now().UTC())
 	if err != nil {
 		if errors.Is(err, ErrAppointmentNotFound) {
 			writeJSONError(w, http.StatusNotFound, "NOT_FOUND", "نوبت یافت نشد یا توکن پیگیری نامعتبر است.")
@@ -377,17 +532,7 @@ func (h *Handler) handleGetPublicAppointmentStatus(w http.ResponseWriter, r *htt
 		return
 	}
 
-	writeJSON(w, http.StatusOK, map[string]any{
-		"id":                res.ID.String(),
-		"therapist_id":      res.TherapistID.String(),
-		"slot_id":           res.SlotID.String(),
-		"guest_name":        res.GuestName,
-		"guest_lookup_hash": res.GuestLookupHash,
-		"status":            res.Status,
-		"expires_at":        res.ExpiresAt.Format(time.RFC3339),
-		"starts_at":         res.StartsAt.Format(time.RFC3339),
-		"ends_at":           res.EndsAt.Format(time.RFC3339),
-	})
+	writeJSON(w, http.StatusOK, publicAppointmentPayload(res))
 }
 
 type CancelAppointmentRequest struct {
@@ -411,6 +556,16 @@ func (h *Handler) handleCancelPublicAppointment(w http.ResponseWriter, r *http.R
 
 	lookupHash := strings.TrimSpace(r.Header.Get("X-Guest-Lookup-Hash"))
 	if lookupHash == "" {
+		if c, err := r.Cookie("appointment_lookup_" + idStr); err == nil && c != nil {
+			lookupHash = strings.TrimSpace(c.Value)
+		}
+	}
+	if lookupHash == "" {
+		if c, err := r.Cookie("appointment_lookup"); err == nil && c != nil {
+			lookupHash = strings.TrimSpace(c.Value)
+		}
+	}
+	if lookupHash == "" {
 		lookupHash = strings.TrimSpace(r.URL.Query().Get("hash"))
 	}
 	if lookupHash == "" {
@@ -426,9 +581,8 @@ func (h *Handler) handleCancelPublicAppointment(w http.ResponseWriter, r *http.R
 		_ = json.NewDecoder(r.Body).Decode(&req)
 	}
 
-	res, err := publicBooking(r.Context(), h, tenantID, func(svc *Service) (*AppointmentResult, error) {
-		return svc.CancelPublicAppointment(r.Context(), tenantID, appointmentID, lookupHash, req.Reason, time.Now().UTC())
-	})
+	ctx := tenantctx.With(r.Context(), tenantID)
+	res, err := h.service.CancelPublicAppointment(ctx, tenantID, appointmentID, lookupHash, req.Reason, time.Now().UTC())
 	if err != nil {
 		switch {
 		case errors.Is(err, ErrAppointmentNotFound):
@@ -443,22 +597,38 @@ func (h *Handler) handleCancelPublicAppointment(w http.ResponseWriter, r *http.R
 		return
 	}
 
-	writeJSON(w, http.StatusOK, map[string]any{
-		"id":                res.ID.String(),
-		"therapist_id":      res.TherapistID.String(),
-		"slot_id":           res.SlotID.String(),
-		"guest_name":        res.GuestName,
-		"guest_lookup_hash": res.GuestLookupHash,
-		"status":            res.Status,
-		"expires_at":        res.ExpiresAt.Format(time.RFC3339),
-		"starts_at":         res.StartsAt.Format(time.RFC3339),
-		"ends_at":           res.EndsAt.Format(time.RFC3339),
-	})
+	writeJSON(w, http.StatusOK, publicAppointmentPayload(res))
 }
 
 // ----------------------------------------------------
 // Admin Handlers
 // ----------------------------------------------------
+
+func adminTherapistPayload(th *bookingdb.Therapist) map[string]any {
+	item := map[string]any{
+		"id":                       fromPgUUID(th.ID).String(),
+		"name":                     th.Name,
+		"slug":                     th.Slug,
+		"title":                    th.Title,
+		"bio":                      th.Bio,
+		"session_duration_minutes": th.SessionDurationMinutes,
+		"is_active":                th.IsActive,
+		"specialty_category":       th.SpecialtyCategory,
+		"supports_online":          th.SupportsOnline,
+		"supports_phone":           th.SupportsPhone,
+		"license_number":           th.LicenseNumber,
+		"profile_details":          ParseProfileDetails(th.ProfileDetails),
+		"created_at":               th.CreatedAt.Time.Format(time.RFC3339),
+		"updated_at":               th.UpdatedAt.Time.Format(time.RFC3339),
+	}
+	if th.UserID.Valid {
+		item["user_id"] = fromPgUUID(th.UserID).String()
+	}
+	if th.AvatarAssetID.Valid {
+		item["avatar_asset_id"] = fromPgUUID(th.AvatarAssetID).String()
+	}
+	return item
+}
 
 func (h *Handler) handleListAdminTherapists(w http.ResponseWriter, r *http.Request) {
 	tenantID, ok := tenantctx.ID(r.Context())
@@ -474,25 +644,8 @@ func (h *Handler) handleListAdminTherapists(w http.ResponseWriter, r *http.Reque
 	}
 
 	resp := make([]map[string]any, 0, len(therapists))
-	for _, th := range therapists {
-		item := map[string]any{
-			"id":                       fromPgUUID(th.ID).String(),
-			"name":                     th.Name,
-			"slug":                     th.Slug,
-			"title":                    th.Title,
-			"bio":                      th.Bio,
-			"session_duration_minutes": th.SessionDurationMinutes,
-			"is_active":                th.IsActive,
-			"created_at":               th.CreatedAt.Time.Format(time.RFC3339),
-			"updated_at":               th.UpdatedAt.Time.Format(time.RFC3339),
-		}
-		if th.UserID.Valid {
-			item["user_id"] = fromPgUUID(th.UserID).String()
-		}
-		if th.AvatarAssetID.Valid {
-			item["avatar_asset_id"] = fromPgUUID(th.AvatarAssetID).String()
-		}
-		resp = append(resp, item)
+	for i := range therapists {
+		resp = append(resp, adminTherapistPayload(&therapists[i]))
 	}
 
 	writeJSON(w, http.StatusOK, resp)
@@ -518,36 +671,23 @@ func (h *Handler) handleGetAdminTherapist(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	item := map[string]any{
-		"id":                       fromPgUUID(th.ID).String(),
-		"name":                     th.Name,
-		"slug":                     th.Slug,
-		"title":                    th.Title,
-		"bio":                      th.Bio,
-		"session_duration_minutes": th.SessionDurationMinutes,
-		"is_active":                th.IsActive,
-		"created_at":               th.CreatedAt.Time.Format(time.RFC3339),
-		"updated_at":               th.UpdatedAt.Time.Format(time.RFC3339),
-	}
-	if th.UserID.Valid {
-		item["user_id"] = fromPgUUID(th.UserID).String()
-	}
-	if th.AvatarAssetID.Valid {
-		item["avatar_asset_id"] = fromPgUUID(th.AvatarAssetID).String()
-	}
-
-	writeJSON(w, http.StatusOK, item)
+	writeJSON(w, http.StatusOK, adminTherapistPayload(th))
 }
 
 type CreateTherapistRequest struct {
-	UserID                 *string `json:"user_id"`
-	Name                   string  `json:"name"`
-	Slug                   string  `json:"slug"`
-	Title                  string  `json:"title"`
-	Bio                    string  `json:"bio"`
-	AvatarAssetID          *string `json:"avatar_asset_id"`
-	SessionDurationMinutes int32   `json:"session_duration_minutes"`
-	IsActive               *bool   `json:"is_active"`
+	UserID                 *string                  `json:"user_id"`
+	Name                   string                   `json:"name"`
+	Slug                   string                   `json:"slug"`
+	Title                  string                   `json:"title"`
+	Bio                    string                   `json:"bio"`
+	AvatarAssetID          *string                  `json:"avatar_asset_id"`
+	SessionDurationMinutes int32                    `json:"session_duration_minutes"`
+	IsActive               *bool                    `json:"is_active"`
+	SpecialtyCategory      string                   `json:"specialty_category"`
+	SupportsOnline         *bool                    `json:"supports_online"`
+	SupportsPhone          *bool                    `json:"supports_phone"`
+	LicenseNumber          string                   `json:"license_number"`
+	ProfileDetails         *TherapistProfileDetails `json:"profile_details"`
 }
 
 func (h *Handler) handleCreateAdminTherapist(w http.ResponseWriter, r *http.Request) {
@@ -602,31 +742,22 @@ func (h *Handler) handleCreateAdminTherapist(w http.ResponseWriter, r *http.Requ
 		AvatarAssetID:          avatarID,
 		SessionDurationMinutes: req.SessionDurationMinutes,
 		IsActive:               isActive,
+		SpecialtyCategory:      req.SpecialtyCategory,
+		SupportsOnline:         req.SupportsOnline,
+		SupportsPhone:          req.SupportsPhone,
+		LicenseNumber:          req.LicenseNumber,
+		ProfileDetails:         req.ProfileDetails,
 	})
 	if err != nil {
+		if errors.Is(err, ErrInvalidSpecialtyCategory) {
+			writeJSONError(w, http.StatusBadRequest, "INVALID_SPECIALTY_CATEGORY", "دسته‌بندی تخصصی نامعتبر است.")
+			return
+		}
 		writeJSONError(w, http.StatusBadRequest, "ERROR", err.Error())
 		return
 	}
 
-	item := map[string]any{
-		"id":                       fromPgUUID(th.ID).String(),
-		"name":                     th.Name,
-		"slug":                     th.Slug,
-		"title":                    th.Title,
-		"bio":                      th.Bio,
-		"session_duration_minutes": th.SessionDurationMinutes,
-		"is_active":                th.IsActive,
-		"created_at":               th.CreatedAt.Time.Format(time.RFC3339),
-		"updated_at":               th.UpdatedAt.Time.Format(time.RFC3339),
-	}
-	if th.UserID.Valid {
-		item["user_id"] = fromPgUUID(th.UserID).String()
-	}
-	if th.AvatarAssetID.Valid {
-		item["avatar_asset_id"] = fromPgUUID(th.AvatarAssetID).String()
-	}
-
-	writeJSON(w, http.StatusCreated, item)
+	writeJSON(w, http.StatusCreated, adminTherapistPayload(th))
 }
 
 func (h *Handler) handleUpdateAdminTherapist(w http.ResponseWriter, r *http.Request) {
@@ -683,31 +814,22 @@ func (h *Handler) handleUpdateAdminTherapist(w http.ResponseWriter, r *http.Requ
 		AvatarAssetID:          avatarID,
 		SessionDurationMinutes: req.SessionDurationMinutes,
 		IsActive:               isActive,
+		SpecialtyCategory:      req.SpecialtyCategory,
+		SupportsOnline:         req.SupportsOnline,
+		SupportsPhone:          req.SupportsPhone,
+		LicenseNumber:          req.LicenseNumber,
+		ProfileDetails:         req.ProfileDetails,
 	})
 	if err != nil {
+		if errors.Is(err, ErrInvalidSpecialtyCategory) {
+			writeJSONError(w, http.StatusBadRequest, "INVALID_SPECIALTY_CATEGORY", "دسته‌بندی تخصصی نامعتبر است.")
+			return
+		}
 		writeJSONError(w, http.StatusNotFound, "NOT_FOUND", "درمانگر یافت نشد.")
 		return
 	}
 
-	item := map[string]any{
-		"id":                       fromPgUUID(th.ID).String(),
-		"name":                     th.Name,
-		"slug":                     th.Slug,
-		"title":                    th.Title,
-		"bio":                      th.Bio,
-		"session_duration_minutes": th.SessionDurationMinutes,
-		"is_active":                th.IsActive,
-		"created_at":               th.CreatedAt.Time.Format(time.RFC3339),
-		"updated_at":               th.UpdatedAt.Time.Format(time.RFC3339),
-	}
-	if th.UserID.Valid {
-		item["user_id"] = fromPgUUID(th.UserID).String()
-	}
-	if th.AvatarAssetID.Valid {
-		item["avatar_asset_id"] = fromPgUUID(th.AvatarAssetID).String()
-	}
-
-	writeJSON(w, http.StatusOK, item)
+	writeJSON(w, http.StatusOK, adminTherapistPayload(th))
 }
 
 func (h *Handler) handleDeleteAdminTherapist(w http.ResponseWriter, r *http.Request) {
@@ -732,11 +854,112 @@ func (h *Handler) handleDeleteAdminTherapist(w http.ResponseWriter, r *http.Requ
 	writeJSON(w, http.StatusOK, map[string]any{"message": "درمانگر با موفقیت حذف شد."})
 }
 
+func (h *Handler) handleListAdminTherapistReviews(w http.ResponseWriter, r *http.Request) {
+	tenantID, ok := tenantctx.ID(r.Context())
+	if !ok {
+		writeJSONError(w, http.StatusUnauthorized, "UNAUTHORIZED", "مستاجر نامشخص")
+		return
+	}
+
+	var therapistID *uuid.UUID
+	if rawTID := strings.TrimSpace(r.URL.Query().Get("therapist_id")); rawTID != "" {
+		parsed, err := uuid.Parse(rawTID)
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, "INVALID_THERAPIST_ID", "شناسه درمانگر نامعتبر است.")
+			return
+		}
+		therapistID = &parsed
+	}
+	status := strings.TrimSpace(r.URL.Query().Get("status"))
+
+	rows, err := h.service.ListAdminTherapistReviews(r.Context(), tenantID, therapistID, status, 50)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "خطا در دریافت دیدگاه‌ها")
+		return
+	}
+
+	resp := make([]map[string]any, 0, len(rows))
+	for _, row := range rows {
+		resp = append(resp, map[string]any{
+			"id":             fromPgUUID(row.ID).String(),
+			"therapist_id":   fromPgUUID(row.TherapistID).String(),
+			"therapist_name": row.TherapistName,
+			"author_name":    row.AuthorName,
+			"author_phone":   row.AuthorPhone,
+			"rating":         row.Rating,
+			"comment":        row.Comment,
+			"status":         row.Status,
+			"created_at":     row.CreatedAt.Time.Format(time.RFC3339),
+		})
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (h *Handler) handleModerateAdminTherapistReview(w http.ResponseWriter, r *http.Request) {
+	tenantID, ok := tenantctx.ID(r.Context())
+	if !ok {
+		writeJSONError(w, http.StatusUnauthorized, "UNAUTHORIZED", "مستاجر نامشخص")
+		return
+	}
+
+	reviewID, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "INVALID_ID", "شناسه دیدگاه نامعتبر است.")
+		return
+	}
+
+	var req struct {
+		Status string `json:"status"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "INVALID_REQUEST", "فرمت بدنه درخواست نامعتبر است.")
+		return
+	}
+
+	ctx := tenantctx.With(r.Context(), tenantID)
+	updated, err := h.service.ModerateTherapistReview(ctx, tenantID, reviewID, req.Status)
+	if err != nil {
+		switch {
+		case errors.Is(err, ErrInvalidReviewStatus):
+			writeJSONError(w, http.StatusBadRequest, "INVALID_STATUS", "وضعیت دیدگاه باید approved یا rejected باشد.")
+		case errors.Is(err, ErrReviewNotFound):
+			writeJSONError(w, http.StatusNotFound, "NOT_FOUND", "دیدگاه یافت نشد.")
+		default:
+			writeJSONError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "خطا در تغییر وضعیت دیدگاه")
+		}
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"id":           fromPgUUID(updated.ID).String(),
+		"therapist_id": fromPgUUID(updated.TherapistID).String(),
+		"author_name":  updated.AuthorName,
+		"rating":       updated.Rating,
+		"comment":      updated.Comment,
+		"status":       updated.Status,
+		"updated_at":   updated.UpdatedAt.Time.Format(time.RFC3339),
+	})
+}
+
 // ----------------------------------------------------
 // Admin Working Hours & Exceptions
 // ----------------------------------------------------
 
+func writeCalendarError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, ErrTherapistNotFound), errors.Is(err, ErrExceptionNotFound):
+		writeJSONError(w, http.StatusNotFound, "NOT_FOUND", "درمانگر یا استثنای تقویم یافت نشد.")
+	case errors.Is(err, ErrUnauthorizedTherapist):
+		writeJSONError(w, http.StatusForbidden, "FORBIDDEN", "شما به تقویم این درمانگر دسترسی ندارید.")
+	case errors.Is(err, ErrInvalidWorkingHours), errors.Is(err, ErrInvalidDateRange), errors.Is(err, ErrDateRangeTooLarge), errors.Is(err, ErrTherapistInactive):
+		writeJSONError(w, http.StatusBadRequest, "ERROR", err.Error())
+	default:
+		writeJSONError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "انجام عملیات تقویم موقتاً ممکن نیست.")
+	}
+}
+
 func (h *Handler) handleGetAdminWorkingHours(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "private, no-store")
 	tenantID, ok := tenantctx.ID(r.Context())
 	if !ok {
 		writeJSONError(w, http.StatusUnauthorized, "UNAUTHORIZED", "مستاجر نامشخص")
@@ -752,7 +975,7 @@ func (h *Handler) handleGetAdminWorkingHours(w http.ResponseWriter, r *http.Requ
 
 	hours, err := h.service.ListWorkingHours(r.Context(), tenantID, therapistID)
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "خطای دریافت ساعات کاری")
+		writeCalendarError(w, err)
 		return
 	}
 
@@ -783,6 +1006,7 @@ type UpdateWorkingHoursRequest struct {
 }
 
 func (h *Handler) handleUpdateAdminWorkingHours(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "private, no-store")
 	tenantID, ok := tenantctx.ID(r.Context())
 	if !ok {
 		writeJSONError(w, http.StatusUnauthorized, "UNAUTHORIZED", "مستاجر نامشخص")
@@ -814,7 +1038,7 @@ func (h *Handler) handleUpdateAdminWorkingHours(w http.ResponseWriter, r *http.R
 
 	hours, err := h.service.SetWorkingHours(r.Context(), tenantID, therapistID, inputs)
 	if err != nil {
-		writeJSONError(w, http.StatusBadRequest, "ERROR", err.Error())
+		writeCalendarError(w, err)
 		return
 	}
 
@@ -836,6 +1060,7 @@ func (h *Handler) handleUpdateAdminWorkingHours(w http.ResponseWriter, r *http.R
 }
 
 func (h *Handler) handleGetAdminScheduleExceptions(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "private, no-store")
 	tenantID, ok := tenantctx.ID(r.Context())
 	if !ok {
 		writeJSONError(w, http.StatusUnauthorized, "UNAUTHORIZED", "مستاجر نامشخص")
@@ -851,7 +1076,7 @@ func (h *Handler) handleGetAdminScheduleExceptions(w http.ResponseWriter, r *htt
 
 	exs, err := h.service.ListScheduleExceptions(r.Context(), tenantID, therapistID)
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "خطای دریافت استثناها")
+		writeCalendarError(w, err)
 		return
 	}
 
@@ -880,13 +1105,14 @@ func (h *Handler) handleGetAdminScheduleExceptions(w http.ResponseWriter, r *htt
 
 type CreateScheduleExceptionRequest struct {
 	Date          string  `json:"date"`
-	IsUnavailable bool    `json:"is_unavailable"`
+	IsUnavailable *bool   `json:"is_unavailable"`
 	StartTime     *string `json:"start_time"`
 	EndTime       *string `json:"end_time"`
 	Reason        string  `json:"reason"`
 }
 
 func (h *Handler) handleCreateAdminScheduleException(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "private, no-store")
 	tenantID, ok := tenantctx.ID(r.Context())
 	if !ok {
 		writeJSONError(w, http.StatusUnauthorized, "UNAUTHORIZED", "مستاجر نامشخص")
@@ -919,16 +1145,17 @@ func (h *Handler) handleCreateAdminScheduleException(w http.ResponseWriter, r *h
 	if req.EndTime != nil {
 		eTime = *req.EndTime
 	}
+	isUnavailable := req.IsUnavailable == nil || *req.IsUnavailable
 
 	ex, err := h.service.CreateScheduleException(r.Context(), tenantID, therapistID, ScheduleExceptionInput{
 		Date:          parsedDate,
-		IsUnavailable: req.IsUnavailable,
+		IsUnavailable: isUnavailable,
 		StartTime:     sTime,
 		EndTime:       eTime,
 		Reason:        req.Reason,
 	})
 	if err != nil {
-		writeJSONError(w, http.StatusBadRequest, "ERROR", err.Error())
+		writeCalendarError(w, err)
 		return
 	}
 
@@ -952,6 +1179,7 @@ func (h *Handler) handleCreateAdminScheduleException(w http.ResponseWriter, r *h
 }
 
 func (h *Handler) handleDeleteAdminScheduleException(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "private, no-store")
 	tenantID, ok := tenantctx.ID(r.Context())
 	if !ok {
 		writeJSONError(w, http.StatusUnauthorized, "UNAUTHORIZED", "مستاجر نامشخص")
@@ -973,7 +1201,7 @@ func (h *Handler) handleDeleteAdminScheduleException(w http.ResponseWriter, r *h
 	}
 
 	if err := h.service.DeleteScheduleException(r.Context(), tenantID, therapistID, exID); err != nil {
-		writeJSONError(w, http.StatusNotFound, "NOT_FOUND", "استثنا یافت نشد.")
+		writeCalendarError(w, err)
 		return
 	}
 
@@ -985,6 +1213,7 @@ func (h *Handler) handleDeleteAdminScheduleException(w http.ResponseWriter, r *h
 // ----------------------------------------------------
 
 func (h *Handler) handleListAdminAppointmentSlots(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "private, no-store")
 	tenantID, ok := tenantctx.ID(r.Context())
 	if !ok {
 		writeJSONError(w, http.StatusUnauthorized, "UNAUTHORIZED", "مستاجر نامشخص")
@@ -1014,7 +1243,7 @@ func (h *Handler) handleListAdminAppointmentSlots(w http.ResponseWriter, r *http
 
 	slots, err := h.service.ListSlots(r.Context(), tenantID, therapistID, from, to)
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "خطای دریافت سانس‌ها")
+		writeCalendarError(w, err)
 		return
 	}
 
@@ -1038,6 +1267,7 @@ type GenerateSlotsRequest struct {
 }
 
 func (h *Handler) handleGenerateAdminAppointmentSlots(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "private, no-store")
 	tenantID, ok := tenantctx.ID(r.Context())
 	if !ok {
 		writeJSONError(w, http.StatusUnauthorized, "UNAUTHORIZED", "مستاجر نامشخص")
@@ -1057,12 +1287,12 @@ func (h *Handler) handleGenerateAdminAppointmentSlots(w http.ResponseWriter, r *
 		return
 	}
 
-	fromDate, err := time.Parse("2006-01-02", req.FromDate)
+	fromDate, err := time.ParseInLocation(time.DateOnly, req.FromDate, h.service.tehranLoc)
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, "INVALID_FROM_DATE", "فرمت from_date باید YYYY-MM-DD باشد.")
 		return
 	}
-	toDate, err := time.Parse("2006-01-02", req.ToDate)
+	toDate, err := time.ParseInLocation(time.DateOnly, req.ToDate, h.service.tehranLoc)
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, "INVALID_TO_DATE", "فرمت to_date باید YYYY-MM-DD باشد.")
 		return
@@ -1070,7 +1300,7 @@ func (h *Handler) handleGenerateAdminAppointmentSlots(w http.ResponseWriter, r *
 
 	res, err := h.service.GenerateSlots(r.Context(), tenantID, therapistID, fromDate, toDate)
 	if err != nil {
-		writeJSONError(w, http.StatusBadRequest, "ERROR", err.Error())
+		writeCalendarError(w, err)
 		return
 	}
 
@@ -1130,6 +1360,7 @@ func (h *Handler) handleListAdminAppointments(w http.ResponseWriter, r *http.Req
 			"guest_name":     it.GuestName,
 			"guest_phone":    it.GuestPhone,
 			"status":         it.Status,
+			"session_mode":   it.SessionMode,
 			"created_at":     it.CreatedAt.Format(time.RFC3339),
 		})
 	}
@@ -1176,6 +1407,7 @@ func (h *Handler) handleGetAdminAppointment(w http.ResponseWriter, r *http.Reque
 }
 
 func (h *Handler) handleConfirmAdminAppointment(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "private, no-store")
 	tenantID, ok := tenantctx.ID(r.Context())
 	if !ok {
 		writeJSONError(w, http.StatusUnauthorized, "UNAUTHORIZED", "مستاجر نامشخص")
@@ -1204,8 +1436,10 @@ func (h *Handler) handleConfirmAdminAppointment(w http.ResponseWriter, r *http.R
 			writeJSONError(w, http.StatusNotFound, "NOT_FOUND", "نوبت یافت نشد.")
 		case errors.Is(err, ErrUnauthorizedTherapist):
 			writeJSONError(w, http.StatusForbidden, "FORBIDDEN", "شما اجازه تأیید این نوبت را ندارید.")
-		default:
+		case errors.Is(err, ErrCannotConfirm), errors.Is(err, ErrConfirmDeadline), errors.Is(err, ErrSlotNotAvailable), errors.Is(err, ErrSlotNotFound):
 			writeJSONError(w, http.StatusBadRequest, "ERROR", err.Error())
+		default:
+			writeJSONError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "تأیید نوبت موقتاً ممکن نیست.")
 		}
 		return
 	}
@@ -1214,6 +1448,7 @@ func (h *Handler) handleConfirmAdminAppointment(w http.ResponseWriter, r *http.R
 }
 
 func (h *Handler) handleCancelAdminAppointment(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "private, no-store")
 	tenantID, ok := tenantctx.ID(r.Context())
 	if !ok {
 		writeJSONError(w, http.StatusUnauthorized, "UNAUTHORIZED", "مستاجر نامشخص")
@@ -1249,8 +1484,10 @@ func (h *Handler) handleCancelAdminAppointment(w http.ResponseWriter, r *http.Re
 			writeJSONError(w, http.StatusForbidden, "FORBIDDEN", "شما اجازه لغو این نوبت را ندارید.")
 		case errors.Is(err, ErrCannotCancelPastSlot):
 			writeJSONError(w, http.StatusBadRequest, "PAST_SLOT", "امکان لغو نوبت پس از آغاز زمان جلسه وجود ندارد.")
-		default:
+		case errors.Is(err, ErrCannotCancel), errors.Is(err, ErrSlotNotAvailable), errors.Is(err, ErrSlotNotFound):
 			writeJSONError(w, http.StatusBadRequest, "ERROR", err.Error())
+		default:
+			writeJSONError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "لغو نوبت موقتاً ممکن نیست.")
 		}
 		return
 	}
@@ -1264,6 +1501,7 @@ type RescheduleAppointmentRequest struct {
 }
 
 func (h *Handler) handleRescheduleAdminAppointment(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "private, no-store")
 	tenantID, ok := tenantctx.ID(r.Context())
 	if !ok {
 		writeJSONError(w, http.StatusUnauthorized, "UNAUTHORIZED", "مستاجر نامشخص")
@@ -1308,8 +1546,10 @@ func (h *Handler) handleRescheduleAdminAppointment(w http.ResponseWriter, r *htt
 			writeJSONError(w, http.StatusConflict, "SLOT_UNAVAILABLE", "سانس جدید انتخاب‌شده در دسترس نیست و قبلاً پر شده است.")
 		case errors.Is(err, ErrSlotInThePast):
 			writeJSONError(w, http.StatusBadRequest, "SLOT_IN_PAST", "امکان جابه‌جایی به سانس گذشته وجود ندارد.")
-		default:
+		case errors.Is(err, ErrCannotReschedule), errors.Is(err, ErrSameRescheduleSlot), errors.Is(err, ErrRescheduleTherapist), errors.Is(err, ErrRescheduleDeadline):
 			writeJSONError(w, http.StatusBadRequest, "ERROR", err.Error())
+		default:
+			writeJSONError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "جابه‌جایی نوبت موقتاً ممکن نیست.")
 		}
 		return
 	}

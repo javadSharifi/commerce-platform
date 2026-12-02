@@ -136,8 +136,16 @@ func (m *mockSettingsQuerier) UpsertSiteAppearance(ctx context.Context, arg sett
 	s.TemplateID = arg.TemplateID
 	s.TemplateVersion = arg.TemplateVersion
 	s.PaletteID = arg.PaletteID
-	s.ThemeRadius = arg.ThemeRadius
-	s.ThemeScale = arg.ThemeScale
+	if arg.ThemeRadius != "" {
+		s.ThemeRadius = arg.ThemeRadius
+	} else if s.ThemeRadius == "" {
+		s.ThemeRadius = "md"
+	}
+	if arg.ThemeScale != "" {
+		s.ThemeScale = arg.ThemeScale
+	} else if s.ThemeScale == "" {
+		s.ThemeScale = "md"
+	}
 	m.settings[key] = s
 	return settingsdb.UpsertSiteAppearanceRow{
 		TenantID:        s.TenantID,
@@ -161,8 +169,13 @@ func (m *mockSettingsQuerier) UpsertSiteProfile(ctx context.Context, arg setting
 	s.Address = arg.Address
 	s.PrimaryColor = arg.PrimaryColor
 	s.LogoMediaID = arg.LogoMediaID
+	if arg.HomeProfile.Valid {
+		s.HomeProfile = []byte(arg.HomeProfile.String)
+		s.PortraitMediaID = arg.PortraitMediaID
+		s.AboutMediaID = arg.AboutMediaID
+	}
 	if s.TemplateID == "" {
-		s.TemplateID = "minimal"
+		s.TemplateID = "family-clinic"
 	}
 	if s.TemplateVersion == "" {
 		s.TemplateVersion = "1.0.0"
@@ -174,7 +187,7 @@ func (m *mockSettingsQuerier) UpsertSiteProfile(ctx context.Context, arg setting
 		s.ThemeScale = "md"
 	}
 	if s.PaletteID == "" {
-		s.PaletteID = "calm-sage"
+		s.PaletteID = "teal-emerald"
 	}
 	m.settings[key] = s
 	return settingsdb.UpsertSiteProfileRow{
@@ -192,6 +205,9 @@ func (m *mockSettingsQuerier) UpsertSiteProfile(ctx context.Context, arg setting
 		PaletteID:       s.PaletteID,
 		CreatedAt:       s.CreatedAt,
 		UpdatedAt:       s.UpdatedAt,
+		HomeProfile:     string(s.HomeProfile),
+		PortraitMediaID: s.PortraitMediaID,
+		AboutMediaID:    s.AboutMediaID,
 	}, nil
 }
 
@@ -678,7 +694,7 @@ func TestAdminAppearance_GuardValidationAndIsolation(t *testing.T) {
 
 	var initResp map[string]string
 	_ = json.Unmarshal(rrValidGet.Body.Bytes(), &initResp)
-	if initResp["template_id"] != "minimal" || initResp["palette_id"] != "calm-sage" || initResp["theme_radius"] != "md" || initResp["theme_scale"] != "md" {
+	if initResp["template_id"] != "family-clinic" || initResp["palette_id"] != "teal-emerald" || initResp["theme_radius"] != "md" || initResp["theme_scale"] != "md" {
 		t.Fatalf("expected default appearance fields, got %+v", initResp)
 	}
 
@@ -911,10 +927,12 @@ func TestGuard_CatalogAndVersionConsistency(t *testing.T) {
 	}
 
 	expectedTemplates := map[string]string{
-		"minimal":    "1.0.0",
-		"clinical":   "1.0.0",
-		"mobile-app": "1.0.0",
-		"editorial":  "1.0.0",
+		"family-clinic":  "1.0.0",
+		"solo-therapist": "1.0.0",
+		"minimal":        "1.0.0",
+		"clinical":       "1.0.0",
+		"mobile-app":     "1.0.0",
+		"editorial":      "1.0.0",
 	}
 	for id, ver := range expectedTemplates {
 		if !strings.Contains(tplContent, "id: '"+id+"'") {
@@ -943,6 +961,7 @@ func TestGuard_CatalogAndVersionConsistency(t *testing.T) {
 	}
 
 	expectedPalettes := []string{
+		"teal-emerald",
 		"calm-sage",
 		"ocean-trust",
 		"warm-sand",
@@ -1020,5 +1039,304 @@ func TestUpdateAppearanceAcceptsStitchPalette(t *testing.T) {
 	}
 	if appearance.PaletteID != "stitch-editorial" || appearance.TemplateID != "editorial" {
 		t.Fatalf("unexpected saved appearance: %+v", appearance)
+	}
+}
+
+type failGetAppearanceQuerier struct {
+	*mockSettingsQuerier
+}
+
+func (q *failGetAppearanceQuerier) GetSiteAppearance(ctx context.Context, tenantID pgtype.UUID) (settingsdb.GetSiteAppearanceRow, error) {
+	return settingsdb.GetSiteAppearanceRow{}, errors.New("GetSiteAppearance must not be called as a non-locking pre-read in UpdateAppearance")
+}
+
+func TestUpdateAppearance_PreservesOmittedFieldsWithoutPriorRead(t *testing.T) {
+	q := &failGetAppearanceQuerier{mockSettingsQuerier: newMockSettingsQuerier()}
+	svc := settings.NewService(q)
+	tenantID := uuid.New()
+
+	// 1. First write omitting radius and scale -> explicit defaults ('md', 'md') without pre-read.
+	first, err := svc.UpdateAppearance(context.Background(), tenantID, settings.UpdateAppearanceParams{
+		TemplateID: "clinical",
+		PaletteID:  "calm-sage",
+	})
+	if err != nil {
+		t.Fatalf("first UpdateAppearance failed: %v", err)
+	}
+	if first.ThemeRadius != "md" || first.ThemeScale != "md" {
+		t.Fatalf("expected explicit defaults md/md on first write, got %+v", first)
+	}
+
+	// 2. Partial update setting only radius='lg' (scale omitted).
+	second, err := svc.UpdateAppearance(context.Background(), tenantID, settings.UpdateAppearanceParams{
+		TemplateID:  "clinical",
+		PaletteID:   "ocean-trust",
+		ThemeRadius: "lg",
+	})
+	if err != nil {
+		t.Fatalf("second UpdateAppearance failed: %v", err)
+	}
+	if second.ThemeRadius != "lg" || second.ThemeScale != "md" {
+		t.Fatalf("expected radius=lg scale=md, got %+v", second)
+	}
+
+	// 3. Disjoint partial update setting only scale='sm' (radius omitted) -> preserves radius='lg'.
+	third, err := svc.UpdateAppearance(context.Background(), tenantID, settings.UpdateAppearanceParams{
+		TemplateID: "editorial",
+		PaletteID:  "stitch-editorial",
+		ThemeScale: "sm",
+	})
+	if err != nil {
+		t.Fatalf("third UpdateAppearance failed: %v", err)
+	}
+	if third.ThemeRadius != "lg" || third.ThemeScale != "sm" {
+		t.Fatalf("expected omitted radius='lg' preserved alongside scale='sm', got %+v", third)
+	}
+}
+
+func TestSettings_ManifestParityAndTemplateVersionAuditMarker(t *testing.T) {
+	manifestBytes, err := os.ReadFile("../../../../packages/contracts/psychology/theme-manifest.json")
+	if err != nil {
+		t.Fatalf("read canonical theme-manifest.json: %v", err)
+	}
+
+	var manifest struct {
+		VersionPolicy struct {
+			Mode                   string `json:"mode"`
+			RenderResolution       string `json:"render_resolution"`
+			BreakingChangeStrategy string `json:"breaking_change_strategy"`
+			DecisionRef            string `json:"decision_ref"`
+		} `json:"version_policy"`
+		Defaults struct {
+			TemplateID      string `json:"template_id"`
+			TemplateVersion string `json:"template_version"`
+			PaletteID       string `json:"palette_id"`
+			ThemeRadius     string `json:"theme_radius"`
+			ThemeScale      string `json:"theme_scale"`
+		} `json:"defaults"`
+		Templates []struct {
+			ID         string `json:"id"`
+			Version    string `json:"version"`
+			DaisyTheme string `json:"daisy_theme"`
+		} `json:"templates"`
+		Palettes []struct {
+			ID           string `json:"id"`
+			PrimaryColor string `json:"primary_color"`
+		} `json:"palettes"`
+		Radii  []string `json:"radii"`
+		Scales []string `json:"scales"`
+	}
+	if err := json.Unmarshal(manifestBytes, &manifest); err != nil {
+		t.Fatalf("unmarshal theme-manifest.json: %v", err)
+	}
+
+	if manifest.VersionPolicy.Mode != "audit_marker" || manifest.VersionPolicy.RenderResolution != "active_by_template_id" {
+		t.Fatalf("unexpected version_policy in manifest: %+v", manifest.VersionPolicy)
+	}
+
+	// 1. Exact parity between Go activeTemplateVersions and manifest.templates
+	goTemplates := settings.ActiveTemplateVersions()
+	if len(goTemplates) != len(manifest.Templates) {
+		t.Fatalf("template count mismatch: go=%d manifest=%d", len(goTemplates), len(manifest.Templates))
+	}
+	for _, tpl := range manifest.Templates {
+		ver, ok := goTemplates[tpl.ID]
+		if !ok {
+			t.Fatalf("manifest template %q missing from Go ActiveTemplateVersions", tpl.ID)
+		}
+		if ver != tpl.Version {
+			t.Fatalf("template %q version mismatch: go=%q manifest=%q", tpl.ID, ver, tpl.Version)
+		}
+	}
+
+	// 2. Exact parity between Go activePaletteIDs and manifest.palettes
+	goPalettes := settings.ActivePaletteIDs()
+	if len(goPalettes) != len(manifest.Palettes) {
+		t.Fatalf("palette count mismatch: go=%d manifest=%d", len(goPalettes), len(manifest.Palettes))
+	}
+	for _, pal := range manifest.Palettes {
+		if !goPalettes[pal.ID] {
+			t.Fatalf("manifest palette %q missing from Go ActivePaletteIDs", pal.ID)
+		}
+	}
+
+	// 3. Default appearance matches manifest.defaults and UpdateAppearance records active catalog version
+	q := newMockSettingsQuerier()
+	svc := settings.NewService(q)
+	tenantID := uuid.New()
+
+	defApp, err := svc.GetAppearance(context.Background(), tenantID)
+	if err != nil {
+		t.Fatalf("GetAppearance default failed: %v", err)
+	}
+	if defApp.TemplateID != manifest.Defaults.TemplateID ||
+		defApp.TemplateVersion != manifest.Defaults.TemplateVersion ||
+		defApp.PaletteID != manifest.Defaults.PaletteID ||
+		defApp.ThemeRadius != manifest.Defaults.ThemeRadius ||
+		defApp.ThemeScale != manifest.Defaults.ThemeScale {
+		t.Fatalf("Go default appearance %+v mismatches manifest.defaults %+v", defApp, manifest.Defaults)
+	}
+
+	// Valid templates persist their active catalog version; unknown templates are rejected
+	for _, tpl := range manifest.Templates {
+		saved, err := svc.UpdateAppearance(context.Background(), tenantID, settings.UpdateAppearanceParams{
+			TemplateID: tpl.ID,
+			PaletteID:  manifest.Defaults.PaletteID,
+		})
+		if err != nil {
+			t.Fatalf("UpdateAppearance for %q failed: %v", tpl.ID, err)
+		}
+		if saved.TemplateVersion != tpl.Version {
+			t.Fatalf("expected persisted version %q for %q, got %q", tpl.Version, tpl.ID, saved.TemplateVersion)
+		}
+	}
+	if _, err := svc.UpdateAppearance(context.Background(), tenantID, settings.UpdateAppearanceParams{
+		TemplateID: "unknown-v2",
+		PaletteID:  manifest.Defaults.PaletteID,
+	}); !errors.Is(err, settings.ErrInvalidTemplateID) {
+		t.Fatalf("expected ErrInvalidTemplateID for unknown template, got %v", err)
+	}
+
+	// 4. Legacy persisted template_version (e.g. "0.9.0") is readable for audit while supported radii/scales match manifest
+	q.settings[tenantID.String()] = settingsdb.SiteSetting{
+		TenantID:        toPgUUID(tenantID),
+		Title:           "کلینیک قدیمی",
+		TemplateID:      "editorial",
+		TemplateVersion: "0.9.0",
+		PaletteID:       "stitch-editorial",
+		ThemeRadius:     "md",
+		ThemeScale:      "md",
+	}
+	legacyApp, err := svc.GetAppearance(context.Background(), tenantID)
+	if err != nil {
+		t.Fatalf("GetAppearance for legacy version failed: %v", err)
+	}
+	if legacyApp.TemplateID != "editorial" || legacyApp.TemplateVersion != "0.9.0" {
+		t.Fatalf("expected legacy audit version preserved on read, got %+v", legacyApp)
+	}
+	for _, r := range manifest.Radii {
+		if _, err := svc.UpdateAppearance(context.Background(), tenantID, settings.UpdateAppearanceParams{
+			TemplateID:  "editorial",
+			PaletteID:   "stitch-editorial",
+			ThemeRadius: r,
+		}); err != nil {
+			t.Fatalf("expected manifest radius %q to succeed, got %v", r, err)
+		}
+	}
+	for _, s := range manifest.Scales {
+		if _, err := svc.UpdateAppearance(context.Background(), tenantID, settings.UpdateAppearanceParams{
+			TemplateID: "editorial",
+			PaletteID:  "stitch-editorial",
+			ThemeScale: s,
+		}); err != nil {
+			t.Fatalf("expected manifest scale %q to succeed, got %v", s, err)
+		}
+	}
+}
+
+func TestHomeProfileExtendedValidationAndRoundTrip(t *testing.T) {
+	q := newMockSettingsQuerier()
+	svc := settings.NewService(q)
+	tenantID := uuid.New()
+
+	saved, err := svc.UpdateProfile(context.Background(), tenantID, settings.UpdateProfileParams{
+		Title:        "کلینیک خانواده نمونه",
+		PrimaryColor: "#005C70",
+		HomeProfile: &settings.HomeProfile{
+			HeroBadge:      "کلینیک تخصصی خانواده",
+			HeroHighlights: []string{"محرمانگی کامل", "حضوری و آنلاین"},
+			AboutHeading:   "درباره کلینیک نمونه",
+			SpecialtyCards: []settings.HomeSpecialtyCard{
+				{
+					Title:       "زوج‌درمانی",
+					Description: "بهبود روابط عاطفی",
+					Icon:        "couple",
+					Badge:       "محبوب",
+					Tags:        []string{"EFT", "تعارض"},
+					Topic:       "family",
+					Featured:    true,
+				},
+			},
+			Stats: []settings.HomeStatItem{
+				{Value: "+۱۲٬۰۰۰", Label: "جلسه موفق"},
+				{Value: "۹۶٪", Label: "رضایت"},
+			},
+			CtaHeading:       "آماده برداشتن اولین قدم هستید؟",
+			CtaDescription:   "رزرو سریع نوبت",
+			MobilePhone:      "09905758590",
+			Whatsapp:         "https://wa.me/989905758590",
+			AboutHeroBadge:   "در مسیر آرامش، کنار شما هستیم",
+			WorkingDaysBadge: "بدون تعطیلی",
+			AddressHint:      "به‌آسانی ما را پیدا کنید",
+			VideoDuration:    "۰۱:۴۶",
+			VideoCaption:     "آشنایی با محیط کلینیک",
+			WazeURL:          "https://waze.com/ul",
+			GoogleMapsURL:    "https://maps.app.goo.gl/clinic123",
+			NeshanURL:        "https://neshan.org/maps/@35.7,51.4,15z",
+		},
+	})
+	if err != nil {
+		t.Fatalf("UpdateProfile with extended HomeProfile failed: %v", err)
+	}
+	if saved.HomeProfile == nil || saved.HomeProfile.HeroBadge != "کلینیک تخصصی خانواده" ||
+		len(saved.HomeProfile.SpecialtyCards) != 1 || len(saved.HomeProfile.Stats) != 2 ||
+		saved.HomeProfile.CtaHeading != "آماده برداشتن اولین قدم هستید؟" ||
+		saved.HomeProfile.MobilePhone != "09905758590" ||
+		saved.HomeProfile.NeshanURL != "https://neshan.org/maps/@35.7,51.4,15z" {
+		t.Fatalf("extended HomeProfile mismatch: %+v", saved.HomeProfile)
+	}
+
+	// Reject unsafe map URLs and invalid WhatsApp contacts
+	for _, bad := range []*settings.HomeProfile{
+		{WazeURL: "javascript:alert(1)"},
+		{GoogleMapsURL: "https://evil.example.com/phish"},
+		{NeshanURL: "http://neshan.org/maps"},
+		{Whatsapp: "https://evil.example.com/wa"},
+		{MobilePhone: "abc"},
+	} {
+		if _, err := svc.UpdateProfile(context.Background(), tenantID, settings.UpdateProfileParams{
+			Title:        "کلینیک خانواده نمونه",
+			PrimaryColor: "#005C70",
+			HomeProfile:  bad,
+		}); !errors.Is(err, settings.ErrInvalidHomeProfile) {
+			t.Fatalf("expected ErrInvalidHomeProfile for %+v, got %v", bad, err)
+		}
+	}
+
+	// Reject unknown icon
+	if _, err := svc.UpdateProfile(context.Background(), tenantID, settings.UpdateProfileParams{
+		Title:        "کلینیک خانواده نمونه",
+		PrimaryColor: "#005C70",
+		HomeProfile: &settings.HomeProfile{
+			SpecialtyCards: []settings.HomeSpecialtyCard{{Title: "x", Icon: "invalid-icon"}},
+		},
+	}); !errors.Is(err, settings.ErrInvalidHomeProfile) {
+		t.Fatalf("expected ErrInvalidHomeProfile for invalid icon, got %v", err)
+	}
+
+	// Reject > 3 stats
+	if _, err := svc.UpdateProfile(context.Background(), tenantID, settings.UpdateProfileParams{
+		Title:        "کلینیک خانواده نمونه",
+		PrimaryColor: "#005C70",
+		HomeProfile: &settings.HomeProfile{
+			Stats: []settings.HomeStatItem{
+				{Value: "1", Label: "a"},
+				{Value: "2", Label: "b"},
+				{Value: "3", Label: "c"},
+				{Value: "4", Label: "d"},
+			},
+		},
+	}); !errors.Is(err, settings.ErrInvalidHomeProfile) {
+		t.Fatalf("expected ErrInvalidHomeProfile for >3 stats, got %v", err)
+	}
+
+	// Reject uuid.Nil about_media_id
+	nilID := uuid.Nil
+	if _, err := svc.UpdateProfile(context.Background(), tenantID, settings.UpdateProfileParams{
+		Title:        "کلینیک خانواده نمونه",
+		PrimaryColor: "#005C70",
+		HomeProfile:  &settings.HomeProfile{AboutMediaID: &nilID},
+	}); !errors.Is(err, settings.ErrInvalidAboutMedia) {
+		t.Fatalf("expected ErrInvalidAboutMedia for uuid.Nil, got %v", err)
 	}
 }

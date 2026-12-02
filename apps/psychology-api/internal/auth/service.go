@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"psychology/api/internal/auth/authdb"
+	"psychology/api/internal/platform/db"
 	"psychology/api/internal/platform/tenantctx"
 
 	"github.com/google/uuid"
@@ -29,6 +30,8 @@ type PanelUser struct {
 	Email    string    `json:"email"`
 	FullName string    `json:"full_name"`
 	Status   string    `json:"status"`
+
+	sessionID uuid.UUID
 }
 
 type Membership struct {
@@ -59,20 +62,16 @@ type AuthQuerier interface {
 	CreateMembership(ctx context.Context, arg authdb.CreateMembershipParams) (authdb.Membership, error)
 }
 
-type TenantStore interface {
-	WithTenantTx(ctx context.Context, fn func(tx pgx.Tx, tenantID uuid.UUID) error) error
-}
-
 type Service struct {
 	queries AuthQuerier
-	store   TenantStore
+	store   *db.Store
 }
 
 func NewService(q AuthQuerier) *Service {
 	return &Service{queries: q}
 }
 
-func NewServiceWithStore(q AuthQuerier, store TenantStore) *Service {
+func NewServiceWithStore(q AuthQuerier, store *db.Store) *Service {
 	return &Service{queries: q, store: store}
 }
 
@@ -184,12 +183,14 @@ func (s *Service) ValidateSession(ctx context.Context, token string) (*PanelUser
 		Email:    identity.Email,
 		FullName: identity.FullName,
 		Status:   identity.Status,
+
+		sessionID: fromPgUUID(session.ID),
 	}, nil
 }
 
 // ListMemberships returns all tenant memberships for a panel user.
 func (s *Service) ListMemberships(ctx context.Context, userID uuid.UUID) ([]Membership, error) {
-	rows, err := s.queries.ListMembershipsByUserID(ctx, toPgUUID(userID))
+	rows, err := s.listMembershipRows(ctx, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -206,6 +207,30 @@ func (s *Service) ListMemberships(ctx context.Context, userID uuid.UUID) ([]Memb
 		})
 	}
 	return memberships, nil
+}
+
+func (s *Service) listMembershipRows(ctx context.Context, userID uuid.UUID) ([]authdb.ListMembershipsByUserIDRow, error) {
+	if s.store == nil {
+		return s.queries.ListMembershipsByUserID(ctx, toPgUUID(userID))
+	}
+	user, ok := UserFromContext(ctx)
+	if !ok || user.ID != userID || user.sessionID == uuid.Nil {
+		return nil, ErrSessionExpired
+	}
+
+	// Discovery precedes active-clinic selection. RLS resolves the subject
+	// from the verified session in this transaction.
+	var rows []authdb.ListMembershipsByUserIDRow
+	err := pgx.BeginTxFunc(ctx, s.store.Pool(), pgx.TxOptions{AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
+		q := authdb.New(tx)
+		if err := q.SetPanelMembershipDiscoverySession(ctx, user.sessionID.String()); err != nil {
+			return err
+		}
+		var err error
+		rows, err = q.ListMembershipsByUserID(ctx, toPgUUID(userID))
+		return err
+	})
+	return rows, err
 }
 
 // GetMembership verifies that the user is a member of the tenant and returns their role.

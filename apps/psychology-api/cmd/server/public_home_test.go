@@ -46,8 +46,6 @@ func checkPublicHome(t *testing.T, store *db.Store, serve func(http.ResponseWrit
 		}
 		return workshop, portrait
 	}
-	workshopA, portraitA := seed(tenantA, ownerA, "published-a")
-	_, portraitB := seed(tenantB, ownerB, "published-b")
 	request := func(method, host, route, body string) *httptest.ResponseRecorder {
 		t.Helper()
 		req := httptest.NewRequest(method, route, strings.NewReader(body))
@@ -61,6 +59,14 @@ func checkPublicHome(t *testing.T, store *db.Store, serve func(http.ResponseWrit
 		serve(rec, req)
 		return rec
 	}
+	for _, route := range []string{"/v1/public/blog", "/v1/public/courses"} {
+		rec := request(http.MethodGet, hostA, route, "")
+		if rec.Code != http.StatusOK || strings.TrimSpace(rec.Body.String()) != "[]" {
+			t.Fatalf("empty %s: %d %s", route, rec.Code, rec.Body)
+		}
+	}
+	workshopA, portraitA := seed(tenantA, ownerA, "published-a")
+	_, portraitB := seed(tenantB, ownerB, "published-b")
 	t.Run("published home lists and destinations", func(t *testing.T) {
 		for _, path := range []string{"/v1/public/courses", "/v1/public/workshops", "/v1/public/blog"} {
 			for _, clinic := range []struct{ host, slug, other string }{
@@ -87,6 +93,73 @@ func checkPublicHome(t *testing.T, store *db.Store, serve func(http.ResponseWrit
 			t.Errorf("archived course exposed: %d %s", res.Code, res.Body.String())
 		}
 
+	})
+	t.Run("mounted catalog and media wire responses", func(t *testing.T) {
+		var posts []map[string]json.RawMessage
+		blog := request(http.MethodGet, hostA, "/v1/public/blog", "")
+		if err := json.Unmarshal(blog.Body.Bytes(), &posts); err != nil || blog.Code != http.StatusOK ||
+			len(posts) != 1 || string(posts[0]["slug"]) != `"published-a"` || string(posts[0]["is_featured"]) != "false" {
+			t.Fatalf("public blog list: %d %s (%v)", blog.Code, blog.Body, err)
+		}
+		var list []map[string]json.RawMessage
+		courses := request(http.MethodGet, hostA, "/v1/public/courses", "")
+		coverJSON := `"` + portraitA.String() + `"`
+		if err := json.Unmarshal(courses.Body.Bytes(), &list); err != nil || courses.Code != http.StatusOK ||
+			len(list) != 1 || string(list[0]["cover_media_id"]) != coverJSON || string(list[0]["lessons_count"]) != "0" ||
+			list[0]["total_lessons_count"] != nil || list[0]["cover_url"] != nil {
+			t.Fatalf("public course list: %d %s (%v)", courses.Code, courses.Body, err)
+		}
+		var detail map[string]json.RawMessage
+		course := request(http.MethodGet, hostA, "/v1/public/courses/published-a", "")
+		if err := json.Unmarshal(course.Body.Bytes(), &detail); err != nil || course.Code != http.StatusOK ||
+			string(detail["cover_media_id"]) != coverJSON || string(detail["lessons"]) != "[]" ||
+			detail["lessons_count"] != nil || detail["cover_url"] != nil {
+			t.Fatalf("public course detail: %d %s (%v)", course.Code, course.Body, err)
+		}
+		mediaRoute := "/v1/public/media/" + portraitA.String()
+		for _, path := range []string{mediaRoute + "/stream-url", mediaRoute + "/stream"} {
+			rec := request(http.MethodGet, hostA, path, "")
+			var stream struct {
+				URL      string `json:"stream_url"`
+				TTL      int    `json:"expires_in_seconds"`
+				MimeType string `json:"mime_type"`
+				Size     int    `json:"size_bytes"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &stream); err != nil || rec.Code != http.StatusOK ||
+				!strings.HasPrefix(stream.URL, "https://") || stream.TTL != 300 || stream.MimeType != "image/png" || stream.Size != 128 ||
+				!strings.Contains(rec.Header().Get("Cache-Control"), "no-store") {
+				t.Errorf("public stream response for %s: %d (%v)", path, rec.Code, err)
+			}
+		}
+		rec := request(http.MethodGet, hostA, mediaRoute+"/image", "")
+		if rec.Code != http.StatusFound || rec.Header().Get("Location") == "" ||
+			!strings.Contains(rec.Header().Get("Cache-Control"), "no-store") {
+			t.Errorf("public cover image: %d %v", rec.Code, rec.Header())
+		}
+		rec = request(http.MethodGet, hostB, mediaRoute+"/image", "")
+		if rec.Code != http.StatusNotFound || !strings.HasPrefix(rec.Header().Get("Content-Type"), "text/plain") {
+			t.Errorf("foreign image response: %d %v", rec.Code, rec.Header())
+		}
+		for _, tc := range []struct {
+			host, path string
+			status     int
+			code       string
+		}{
+			{"unknown.test", "/v1/public/blog", http.StatusNotFound, "DOMAIN_NOT_FOUND"},
+			{hostB, "/v1/public/blog/published-a", http.StatusNotFound, "NOT_FOUND"},
+			{"unknown.test", "/v1/public/courses", http.StatusNotFound, "TENANT_NOT_FOUND"},
+			{hostA, "/v1/public/courses/archived-course", http.StatusNotFound, "COURSE_NOT_FOUND"},
+			{hostA, "/v1/public/media/not-a-uuid/stream-url", http.StatusBadRequest, "INVALID_ID"},
+			{hostB, mediaRoute + "/stream-url", http.StatusNotFound, "MEDIA_NOT_FOUND"},
+		} {
+			rec := request(http.MethodGet, tc.host, tc.path, "")
+			var failure map[string]string
+			if err := json.Unmarshal(rec.Body.Bytes(), &failure); err != nil || rec.Code != tc.status ||
+				!strings.HasPrefix(rec.Header().Get("Content-Type"), "application/json") ||
+				failure["code"] != tc.code || failure["message"] == "" {
+				t.Errorf("%s on %s: %d %s (%v)", tc.path, tc.host, rec.Code, rec.Body, err)
+			}
+		}
 	})
 	t.Run("education topics use the same published host-scoped records", func(t *testing.T) {
 		var courseA uuid.UUID
@@ -151,7 +224,7 @@ func checkPublicHome(t *testing.T, store *db.Store, serve func(http.ResponseWrit
 			t.Errorf("expected filled workshop: %d %s", full.Code, full.Body.String())
 		}
 	})
-	t.Run("private course cover is not advertised", func(t *testing.T) {
+	t.Run("invalid course cover references are omitted", func(t *testing.T) {
 		var invalid uuid.UUID
 		err := store.WithTenantTx(tenantctx.With(ctx, tenantA), func(tx pgx.Tx, id uuid.UUID) error {
 			if err := tx.QueryRow(ctx, `INSERT INTO media_assets
@@ -161,7 +234,8 @@ func checkPublicHome(t *testing.T, store *db.Store, serve func(http.ResponseWrit
 				return err
 			}
 			_, err := tx.Exec(ctx, `INSERT INTO courses (tenant_id,title,slug,instructor_name,price_rials,status,cover_media_id)
-				VALUES ($1,'cover-rejected','cover-rejected','مدرس',0,'published',$2)`, id, invalid)
+				VALUES ($1,'cover-rejected','cover-rejected','مدرس',0,'published',$2),
+				       ($1,'foreign-cover','foreign-cover','مدرس',0,'published',$3)`, id, invalid, portraitB)
 			return err
 		})
 		if err != nil {
@@ -172,6 +246,14 @@ func checkPublicHome(t *testing.T, store *db.Store, serve func(http.ResponseWrit
 			if res.Code != http.StatusOK || !strings.Contains(res.Body.String(), "cover-rejected") ||
 				strings.Contains(res.Body.String(), invalid.String()) {
 				t.Errorf("invalid course cover on %s: %d %s", route, res.Code, res.Body.String())
+			}
+		}
+		for _, slug := range []string{"cover-rejected", "foreign-cover"} {
+			res := request(http.MethodGet, hostA, "/v1/public/courses/"+slug, "")
+			var item map[string]json.RawMessage
+			if err := json.Unmarshal(res.Body.Bytes(), &item); err != nil || res.Code != http.StatusOK ||
+				item["cover_media_id"] != nil || item["cover_url"] != nil {
+				t.Errorf("invalid cover was not omitted for %s: %d %s (%v)", slug, res.Code, res.Body, err)
 			}
 		}
 	})
@@ -213,6 +295,6 @@ func checkPublicHome(t *testing.T, store *db.Store, serve func(http.ResponseWrit
 			t.Errorf("foreign public image: %d %s", res.Code, res.Body.String())
 		}
 	})
-	checkBlogCatalog(t, store, tenantA, ownerA, hostA, hostB, token, portraitB, serve)
+	checkBlogCatalog(t, store, tenantA, tenantB, ownerA, hostA, hostB, token, portraitB, serve)
 
 }

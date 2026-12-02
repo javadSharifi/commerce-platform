@@ -31,6 +31,20 @@ func toPgUUID(u uuid.UUID) pgtype.UUID {
 	}
 }
 
+func TestCleanHost(t *testing.T) {
+	for _, input := range []string{"CLINIC-A.IR.:443", "clinic-a.ir.", "clinic-a.ir"} {
+		host, err := domain.CleanHost(input)
+		if err != nil || host != "clinic-a.ir" {
+			t.Errorf("CleanHost(%q) = %q, %v", input, host, err)
+		}
+	}
+	for _, input := range []string{".clinic-a.ir", "clinic-a.ir..", "clinic-a.ir:", "clinic-a.ir:abc", "clinic-a.ir:65536", "clinic-a.ir,clinic-b.ir", "clinic-a.ir/path", "user@clinic-a.ir"} {
+		if _, err := domain.CleanHost(input); err != domain.ErrInvalidHost {
+			t.Errorf("CleanHost(%q) = %v, want invalid host", input, err)
+		}
+	}
+}
+
 func TestDomainResolver(t *testing.T) {
 	tenantAID := uuid.New()
 	tenantBID := uuid.New()

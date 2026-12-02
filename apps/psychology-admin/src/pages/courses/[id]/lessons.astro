@@ -1,99 +1,60 @@
 ---
 import AdminLayout from '../../../layouts/AdminLayout.astro';
-import type { AdminCourseItem, AdminLessonItem } from '@psychology/api-client';
+import type { AdminCourseItem, AdminLessonItem, MediaAssetResponse } from '@psychology/api-client';
+import {
+  createVerifiedAdminClient,
+  mapAdminUpstreamError,
+  PRIVATE_PAGE_NO_STORE,
+} from '../../../lib/admin-context.js';
+
+Astro.response.headers.set('Cache-Control', PRIVATE_PAGE_NO_STORE);
 
 const { id } = Astro.params;
-const apiBase = import.meta.env.INTERNAL_API_URL || import.meta.env.PUBLIC_API_URL || 'http://localhost:8080';
-const tenantId = Astro.cookies.get('tenant_id')?.value || '4f3b7b51-7890-4e12-b345-67890abcdef1';
-const sessionToken = Astro.cookies.get('session_token')?.value || '';
-const host = Astro.request.headers.get('host') || 'localhost:3001';
+const client = createVerifiedAdminClient(Astro.request, Astro.locals);
 
-// Fallback demo course & lessons
-let course: AdminCourseItem = {
-  id: id || 'c1111111-1111-1111-1111-111111111111',
-  title: 'مدیریت جامع اضطراب و نشخوار فکری',
-  slug: 'anxiety-management',
-  description: 'مهارت‌های شناختی-رفتاری برای مهار استرس روزمره',
-  instructor_name: 'دکتر مریم علوی',
-  price_rials: 15000000,
-  status: 'published',
-  lessons_count: 3,
-  published_at: '2026-11-10T10:00:00Z',
-  created_at: '2026-11-10T10:00:00Z',
-  updated_at: '2026-11-10T10:00:00Z',
-};
+let course: AdminCourseItem | null = null;
+let lessons: AdminLessonItem[] = [];
+let privateMediaOptions: MediaAssetResponse[] = [];
+let courseError: { status: number; message: string } | null = null;
+let lessonsError: string | null = null;
 
-let lessons: AdminLessonItem[] = [
-  {
-    id: 'l1111111-1111-1111-1111-111111111111',
-    course_id: id || 'c111',
-    title: 'درس اول: فیزیولوژی اضطراب و سیستم عصبی',
-    description: 'بررسی ریشه‌های تکاملی و جسمانی برانگیختگی هیجانی',
-    display_order: 1,
-    media_asset_id: 'm1111111-1111-1111-1111-111111111111',
-    duration_seconds: 1200,
-    is_free_preview: true,
-    created_at: '2026-11-10T10:00:00Z',
-    updated_at: '2026-11-10T10:00:00Z',
-  },
-  {
-    id: 'l2222222-2222-2222-2222-222222222222',
-    course_id: id || 'c111',
-    title: 'درس دوم: تکنیک‌های فوری آرام‌سازی و تنفس دیافراگمی',
-    description: 'تمرین‌های تنفسی ۴-۷-۸ و تنظیم تپش قلب در مواقع تنش',
-    display_order: 2,
-    media_asset_id: 'm2222222-2222-2222-2222-222222222222',
-    duration_seconds: 1800,
-    is_free_preview: false,
-    created_at: '2026-11-11T12:00:00Z',
-    updated_at: '2026-11-11T12:00:00Z',
-  },
-  {
-    id: 'l3333333-3333-3333-3333-333333333333',
-    course_id: id || 'c111',
-    title: 'درس سوم: بازسازی شناختی و چالش با خطاهای فکری',
-    description: 'شناسایی فاجعه‌سازی و ذهن‌خوانی در افکار خودآیند منفی',
-    display_order: 3,
-    media_asset_id: 'm3333333-3333-3333-3333-333333333333',
-    duration_seconds: 2400,
-    is_free_preview: false,
-    created_at: '2026-11-12T15:00:00Z',
-    updated_at: '2026-11-12T15:00:00Z',
-  },
-];
+if (!client) {
+  courseError = { status: 401, message: 'نشست کاربری یا مطب فعال معتبر یافت نشد.' };
+} else if (!id) {
+  courseError = { status: 400, message: 'شناسهٔ دوره نامعتبر است.' };
+} else {
+  const [cRes, lRes, mRes] = await Promise.allSettled([
+    client.getAdminCourse(id),
+    client.listAdminCourseLessons(id),
+    client.listAdminMedia(),
+  ]);
 
-try {
-  // Fetch course detail
-  const cRes = await fetch(`${apiBase}/v1/admin/courses/${id}`, {
-    headers: {
-      Host: host,
-      ...(sessionToken ? { Cookie: `session_token=${sessionToken}` } : {}),
-      'X-Tenant-ID': tenantId,
-      'Authorization': `Bearer ${sessionToken}`,
-    },
-    signal: AbortSignal.timeout(1000),
-  });
-  if (cRes.ok) {
-    const data = await cRes.json();
-    if (data && data.id) course = data;
+  if (cRes.status === 'fulfilled' && cRes.value && cRes.value.id) {
+    course = cRes.value;
+  } else {
+    const reason = cRes.status === 'rejected' ? cRes.reason : new Error('Invalid course response');
+    const mapped = mapAdminUpstreamError(reason);
+    courseError = { status: mapped.status, message: mapped.message };
   }
 
-  // Fetch lessons list
-  const lRes = await fetch(`${apiBase}/v1/admin/courses/${id}/lessons`, {
-    headers: {
-      Host: host,
-      ...(sessionToken ? { Cookie: `session_token=${sessionToken}` } : {}),
-      'X-Tenant-ID': tenantId,
-      'Authorization': `Bearer ${sessionToken}`,
-    },
-    signal: AbortSignal.timeout(1000),
-  });
-  if (lRes.ok) {
-    const lData = await lRes.json();
-    if (Array.isArray(lData)) lessons = lData;
+  if (lRes.status === 'fulfilled' && Array.isArray(lRes.value)) {
+    lessons = lRes.value;
+  } else if (lRes.status === 'rejected') {
+    lessonsError = mapAdminUpstreamError(lRes.reason).message;
+  } else {
+    lessonsError = 'پاسخ فهرست جلسات دوره نامعتبر است.';
   }
-} catch {
-  // Use fallback preview
+
+  if (mRes.status === 'fulfilled' && mRes.value && Array.isArray(mRes.value.items)) {
+    privateMediaOptions = mRes.value.items.filter(
+      (item) => item.access_class === 'course_private' && item.validation_status === 'verified'
+    );
+  }
+}
+
+if (courseError || !course) {
+  Astro.response.status = courseError?.status || 502;
+  Astro.response.headers.set('Cache-Control', PRIVATE_PAGE_NO_STORE);
 }
 
 function formatDuration(seconds: number) {
@@ -103,237 +64,339 @@ function formatDuration(seconds: number) {
 }
 ---
 
-<AdminLayout title={`مدیریت جلسات دوره: ${course.title}`} currentNav="courses">
+<AdminLayout title={course ? `مدیریت جلسات دوره: ${course.title}` : 'مدیریت جلسات دوره'} currentNav="courses">
   <div class="flex flex-col gap-6">
-    <!-- Header -->
     <div class="flex justify-between items-center flex-wrap gap-4">
-      <div>
-        <h2 class="text-xl font-bold text-base-content">جلسات دوره: {course.title}</h2>
-        <p class="text-xs text-base-content/70 mt-1">
-          مدرس: {course.instructor_name} · وضعیت: {course.status === 'published' ? 'منتشرشده' : course.status === 'archived' ? 'بایگانی‌شده' : 'پیش‌نویس'}
-        </p>
-      </div>
-      <div class="flex gap-2 items-center">
+      <a href="/courses" class="btn btn-ghost btn-xs text-base-content/60">
+        ← لیست دوره‌ها
+      </a>
+      {course && (
         <a href={`/courses/${course.id}/edit`} class="btn btn-ghost btn-sm text-base-content/80 font-medium">
-          ✏️ ویرایش مشخصات دوره
+          ویرایش مشخصات دوره
         </a>
-        <a href="/courses" class="btn btn-ghost btn-xs text-base-content/60">
-          ← لیست دوره‌ها
-        </a>
-      </div>
+      )}
     </div>
 
-    <!-- Security & Storage Separation Alert -->
-    <div class="alert alert-success bg-success/10 border-success/30 text-success text-xs leading-relaxed p-4 rounded-box">
-      <span>🔒</span>
-      <div>
-        <strong class="font-bold">جداسازی رسانه‌های دوره و سهمیه ذخیره‌سازی:</strong>
-        طبق الزامات سخت امنیتی، فایل‌های ویدیویی و صوتی دروس در کلاس دسترسی خصوصی <code>course_private</code> نگه‌داری می‌شوند (سقف ۵۱۲ مگابایت ویدیو و ۱۲۸ مگابایت صوت). رسانه‌های عمومی بلاگ یا فایل‌های تأییدنشده مجاز به اتصال به دروس نیستند و فقط با احراز دسترسی خرید قابل استریم خواهند بود.
+    {courseError || !course ? (
+      <div id="course-unavailable" role="alert" class="alert alert-error shadow-xs text-sm">
+        <span>{courseError?.message || 'بارگذاری اطلاعات دوره از سرویس اصلی ناموفق بود.'}</span>
       </div>
-    </div>
-
-    <div class="grid grid-cols-1 lg:grid-cols-3 gap-6 items-start">
-      <!-- Lessons Table -->
-      <div class="lg:col-span-2 card bg-base-100 border border-base-200 rounded-box shadow-xs overflow-x-auto">
-        <div class="p-4 border-b border-base-200 flex justify-between items-center">
-          <h3 class="text-sm font-bold text-base-content">فهرست جلسات دوره ({lessons.length} جلسه)</h3>
-          <span class="text-xs text-base-content/60">مرتب‌شده بر اساس ترتیب نمایش</span>
+    ) : (
+      <>
+        <div>
+          <h2 class="text-xl font-bold text-base-content">جلسات دوره: {course.title}</h2>
+          <p class="text-xs text-base-content/70 mt-1">
+            مدرس: {course.instructor_name} · وضعیت: {course.status === 'published' ? 'منتشرشده' : course.status === 'archived' ? 'بایگانی‌شده' : 'پیش‌نویس'}
+          </p>
         </div>
 
-        <table class="table table-zebra w-full text-start text-xs">
-          <thead>
-            <tr class="bg-base-200/50 text-base-content/70">
-              <th class="w-14 text-center">ترتیب</th>
-              <th>عنوان و شرح جلسه</th>
-              <th>نوع دسترسی</th>
-              <th>مدت زمان</th>
-              <th class="text-end">عملیات</th>
-            </tr>
-          </thead>
-          <tbody>
-            {lessons.length === 0 ? (
-              <tr>
-                <td colspan="5" class="py-8 text-center text-base-content/60">
-                  هنوز هیچ جلسه‌ای برای این دوره ثبت نشده است. از فرم روبرو اولین جلسه را اضافه کنید.
-                </td>
-              </tr>
+        <!-- Security & Storage Separation Alert -->
+        <div class="alert alert-success bg-success/10 border-success/30 text-success text-xs leading-relaxed p-4 rounded-box">
+          <div>
+            <strong class="font-bold">جداسازی رسانه‌های دوره و سهمیه ذخیره‌سازی:</strong>
+            فایل‌های ویدیویی و صوتی دروس فقط در کلاس دسترسی خصوصی <code>course_private</code> مجاز به پیوند هستند (سقف ۵۱۲ مگابایت ویدیو و ۱۲۸ مگابایت صوت). رسانه‌های عمومی بلاگ یا فایل‌های تأییدنشده توسط سرور رد می‌شوند.
+          </div>
+        </div>
+
+        <div id="lesson-action-msg" role="alert" class="hidden alert text-xs font-medium"></div>
+
+        <div class="grid grid-cols-1 lg:grid-cols-3 gap-6 items-start">
+          <!-- Lessons Table -->
+          <div class="lg:col-span-2 card bg-base-100 border border-base-200 rounded-box shadow-xs overflow-x-auto">
+            <div class="p-4 border-b border-base-200 flex justify-between items-center">
+              <h3 class="text-sm font-bold text-base-content">
+                فهرست جلسات دوره ({lessonsError ? '—' : `${lessons.length} جلسه`})
+              </h3>
+              <span class="text-xs text-base-content/60">مرتب‌شده بر اساس ترتیب نمایش</span>
+            </div>
+
+            {lessonsError ? (
+              <div id="lessons-unavailable" role="alert" class="m-4 alert alert-warning text-xs font-medium">
+                <span>{lessonsError}</span>
+              </div>
             ) : (
-              lessons.map((lesson) => (
-                <tr class="hover">
-                  <td class="font-bold text-primary text-center">
-                    {lesson.display_order}
-                  </td>
-                  <td>
-                    <div class="font-bold text-base-content text-sm">{lesson.title}</div>
-                    {lesson.description && (
-                      <div class="text-xs text-base-content/70 mt-0.5">{lesson.description}</div>
-                    )}
-                    <div class="text-[11px] text-base-content/50 font-mono mt-1">
-                      شناسه رسانه: {lesson.media_asset_id}
-                    </div>
-                  </td>
-                  <td>
-                    {lesson.is_free_preview ? (
-                      <span class="badge badge-success badge-xs font-medium">
-                        پیش‌نمایش رایگان
-                      </span>
-                    ) : (
-                      <span class="badge badge-info badge-xs font-medium">
-                        خریداران دوره
-                      </span>
-                    )}
-                  </td>
-                  <td class="font-mono text-base-content/80">
-                    {formatDuration(lesson.duration_seconds)}
-                  </td>
-                  <td class="text-end">
-                    <button
-                      type="button"
-                      class="btn-delete-lesson btn btn-error btn-outline btn-xs font-medium"
-                      data-id={lesson.id}
-                      data-title={lesson.title}
-                    >
-                      حذف
-                    </button>
-                  </td>
-                </tr>
-              ))
+              <table class="table table-zebra w-full text-start text-xs">
+                <thead>
+                  <tr class="bg-base-200/50 text-base-content/70">
+                    <th class="w-14 text-center">ترتیب</th>
+                    <th>عنوان و شرح جلسه</th>
+                    <th>نوع دسترسی</th>
+                    <th>مدت زمان</th>
+                    <th class="text-end">عملیات</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {lessons.length === 0 ? (
+                    <tr>
+                      <td colspan="5" class="py-8 text-center text-base-content/60">
+                        هنوز هیچ جلسه‌ای برای این دوره ثبت نشده است. از فرم روبرو اولین جلسه را اضافه کنید.
+                      </td>
+                    </tr>
+                  ) : (
+                    lessons.map((lesson) => (
+                      <tr class="hover">
+                        <td class="font-bold text-primary text-center">
+                          {lesson.display_order}
+                        </td>
+                        <td>
+                          <div class="font-bold text-base-content text-sm">{lesson.title}</div>
+                          {lesson.description && (
+                            <div class="text-xs text-base-content/70 mt-0.5">{lesson.description}</div>
+                          )}
+                          <div class="text-[11px] text-base-content/50 font-mono mt-1" dir="ltr">
+                            {lesson.media_asset_id}
+                          </div>
+                        </td>
+                        <td>
+                          {lesson.is_free_preview ? (
+                            <span class="badge badge-success badge-xs font-medium">
+                              پیش‌نمایش رایگان
+                            </span>
+                          ) : (
+                            <span class="badge badge-info badge-xs font-medium">
+                              خریداران دوره
+                            </span>
+                          )}
+                        </td>
+                        <td class="font-mono text-base-content/80">
+                          {formatDuration(lesson.duration_seconds)}
+                        </td>
+                        <td class="text-end">
+                          <button
+                            type="button"
+                            class="btn-delete-lesson btn btn-error btn-outline btn-xs font-medium"
+                            data-id={lesson.id}
+                          >
+                            حذف
+                          </button>
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
             )}
-          </tbody>
-        </table>
-      </div>
-
-      <!-- Add Lesson Form Card -->
-      <div class="card bg-base-100 border border-base-200 rounded-box p-5 shadow-xs flex flex-col gap-4">
-        <h3 class="text-sm font-bold text-base-content border-b border-base-200 pb-3">
-          ➕ افزودن جلسه جدید
-        </h3>
-
-        <form id="add-lesson-form" class="flex flex-col gap-4" data-course-id={course.id}>
-          <div>
-            <label class="block text-xs font-semibold text-base-content/80 mb-1" for="lesson_title">
-              عنوان جلسه <span class="text-error">*</span>
-            </label>
-            <input type="text" id="lesson_title" name="title" required placeholder="مثال: درس اول: مقدمات" class="input input-bordered input-sm w-full" />
           </div>
 
-          <div class="grid grid-cols-2 gap-3">
-            <div>
-              <label class="block text-xs font-semibold text-base-content/80 mb-1" for="display_order">
-                ترتیب <span class="text-error">*</span>
-              </label>
-              <input type="number" id="display_order" name="display_order" required min="1" value={lessons.length + 1} class="input input-bordered input-sm w-full" />
-            </div>
+          <!-- Add Lesson Form Card -->
+          <div class="card bg-base-100 border border-base-200 rounded-box p-5 shadow-xs flex flex-col gap-4">
+            <h3 class="text-sm font-bold text-base-content border-b border-base-200 pb-3">
+              + افزودن جلسه جدید
+            </h3>
 
-            <div>
-              <label class="block text-xs font-semibold text-base-content/80 mb-1" for="duration_minutes">
-                مدت (دقیقه) <span class="text-error">*</span>
-              </label>
-              <input type="number" id="duration_minutes" name="duration_minutes" required min="1" placeholder="مثال: ۲۵" class="input input-bordered input-sm w-full" />
-            </div>
+            <form id="add-lesson-form" class="flex flex-col gap-4" data-course-id={course.id} novalidate>
+              <div id="lesson-form-error" role="alert" class="hidden alert alert-error text-xs font-medium"></div>
+
+              <div>
+                <label class="block text-xs font-semibold text-base-content/80 mb-1" for="lesson_title">
+                  عنوان جلسه <span class="text-error">*</span>
+                </label>
+                <input type="text" id="lesson_title" name="title" required placeholder="مثال: درس اول: مقدمات" class="input input-bordered input-sm w-full" />
+              </div>
+
+              <div class="grid grid-cols-2 gap-3">
+                <div>
+                  <label class="block text-xs font-semibold text-base-content/80 mb-1" for="display_order">
+                    ترتیب <span class="text-error">*</span>
+                  </label>
+                  <input type="number" id="display_order" name="display_order" required min="1" value={lessons.length + 1} class="input input-bordered input-sm w-full" />
+                </div>
+
+                <div>
+                  <label class="block text-xs font-semibold text-base-content/80 mb-1" for="duration_minutes">
+                    مدت (دقیقه) <span class="text-error">*</span>
+                  </label>
+                  <input type="number" id="duration_minutes" name="duration_minutes" required min="1" placeholder="۲۵" class="input input-bordered input-sm w-full" />
+                </div>
+              </div>
+
+              {privateMediaOptions.length > 0 && (
+                <div>
+                  <label class="block text-xs font-semibold text-base-content/80 mb-1" for="media-asset-picker">
+                    انتخاب از رسانه‌های خصوصی تأییدشده
+                  </label>
+                  <select id="media-asset-picker" class="select select-bordered select-sm w-full text-xs">
+                    <option value="">انتخاب سریع رسانه خصوصی...</option>
+                    {privateMediaOptions.map((item) => (
+                      <option value={item.id}>
+                        {item.original_name} ({item.mime_type})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              <div>
+                <label class="block text-xs font-semibold text-base-content/80 mb-1" for="media_asset_id">
+                  شناسه رسانه اختصاصی (course_private) <span class="text-error">*</span>
+                </label>
+                <input type="text" id="media_asset_id" name="media_asset_id" required placeholder="شناسه UUID رسانه" class="input input-bordered input-sm w-full font-mono text-xs" dir="ltr" />
+                <span class="text-[11px] text-base-content/60 mt-1 block">
+                  فایل ویدیویی یا صوتی خصوصی از صفحهٔ <a href="/media" class="text-primary underline">رسانه‌ها</a>.
+                </span>
+              </div>
+
+              <div>
+                <label class="flex items-center gap-2 text-xs text-base-content/80 cursor-pointer">
+                  <input type="checkbox" id="is_free_preview" name="is_free_preview" value="true" class="checkbox checkbox-xs checkbox-primary" />
+                  <span>پیش‌نمایش رایگان (بدون نیاز به خرید دوره)</span>
+                </label>
+              </div>
+
+              <div>
+                <label class="block text-xs font-semibold text-base-content/80 mb-1" for="lesson_desc">توضیحات کوتاه جلسه</label>
+                <textarea id="lesson_desc" name="description" rows="3" placeholder="توضیحات اختیاری..." class="textarea textarea-bordered textarea-sm w-full"></textarea>
+              </div>
+
+              <button type="submit" class="btn btn-primary btn-sm w-full font-medium mt-1" id="add-lesson-btn">
+                ثبت جلسه
+              </button>
+            </form>
           </div>
-
-          <div>
-            <label class="block text-xs font-semibold text-base-content/80 mb-1" for="media_asset_id">
-              شناسه رسانه اختصاصی (course_private) <span class="text-error">*</span>
-            </label>
-            <input type="text" id="media_asset_id" name="media_asset_id" required placeholder="شناسه UUID رسانه" class="input input-bordered input-sm w-full font-mono text-xs" dir="ltr" />
-            <span class="text-[11px] text-base-content/60 mt-1 block">
-              فایل ویدیویی یا صوتی خصوصی از منوی <a href="/media" target="_blank" class="text-primary underline">رسانه‌ها</a>.
-            </span>
-          </div>
-
-          <div>
-            <label class="flex items-center gap-2 text-xs text-base-content/80 cursor-pointer">
-              <input type="checkbox" id="is_free_preview" name="is_free_preview" value="true" class="checkbox checkbox-xs checkbox-primary" />
-              <span>پیش‌نمایش رایگان (بدون نیاز به خرید دوره)</span>
-            </label>
-          </div>
-
-          <div>
-            <label class="block text-xs font-semibold text-base-content/80 mb-1" for="lesson_desc">توضیحات کوتاه جلسه</label>
-            <textarea id="lesson_desc" name="description" rows="3" placeholder="توضیحات اختیاری..." class="textarea textarea-bordered textarea-sm w-full"></textarea>
-          </div>
-
-          <button type="submit" class="btn btn-primary btn-sm w-full font-medium mt-1" id="add-lesson-btn">
-            ثبت جلسه
-          </button>
-        </form>
-      </div>
-    </div>
+        </div>
+      </>
+    )}
   </div>
 
   <script>
-    const form = document.getElementById('add-lesson-form') as HTMLFormElement;
-    const addBtn = document.getElementById('add-lesson-btn') as HTMLButtonElement;
-    const courseId = form?.dataset.courseId;
+    const form = document.getElementById('add-lesson-form') as HTMLFormElement | null;
+    const addBtn = document.getElementById('add-lesson-btn') as HTMLButtonElement | null;
+    const picker = document.getElementById('media-asset-picker') as HTMLSelectElement | null;
+    const mediaInput = document.getElementById('media_asset_id') as HTMLInputElement | null;
+    const formError = document.getElementById('lesson-form-error');
+    const actionMsg = document.getElementById('lesson-action-msg');
+    const courseId = form?.dataset.courseId || '';
 
-    form?.addEventListener('submit', async (e) => {
-      e.preventDefault();
-      addBtn.disabled = true;
-      addBtn.innerText = 'در حال ثبت...';
+    let mutationInFlight = false;
 
-      const formData = new FormData(form);
-      const title = String(formData.get('title') || '').trim();
-      const display_order = Number(formData.get('display_order') || 1);
-      const duration_minutes = Number(formData.get('duration_minutes') || 0);
-      const duration_seconds = duration_minutes * 60;
-      const media_asset_id = String(formData.get('media_asset_id') || '').trim();
-      const is_free_preview = formData.get('is_free_preview') === 'true';
-      const description = String(formData.get('description') || '').trim();
-
-      try {
-        const res = await fetch(`/v1/admin/courses/${courseId}/lessons`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            title,
-            display_order,
-            duration_seconds,
-            media_asset_id,
-            is_free_preview,
-            description,
-          }),
-        });
-
-        if (res.ok) {
-          alert('جلسه جدید با موفقیت اضافه شد.');
-          window.location.reload();
-        } else {
-          const err = await res.json();
-          alert('خطا در ثبت جلسه: ' + (err.message || 'خطا در اعتبارسنجی رسانه'));
-          addBtn.disabled = false;
-          addBtn.innerText = 'ثبت جلسه';
+    if (picker && mediaInput) {
+      picker.addEventListener('change', () => {
+        if (picker.value) {
+          mediaInput.value = picker.value;
         }
-      } catch {
-        alert('خطای ارتباط با سرور.');
-        addBtn.disabled = false;
-        addBtn.innerText = 'ثبت جلسه';
-      }
-    });
+      });
+    }
 
-    document.querySelectorAll('.btn-delete-lesson').forEach((btn) => {
-      btn.addEventListener('click', async (e) => {
-        const target = e.currentTarget as HTMLElement;
-        const lessonId = target.dataset.id;
-        const title = target.dataset.title;
-        if (!confirm(`آیا از حذف جلسه "${title}" اطمینان دارید؟`)) return;
+    function showFormError(msg: string) {
+      if (!formError) return;
+      formError.textContent = msg;
+      formError.classList.remove('hidden');
+    }
 
+    function showActionBanner(msg: string, isSuccess: boolean) {
+      if (!actionMsg) return;
+      actionMsg.textContent = msg;
+      actionMsg.className = `alert text-xs font-medium ${isSuccess ? 'alert-success' : 'alert-error'}`;
+    }
+
+    async function parseErrorMessage(res: Response, fallback: string) {
+      const data = await res.json().catch(() => null);
+      return data && typeof data.message === 'string' && data.message ? data.message : fallback;
+    }
+
+    if (form && addBtn && courseId) {
+      form.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        if (mutationInFlight) return;
+        formError?.classList.add('hidden');
+        actionMsg?.classList.add('hidden');
+
+        const formData = new FormData(form);
+        const title = String(formData.get('title') || '').trim();
+        const display_order = Number(formData.get('display_order') || 0);
+        const duration_minutes = Number(formData.get('duration_minutes') || 0);
+        const media_asset_id = String(formData.get('media_asset_id') || '').trim();
+        const is_free_preview = formData.get('is_free_preview') === 'true';
+        const description = String(formData.get('description') || '').trim();
+
+        if (!title || !media_asset_id) {
+          showFormError('عنوان جلسه و شناسهٔ رسانه اختصاصی الزامی هستند.');
+          return;
+        }
+        if (!Number.isInteger(display_order) || display_order < 1) {
+          showFormError('ترتیب جلسه باید عدد صحیح بزرگ‌تر از صفر باشد.');
+          return;
+        }
+        if (!Number.isFinite(duration_minutes) || duration_minutes < 1) {
+          showFormError('مدت زمان جلسه باید حداقل ۱ دقیقه باشد.');
+          return;
+        }
+
+        mutationInFlight = true;
+        const originalLabel = addBtn.textContent || 'ثبت جلسه';
+        addBtn.disabled = true;
+        addBtn.textContent = 'در حال ثبت...';
+
+        let succeeded = false;
         try {
-          const res = await fetch(`/v1/admin/courses/${courseId}/lessons/${lessonId}`, {
-            method: 'DELETE',
+          const res = await fetch(`/api/admin/courses/${courseId}/lessons`, {
+            method: 'POST',
             headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              title,
+              display_order,
+              duration_seconds: Math.round(duration_minutes * 60),
+              media_asset_id,
+              is_free_preview,
+              description,
+            }),
           });
 
           if (res.ok) {
-            alert('جلسه حذف شد.');
+            succeeded = true;
+            showActionBanner('جلسه جدید با موفقیت اضافه شد.', true);
             window.location.reload();
-          } else {
-            const err = await res.json();
-            alert('خطا در حذف جلسه: ' + (err.message || 'خطا'));
+            return;
           }
+          const errMsg = await parseErrorMessage(res, 'خطا در اعتبارسنجی یا اتصال رسانه.');
+          showFormError(errMsg);
         } catch {
-          alert('خطای ارتباط با سرور.');
+          showFormError('خطای ارتباط با سرور.');
+        } finally {
+          if (!succeeded) {
+            mutationInFlight = false;
+            addBtn.disabled = false;
+            addBtn.textContent = originalLabel;
+          }
+        }
+      });
+    }
+
+    document.querySelectorAll('.btn-delete-lesson').forEach((btn) => {
+      if (!(btn instanceof HTMLButtonElement)) return;
+      btn.addEventListener('click', async () => {
+        if (mutationInFlight || !courseId) return;
+        const lessonId = btn.dataset.id;
+        if (!lessonId) return;
+
+        mutationInFlight = true;
+        actionMsg?.classList.add('hidden');
+        const originalLabel = btn.textContent || 'حذف';
+        btn.disabled = true;
+        btn.textContent = 'در حال حذف...';
+
+        let succeeded = false;
+        try {
+          const res = await fetch(`/api/admin/courses/${courseId}/lessons/${lessonId}`, {
+            method: 'DELETE',
+            headers: { 'Content-Type': 'application/json' },
+          });
+          if (res.ok) {
+            succeeded = true;
+            showActionBanner('جلسه با موفقیت حذف شد.', true);
+            window.location.reload();
+            return;
+          }
+          const errMsg = await parseErrorMessage(res, 'خطا در حذف جلسه.');
+          showActionBanner(errMsg, false);
+        } catch {
+          showActionBanner('خطای ارتباط با سرور.', false);
+        } finally {
+          if (!succeeded) {
+            mutationInFlight = false;
+            btn.disabled = false;
+            btn.textContent = originalLabel;
+          }
         }
       });
     });

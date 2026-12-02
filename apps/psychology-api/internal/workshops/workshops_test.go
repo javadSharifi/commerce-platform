@@ -1239,15 +1239,18 @@ func TestDuplicateRegistration_IdempotencyAndNoDataLeak(t *testing.T) {
 		Status:   "published",
 	})
 
-	callerToken := "my-secret-idempotency-token"
-	// First registration with callerToken
+	callerToken := "client-supplied-retry-token"
+	// The first registration issues a credential regardless of a supplied retry token.
 	res1, err := svc.RegisterGuest(ctx, tenantID, w.ID, "علی محمدی", "09127778899", callerToken, now)
 	if err != nil {
 		t.Fatalf("first registration failed: %v", err)
 	}
+	if res1.LookupToken == "" || res1.LookupToken == callerToken {
+		t.Fatal("new registration did not issue a server-generated lookup token")
+	}
 
-	// Retry with identical callerToken -> Idempotent response with exact same registration ID
-	resRetry, err := svc.RegisterGuest(ctx, tenantID, w.ID, "علی محمدی", "09127778899", callerToken, now)
+	// Retry with the issued lookup token to get the same registration.
+	resRetry, err := svc.RegisterGuest(ctx, tenantID, w.ID, "علی محمدی", "09127778899", res1.LookupToken, now)
 	if err != nil {
 		t.Fatalf("idempotent retry failed: %v", err)
 	}
@@ -1257,7 +1260,7 @@ func TestDuplicateRegistration_IdempotencyAndNoDataLeak(t *testing.T) {
 
 	// Another caller sends the same phone number (with different token or empty token)
 	// Must return ErrDuplicateActiveRegistration and leak NO attendee data
-	resOther, err := svc.RegisterGuest(ctx, tenantID, w.ID, "کاربر ناشناس", "09127778899", "other-token", now)
+	resOther, err := svc.RegisterGuest(ctx, tenantID, w.ID, "کاربر ناشناس", "09127778899", callerToken, now)
 	if err != workshops.ErrDuplicateActiveRegistration {
 		t.Fatalf("expected ErrDuplicateActiveRegistration, got: %v", err)
 	}
@@ -1414,7 +1417,22 @@ func TestPublicRegistrationStatusQuery(t *testing.T) {
 		t.Fatalf("failed to decode register response: %v", err)
 	}
 
-	// 1. Query status with VALID token on Clinic A domain -> 200 OK
+	// Verify Set-Cookie header was returned for first-party tracking continuation
+	cookies := recReg.Result().Cookies()
+	var trackingCookie *http.Cookie
+	for _, c := range cookies {
+		if c.Name == "workshop_reg_"+regResp.RegistrationID {
+			trackingCookie = c
+			break
+		}
+	}
+	if trackingCookie == nil {
+		t.Errorf("expected Set-Cookie workshop_reg_%s, none found in response", regResp.RegistrationID)
+	} else if trackingCookie.Value != regResp.LookupToken {
+		t.Errorf("expected cookie value %s, got %s", regResp.LookupToken, trackingCookie.Value)
+	}
+
+	// 1. Query status with VALID token in query param on Clinic A domain -> 200 OK
 	reqStatus := httptest.NewRequest("GET", "/public/workshops/registrations/"+regResp.RegistrationID+"?lookup_token="+regResp.LookupToken, nil)
 	reqStatus.Host = "clinic-a.ir"
 	recStatus := httptest.NewRecorder()
@@ -1431,6 +1449,28 @@ func TestPublicRegistrationStatusQuery(t *testing.T) {
 	}
 	if statusResp.Status != "pending_payment" {
 		t.Errorf("expected status 'pending_payment', got %s", statusResp.Status)
+	}
+
+	// 1b. Query status using COOKIE (no query param) -> 200 OK
+	reqCookie := httptest.NewRequest("GET", "/public/workshops/registrations/"+regResp.RegistrationID, nil)
+	reqCookie.Host = "clinic-a.ir"
+	if trackingCookie != nil {
+		reqCookie.AddCookie(trackingCookie)
+	}
+	recCookie := httptest.NewRecorder()
+	r.ServeHTTP(recCookie, reqCookie)
+	if recCookie.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK for status query with cookie, got: %d (%s)", recCookie.Code, recCookie.Body.String())
+	}
+
+	// 1c. Query status using X-Lookup-Token header -> 200 OK
+	reqHeader := httptest.NewRequest("GET", "/public/workshops/registrations/"+regResp.RegistrationID, nil)
+	reqHeader.Host = "clinic-a.ir"
+	reqHeader.Header.Set("X-Lookup-Token", regResp.LookupToken)
+	recHeader := httptest.NewRecorder()
+	r.ServeHTTP(recHeader, reqHeader)
+	if recHeader.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK for status query with header, got: %d (%s)", recHeader.Code, recHeader.Body.String())
 	}
 
 	// 2. Query status with INVALID token -> 404 Not Found (no leakage)
@@ -1576,5 +1616,3 @@ func TestAdminAttendeeManagement(t *testing.T) {
 		t.Errorf("expected pending_payment status, got %s", reg2.Status)
 	}
 }
-
-

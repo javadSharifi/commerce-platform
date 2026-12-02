@@ -1,7 +1,9 @@
 package courses
 
 import (
+	"bytes"
 	"context"
+	"sort"
 	"sync"
 	"time"
 
@@ -175,47 +177,56 @@ func (m *MockCoursesQuerier) CreateBuyerOTPCode(ctx context.Context, arg courses
 	return otp, nil
 }
 
+func (m *MockCoursesQuerier) LockBuyerOTPIssuance(context.Context, coursesdb.LockBuyerOTPIssuanceParams) error {
+	return nil
+}
+
 func (m *MockCoursesQuerier) GetLatestActiveBuyerOTP(ctx context.Context, arg coursesdb.GetLatestActiveBuyerOTPParams) (coursesdb.BuyerOtpCode, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	var latest coursesdb.BuyerOtpCode
 	found := false
 	for _, o := range m.Otps {
-		if o.TenantID == arg.TenantID && o.Phone == arg.Phone && !o.ConsumedAt.Valid && o.ExpiresAt.Time.After(arg.ExpiresAt.Time) {
-			if !found || o.CreatedAt.Time.After(latest.CreatedAt.Time) {
+		if o.TenantID == arg.TenantID && o.Phone == arg.Phone {
+			if !found || o.CreatedAt.Time.After(latest.CreatedAt.Time) ||
+				(o.CreatedAt.Time.Equal(latest.CreatedAt.Time) && bytes.Compare(o.ID.Bytes[:], latest.ID.Bytes[:]) > 0) {
 				latest = o
 				found = true
 			}
 		}
 	}
-	if !found {
+	if !found || latest.ConsumedAt.Valid || !latest.ExpiresAt.Time.After(arg.ExpiresAt.Time) {
 		return coursesdb.BuyerOtpCode{}, pgx.ErrNoRows
 	}
 	return latest, nil
 }
 
-func (m *MockCoursesQuerier) IncrementBuyerOTPAttempts(ctx context.Context, id pgtype.UUID) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	var uid uuid.UUID
-	copy(uid[:], id.Bytes[:])
-	if otp, ok := m.Otps[uid.String()]; ok {
-		otp.Attempts++
-		m.Otps[uid.String()] = otp
-	}
-	return nil
-}
-
-func (m *MockCoursesQuerier) ConsumeBuyerOTP(ctx context.Context, arg coursesdb.ConsumeBuyerOTPParams) error {
+func (m *MockCoursesQuerier) IncrementBuyerOTPAttempts(ctx context.Context, arg coursesdb.IncrementBuyerOTPAttemptsParams) (int64, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	var uid uuid.UUID
 	copy(uid[:], arg.ID.Bytes[:])
-	if otp, ok := m.Otps[uid.String()]; ok {
+	if otp, ok := m.Otps[uid.String()]; ok && otp.TenantID == arg.TenantID &&
+		!otp.ConsumedAt.Valid && otp.ExpiresAt.Time.After(arg.AttemptedAt.Time) && otp.Attempts < arg.MaxAttempts {
+		otp.Attempts++
+		m.Otps[uid.String()] = otp
+		return 1, nil
+	}
+	return 0, nil
+}
+
+func (m *MockCoursesQuerier) ConsumeBuyerOTP(ctx context.Context, arg coursesdb.ConsumeBuyerOTPParams) (int64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var uid uuid.UUID
+	copy(uid[:], arg.ID.Bytes[:])
+	if otp, ok := m.Otps[uid.String()]; ok && otp.TenantID == arg.TenantID &&
+		!otp.ConsumedAt.Valid && otp.ExpiresAt.Time.After(arg.ConsumedAt.Time) && otp.Attempts < arg.MaxAttempts {
 		otp.ConsumedAt = arg.ConsumedAt
 		m.Otps[uid.String()] = otp
+		return 1, nil
 	}
-	return nil
+	return 0, nil
 }
 
 func (m *MockCoursesQuerier) InvalidateExistingBuyerOTPs(ctx context.Context, arg coursesdb.InvalidateExistingBuyerOTPsParams) error {
@@ -371,6 +382,9 @@ func (m *MockCoursesQuerier) ListCourseLessons(ctx context.Context, arg coursesd
 			res = append(res, l)
 		}
 	}
+	sort.Slice(res, func(i, j int) bool {
+		return res[i].DisplayOrder < res[j].DisplayOrder
+	})
 	return res, nil
 }
 
@@ -489,13 +503,20 @@ func (m *MockCoursesQuerier) GetCourseEntitlementByPurchaseID(ctx context.Contex
 	return coursesdb.CourseEntitlement{}, pgx.ErrNoRows
 }
 
+func (m *MockCoursesQuerier) GetCourseEntitlementByPurchaseIDForUpdate(ctx context.Context, arg coursesdb.GetCourseEntitlementByPurchaseIDForUpdateParams) (coursesdb.CourseEntitlement, error) {
+	return m.GetCourseEntitlementByPurchaseID(ctx, coursesdb.GetCourseEntitlementByPurchaseIDParams{
+		TenantID:   arg.TenantID,
+		PurchaseID: arg.PurchaseID,
+	})
+}
+
 func (m *MockCoursesQuerier) ActivateCourseEntitlement(ctx context.Context, arg coursesdb.ActivateCourseEntitlementParams) (coursesdb.CourseEntitlement, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	var id uuid.UUID
 	copy(id[:], arg.ID.Bytes[:])
 	ent, ok := m.Entitlements[id.String()]
-	if !ok || ent.TenantID != arg.TenantID {
+	if !ok || ent.TenantID != arg.TenantID || ent.Status != "pending" {
 		return coursesdb.CourseEntitlement{}, pgx.ErrNoRows
 	}
 	ent.Status = "active"
@@ -508,7 +529,7 @@ func (m *MockCoursesQuerier) RevokeCourseEntitlementByPurchaseID(ctx context.Con
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for idStr, ent := range m.Entitlements {
-		if ent.TenantID == arg.TenantID && ent.PurchaseID == arg.PurchaseID && ent.Status == "active" {
+		if ent.TenantID == arg.TenantID && ent.PurchaseID == arg.PurchaseID && (ent.Status == "active" || ent.Status == "pending") {
 			ent.Status = "revoked"
 			ent.RevokedAt = arg.RevokedAt
 			ent.RevocationReason = arg.RevocationReason

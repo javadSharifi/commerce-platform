@@ -1,4 +1,5 @@
 ---
+import '../shell.css';
 import type { SiteShellVM } from '../view-models.js';
 import Header from './Header.astro';
 import Footer from './Footer.astro';
@@ -8,7 +9,7 @@ interface Props extends SiteShellVM {}
 const { headerVM, footerVM, hideHeaderFooter = false } = Astro.props;
 ---
 
-<div class="template-shell minimal-shell flex flex-col min-h-screen">
+<div class="template-shell minimal-shell flex flex-col min-h-screen" data-shell-spacing-owner="template-shell">
   {!hideHeaderFooter && <Header {...headerVM} />}
   <main class="flex-1 w-full">
     <slot />

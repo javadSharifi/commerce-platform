@@ -1,5 +1,8 @@
 ---
 import AdminLayout from '../../layouts/AdminLayout.astro';
+import { PRIVATE_PAGE_NO_STORE } from '../../lib/admin-context.js';
+
+Astro.response.headers.set('Cache-Control', PRIVATE_PAGE_NO_STORE);
 ---
 
 <AdminLayout title="تعریف کارگاه جدید" currentNav="workshops">
@@ -17,9 +20,9 @@ import AdminLayout from '../../layouts/AdminLayout.astro';
     </div>
 
     <div class="card bg-base-100 border border-base-200 rounded-box p-6 sm:p-8 shadow-xs">
-      <form id="create-workshop-form" class="flex flex-col gap-5">
-        <div id="form-error" class="hidden alert alert-error text-xs font-medium"></div>
-        <div id="form-success" class="hidden alert alert-success text-xs font-medium"></div>
+      <form id="create-workshop-form" class="flex flex-col gap-5" novalidate>
+        <div id="form-error" role="alert" class="hidden alert alert-error text-xs font-medium"></div>
+        <div id="form-success" role="status" class="hidden alert alert-success text-xs font-medium"></div>
 
         <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
           <div class="md:col-span-2">
@@ -185,16 +188,23 @@ import AdminLayout from '../../layouts/AdminLayout.astro';
   </div>
 
   <script>
-    const titleInput = document.getElementById('title') as HTMLInputElement;
-    const slugInput = document.getElementById('slug') as HTMLInputElement;
-    const priceInput = document.getElementById('price_rials') as HTMLInputElement;
+    const titleInput = document.getElementById('title') as HTMLInputElement | null;
+    const slugInput = document.getElementById('slug') as HTMLInputElement | null;
+    const instructorInput = document.getElementById('instructor_name') as HTMLInputElement | null;
+    const locationInput = document.getElementById('location') as HTMLInputElement | null;
+    const topicInput = document.getElementById('topic') as HTMLInputElement | null;
+    const startsAtInput = document.getElementById('starts_at') as HTMLInputElement | null;
+    const endsAtInput = document.getElementById('ends_at') as HTMLInputElement | null;
+    const deadlineInput = document.getElementById('registration_deadline') as HTMLInputElement | null;
+    const capacityInput = document.getElementById('capacity') as HTMLInputElement | null;
+    const priceInput = document.getElementById('price_rials') as HTMLInputElement | null;
+    const descriptionInput = document.getElementById('description') as HTMLTextAreaElement | null;
     const pricePreview = document.getElementById('price-toman-preview');
-    const form = document.getElementById('create-workshop-form') as HTMLFormElement;
+    const form = document.getElementById('create-workshop-form') as HTMLFormElement | null;
     const errorBox = document.getElementById('form-error');
     const successBox = document.getElementById('form-success');
-    const submitBtn = document.getElementById('submit-btn') as HTMLButtonElement;
+    const submitBtn = document.getElementById('submit-btn') as HTMLButtonElement | null;
 
-    // Auto slug suggestion
     if (titleInput && slugInput) {
       titleInput.addEventListener('blur', () => {
         if (!slugInput.value) {
@@ -207,94 +217,14 @@ import AdminLayout from '../../layouts/AdminLayout.astro';
       });
     }
 
-    // Live Toman preview
     if (priceInput && pricePreview) {
       priceInput.addEventListener('input', () => {
-        const val = parseInt(priceInput.value, 10) || 0;
-        if (val === 0) {
+        const val = Number(priceInput.value.trim() || '0');
+        if (!Number.isFinite(val) || val <= 0) {
           pricePreview.textContent = 'معادل: رایگان';
         } else {
           const toman = Math.floor(val / 10);
           pricePreview.textContent = `معادل: ${toman.toLocaleString('fa-IR')} تومان`;
-        }
-      });
-    }
-
-    if (form) {
-      form.addEventListener('submit', async (e) => {
-        e.preventDefault();
-        if (errorBox) errorBox.classList.add('hidden');
-        if (successBox) successBox.classList.add('hidden');
-
-        const startsAtVal = (document.getElementById('starts_at') as HTMLInputElement).value;
-        const endsAtVal = (document.getElementById('ends_at') as HTMLInputElement).value;
-        const deadlineVal = (document.getElementById('registration_deadline') as HTMLInputElement).value;
-
-        if (!startsAtVal || !endsAtVal || !deadlineVal) {
-          showError('لطفاً تمامی تاریخ‌ها و ساعت‌ها را مشخص نمایید.');
-          return;
-        }
-
-        const startsAtISO = new Date(startsAtVal).toISOString();
-        const endsAtISO = new Date(endsAtVal).toISOString();
-        const deadlineISO = new Date(deadlineVal).toISOString();
-
-        if (new Date(endsAtISO) <= new Date(startsAtISO)) {
-          showError('زمان پایان کارگاه باید بعد از زمان شروع باشد.');
-          return;
-        }
-
-        if (new Date(deadlineISO) > new Date(startsAtISO)) {
-          showError('مهلت ثبت‌نام حداکثر تا زمان شروع کارگاه مجاز است.');
-          return;
-        }
-
-        const payload = {
-          title: titleInput.value.trim(),
-          slug: slugInput.value.trim(),
-          instructor_name: (document.getElementById('instructor_name') as HTMLInputElement).value.trim(),
-          topic: (document.getElementById('topic') as HTMLInputElement).value,
-          location: (document.getElementById('location') as HTMLInputElement).value.trim(),
-          starts_at: startsAtISO,
-          ends_at: endsAtISO,
-          registration_deadline: deadlineISO,
-          capacity: parseInt((document.getElementById('capacity') as HTMLInputElement).value, 10) || 1,
-          price_rials: parseInt(priceInput.value, 10) || 0,
-          description: (document.getElementById('description') as HTMLTextAreaElement).value.trim(),
-        };
-
-        submitBtn.disabled = true;
-        submitBtn.textContent = 'در حال ذخیره‌سازی...';
-
-        try {
-          const res = await fetch('/v1/admin/workshops', {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-            },
-            body: JSON.stringify(payload),
-          });
-
-          const data = await res.json();
-          if (!res.ok) {
-            showError(data.message || 'خطا در ایجاد کارگاه.');
-            submitBtn.disabled = false;
-            submitBtn.textContent = 'ذخیره و ایجاد کارگاه';
-            return;
-          }
-
-          if (successBox) {
-            successBox.textContent = 'کارگاه با موفقیت ایجاد گردید. در حال انتقال...';
-            successBox.classList.remove('hidden');
-          }
-
-          setTimeout(() => {
-            window.location.href = `/workshops/${data.id || ''}`;
-          }, 800);
-        } catch {
-          showError('خطا در برقراری ارتباط با سرور.');
-          submitBtn.disabled = false;
-          submitBtn.textContent = 'ذخیره و ایجاد کارگاه';
         }
       });
     }
@@ -304,6 +234,112 @@ import AdminLayout from '../../layouts/AdminLayout.astro';
         errorBox.textContent = msg;
         errorBox.classList.remove('hidden');
       }
+    }
+
+    let submitting = false;
+
+    if (form && submitBtn) {
+      form.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        if (submitting) return;
+        errorBox?.classList.add('hidden');
+        successBox?.classList.add('hidden');
+
+        const title = titleInput?.value.trim() || '';
+        const slug = slugInput?.value.trim() || '';
+        const instructorName = instructorInput?.value.trim() || '';
+        const location = locationInput?.value.trim() || '';
+        const startsAtVal = startsAtInput?.value || '';
+        const endsAtVal = endsAtInput?.value || '';
+        const deadlineVal = deadlineInput?.value || '';
+        const capRaw = capacityInput?.value.trim() || '';
+        const priceRaw = priceInput?.value.trim() || '0';
+        const capacity = Number(capRaw);
+        const priceRials = Number(priceRaw);
+
+        if (!title || !slug || !instructorName || !location) {
+          showError('لطفاً عنوان، نامک، مدرس و محل برگزاری کارگاه را تکمیل نمایید.');
+          return;
+        }
+        if (!startsAtVal || !endsAtVal || !deadlineVal) {
+          showError('لطفاً تمامی تاریخ‌ها و ساعت‌ها را مشخص نمایید.');
+          return;
+        }
+        if (!capRaw || !Number.isInteger(capacity) || capacity < 1) {
+          showError('ظرفیت کارگاه باید عدد صحیح بزرگ‌تر از صفر باشد.');
+          return;
+        }
+        if (!Number.isInteger(priceRials) || priceRials < 0) {
+          showError('مبلغ شهریه باید عدد صحیح نامنفی (ریال) باشد.');
+          return;
+        }
+
+        const startsAtDate = new Date(startsAtVal);
+        const endsAtDate = new Date(endsAtVal);
+        const deadlineDate = new Date(deadlineVal);
+        if (Number.isNaN(startsAtDate.getTime()) || Number.isNaN(endsAtDate.getTime()) || Number.isNaN(deadlineDate.getTime())) {
+          showError('قالب تاریخ‌ها نامعتبر است.');
+          return;
+        }
+        if (endsAtDate <= startsAtDate) {
+          showError('زمان پایان کارگاه باید بعد از زمان شروع باشد.');
+          return;
+        }
+        if (deadlineDate > startsAtDate) {
+          showError('مهلت ثبت‌نام حداکثر تا زمان شروع کارگاه مجاز است.');
+          return;
+        }
+
+        const payload = {
+          title,
+          slug,
+          instructor_name: instructorName,
+          topic: topicInput?.value || '',
+          location,
+          starts_at: startsAtDate.toISOString(),
+          ends_at: endsAtDate.toISOString(),
+          registration_deadline: deadlineDate.toISOString(),
+          capacity,
+          price_rials: priceRials,
+          description: descriptionInput?.value.trim() || '',
+        };
+
+        submitting = true;
+        submitBtn.disabled = true;
+        submitBtn.textContent = 'در حال ذخیره‌سازی...';
+        let succeeded = false;
+
+        try {
+          const res = await fetch('/api/admin/workshops', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify(payload),
+          });
+
+          const data = await res.json().catch(() => null);
+          if (!res.ok || !data?.id) {
+            showError(data?.message || 'خطا در ایجاد کارگاه.');
+            return;
+          }
+
+          succeeded = true;
+          if (successBox) {
+            successBox.textContent = 'کارگاه با موفقیت ایجاد گردید. در حال انتقال...';
+            successBox.classList.remove('hidden');
+          }
+          window.location.href = `/workshops/${data.id}`;
+        } catch {
+          showError('خطا در برقراری ارتباط با سرور.');
+        } finally {
+          if (!succeeded) {
+            submitting = false;
+            submitBtn.disabled = false;
+            submitBtn.textContent = 'ذخیره و ایجاد کارگاه';
+          }
+        }
+      });
     }
   </script>
 </AdminLayout>

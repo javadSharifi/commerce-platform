@@ -1,5 +1,6 @@
 ---
 import AdminLayout from '../layouts/AdminLayout.astro';
+import { Eye, Check, TriangleAlert } from '@lucide/astro';
 import {
   TEMPLATE_CATALOG,
   PALETTE_CATALOG,
@@ -9,109 +10,91 @@ import {
   DEFAULT_RADIUS,
   DEFAULT_SCALE,
 } from '@psychology/ui';
+import type { SiteSettingsResponse, SiteAppearanceResponse } from '@psychology/api-client';
 import {
-  PsychologyApiClient,
-  type SiteSettingsResponse,
-  type SiteAppearanceResponse,
-} from '@psychology/api-client';
+  createVerifiedAdminClient,
+  getRuntimePublicSiteBaseUrl,
+  mapAdminUpstreamError,
+  PRIVATE_PAGE_NO_STORE,
+} from '../lib/admin-context.js';
 
-const apiBase =
-  process.env.INTERNAL_API_URL ||
-  import.meta.env.INTERNAL_API_URL ||
-  process.env.PUBLIC_API_URL ||
-  import.meta.env.PUBLIC_API_URL ||
-  'http://localhost:8080';
-const sessionToken = Astro.cookies.get('session_token')?.value;
-const activeTenant = Astro.locals.activeTenant;
-const activeTenantId = activeTenant?.id || Astro.cookies.get('tenant_id')?.value || '';
+const client = createVerifiedAdminClient(Astro.request, Astro.locals);
 
-const defaultSettings: SiteSettingsResponse = {
-  tenant_id: activeTenantId || 'default',
-  title: 'دکتر مریم علوی - روان‌درمانگر و مشاور خانواده',
-  description: 'مرکز تخصصی روان‌درمانی فردی، اضطراب و زوج‌درمانی',
-  phone: '۰۲۱-۸۸۸۸۸۸۸۸',
-  address: 'تهران، خیابان ولیعصر، بالاتر از میدان ونک',
-  primary_color: '#0284c7',
-  template_id: 'minimal',
-  template_version: '1.0.0',
-  theme_radius: DEFAULT_RADIUS,
-  theme_scale: DEFAULT_SCALE,
-  palette_id: DEFAULT_PALETTE_ID,
-};
+let settings: SiteSettingsResponse | null = null;
+let appearance: SiteAppearanceResponse | null = null;
+let canManageAppearance = false;
+let siteError: { status: number; message: string } | null = null;
+let appearanceDeniedMessage = '';
 
-const defaultAppearance: SiteAppearanceResponse = {
-  template_id: 'minimal',
-  template_version: '1.0.0',
-  palette_id: DEFAULT_PALETTE_ID,
-  theme_radius: DEFAULT_RADIUS,
-  theme_scale: DEFAULT_SCALE,
-};
+if (!client) {
+  siteError = { status: 401, message: 'نشست کاربری یا مطب فعال معتبر یافت نشد.' };
+} else {
+  const [siteResult, appResult] = await Promise.allSettled([
+    client.getAdminSite(),
+    client.getAdminAppearance(),
+  ]);
 
-let settings = defaultSettings;
-let appearance = defaultAppearance;
-let canManageAppearance = true;
+  if (siteResult.status === 'fulfilled' && siteResult.value && siteResult.value.title) {
+    settings = siteResult.value;
+  } else {
+    const reason = siteResult.status === 'rejected' ? siteResult.reason : new Error('Invalid site settings payload');
+    const mapped = mapAdminUpstreamError(reason);
+    siteError = { status: mapped.status, message: mapped.message };
+  }
 
-if (sessionToken) {
-  try {
-    const client = new PsychologyApiClient({
-      baseUrl: apiBase,
-      headers: {
-        Cookie: `session_token=${sessionToken}`,
-        'X-Tenant-ID': activeTenantId,
-        Host: Astro.request.headers.get('host') || 'localhost:3001',
-        'X-Forwarded-Host': Astro.request.headers.get('host') || 'localhost:3001',
-      },
-    });
-
-    const [siteData, appData] = await Promise.all([
-      client.getAdminSite().catch(() => null),
-      client.getAdminAppearance().catch((err: any) => {
-        if (err?.status === 403) {
-          canManageAppearance = false;
-        }
-        return null;
-      }),
-    ]);
-
-    if (siteData && siteData.title) {
-      settings = { ...defaultSettings, ...siteData };
-    }
-    if (appData && appData.template_id) {
-      appearance = { ...defaultAppearance, ...appData };
-    } else if (settings.palette_id || settings.template_id) {
-      appearance = {
-        template_id: settings.template_id || 'minimal',
-        template_version: settings.template_version || '1.0.0',
-        palette_id: settings.palette_id || DEFAULT_PALETTE_ID,
-        theme_radius: settings.theme_radius || DEFAULT_RADIUS,
-        theme_scale: settings.theme_scale || DEFAULT_SCALE,
-      };
-    }
-  } catch {
-    // Keep fallback settings for dev/preview
+  if (appResult.status === 'fulfilled' && appResult.value && appResult.value.template_id) {
+    appearance = appResult.value;
+    canManageAppearance = true;
+  } else if (appResult.status === 'rejected') {
+    const mappedApp = mapAdminUpstreamError(appResult.reason);
+    appearanceDeniedMessage =
+      mappedApp.status === 403
+        ? mappedApp.message || 'دسترسی مشاهده یا انتشار ظاهر سایت برای حساب شما فعال نیست.'
+        : 'امکان بارگذاری تنظیمات ظاهر از سرویس اصلی وجود ندارد.';
+  } else {
+    appearanceDeniedMessage = 'دسترسی به تنظیمات ظاهر تایید نشد.';
   }
 }
 
-// Compute public site base URL from primary_domain if available
-const hasVerifiedDomain = Boolean(settings.primary_domain);
-let publicSiteBase = import.meta.env.PUBLIC_SITE_URL || 'http://localhost:3000';
-if (settings.primary_domain) {
-  publicSiteBase = settings.primary_domain.startsWith('http')
-    ? settings.primary_domain
-    : `https://${settings.primary_domain}`;
+if (siteError || !settings) {
+  Astro.response.status = siteError?.status || 502;
+  Astro.response.headers.set('Cache-Control', PRIVATE_PAGE_NO_STORE);
+}
+
+const activeSettings = settings;
+const activeAppearance: SiteAppearanceResponse = appearance ?? {
+  template_id: activeSettings?.template_id || 'family-clinic',
+  template_version: activeSettings?.template_version || '1.0.0',
+  palette_id: activeSettings?.palette_id || DEFAULT_PALETTE_ID,
+  theme_radius: activeSettings?.theme_radius || DEFAULT_RADIUS,
+  theme_scale: activeSettings?.theme_scale || DEFAULT_SCALE,
+};
+
+// Compute public site base URL from verified primary_domain if available
+const hasVerifiedDomain = Boolean(activeSettings?.primary_domain);
+let publicSiteBase = getRuntimePublicSiteBaseUrl();
+if (activeSettings?.primary_domain) {
+  publicSiteBase = activeSettings.primary_domain.startsWith('http')
+    ? activeSettings.primary_domain
+    : `https://${activeSettings.primary_domain}`;
 }
 
 const previewParams = new URLSearchParams({
-  template: appearance.template_id,
-  palette: appearance.palette_id,
-  radius: appearance.theme_radius,
-  scale: appearance.theme_scale,
+  template: activeAppearance.template_id,
+  palette: activeAppearance.palette_id,
+  radius: activeAppearance.theme_radius,
+  scale: activeAppearance.theme_scale,
 });
 const initialPreviewUrl = `${publicSiteBase}/preview?${previewParams.toString()}`;
-const homeProfile = settings.home_profile;
+const homeProfile = activeSettings?.home_profile;
 ---
 
 <AdminLayout title="تنظیمات قالب و هویت بصری" currentNav="settings">
+  {(!activeSettings || siteError) ? (
+    <div id="settings-unavailable" role="alert" class="max-w-2xl mx-auto alert alert-error shadow-xs text-sm">
+      <span>{siteError?.message || 'بارگذاری تنظیمات مطب از سرویس اصلی ناموفق بود.'}</span>
+    </div>
+  ) : (
   <div class="max-w-4xl mx-auto space-y-10" data-public-base={publicSiteBase} data-has-domain={hasVerifiedDomain ? 'true' : 'false'}>
     <!-- Header title and summary -->
     <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 pb-4 border-b border-base-300">
@@ -131,18 +114,21 @@ const homeProfile = settings.home_profile;
           class={`btn btn-outline btn-sm gap-2 ${!hasVerifiedDomain ? 'btn-disabled opacity-60 cursor-not-allowed' : ''}`}
           title={hasVerifiedDomain ? 'پیش‌نمایش زنده در وب‌سایت' : 'برای پیش‌نمایش زنده ابتدا باید دامنهٔ عمومی مطب تأیید شود.'}
         >
-          <span>👁️ پیش‌نمایش زنده در وب‌سایت</span>
+          <Eye class="w-4 h-4 shrink-0" aria-hidden="true" />
+          <span>پیش‌نمایش زنده در وب‌سایت</span>
         </a>
       </div>
     </div>
 
     <!-- Global feedback alerts -->
     <div id="alert-content-success" class="alert alert-success hidden text-sm font-medium shadow-xs">
-      <span>✓ مشخصات و محتوای مطب با موفقیت ذخیره شد.</span>
+      <Check class="w-4 h-4 shrink-0" aria-hidden="true" />
+      <span>مشخصات و محتوای مطب با موفقیت ذخیره شد.</span>
     </div>
 
     <div id="alert-appearance-success" class="alert alert-success hidden text-sm font-medium shadow-xs">
-      <span>✓ ظاهر وب‌سایت با موفقیت منتشر شد و کش عمومی بازنشانی گردید.</span>
+      <Check class="w-4 h-4 shrink-0" aria-hidden="true" />
+      <span>ظاهر وب‌سایت با موفقیت منتشر شد و کش عمومی بازنشانی گردید.</span>
     </div>
 
     <div id="alert-error" class="alert alert-error hidden text-sm font-medium shadow-xs">
@@ -151,7 +137,8 @@ const homeProfile = settings.home_profile;
 
     {!hasVerifiedDomain && (
       <div class="alert alert-warning text-xs font-medium shadow-xs">
-        <span>⚠️ برای این مطب دامنهٔ عمومی تأییدشده‌ای ثبت نشده است. لینک پیش‌نمایش زنده تا زمان اتصال دامنه غیرفعال است.</span>
+        <TriangleAlert class="w-4 h-4 shrink-0" aria-hidden="true" />
+        <span>برای این مطب دامنهٔ عمومی تأییدشده‌ای ثبت نشده است. لینک پیش‌نمایش زنده تا زمان اتصال دامنه غیرفعال است.</span>
       </div>
     )}
 
@@ -175,7 +162,7 @@ const homeProfile = settings.home_profile;
             type="text"
             id="content-title"
             name="title"
-            value={settings.title}
+            value={activeSettings.title}
             class="input input-bordered w-full text-sm"
             placeholder="مثال: دکتر علوی - متخصص روان‌درمانی و مشاوره"
             required
@@ -192,7 +179,7 @@ const homeProfile = settings.home_profile;
             rows="3"
             class="textarea textarea-bordered w-full text-sm font-sans"
             placeholder="معرفی تخصص‌ها، رویکرد درمانی و سوابق کلینیک..."
-          >{settings.description}</textarea>
+          >{activeSettings.description}</textarea>
         </div>
 
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -204,7 +191,7 @@ const homeProfile = settings.home_profile;
               type="text"
               id="content-phone"
               name="phone"
-              value={settings.phone || ''}
+              value={activeSettings.phone || ''}
               class="input input-bordered w-full text-sm"
               placeholder="۰۲۱-۸۸۸۸۸۸۸۸"
             />
@@ -218,7 +205,7 @@ const homeProfile = settings.home_profile;
               type="text"
               id="content-address"
               name="address"
-              value={settings.address || ''}
+              value={activeSettings.address || ''}
               class="input input-bordered w-full text-sm"
               placeholder="شهر، خیابان..."
             />
@@ -251,13 +238,176 @@ const homeProfile = settings.home_profile;
               class="textarea textarea-bordered w-full">{homeProfile?.office_hours ?? ''}</textarea>
           </div>
           <div>
-            <label for="home-portrait" class="mb-1 block text-sm font-medium">شناسهٔ پرتره</label>
+            <label for="home-portrait" class="mb-1 block text-sm font-medium">شناسهٔ پرتره / تصویر اصلی هیرو</label>
             <input id="home-portrait" name="home_portrait" maxlength="36" dir="ltr"
               value={homeProfile?.portrait_media_id ?? ''} aria-describedby="home-portrait-hint"
               class="input input-bordered w-full" />
             <p id="home-portrait-hint" class="mt-1 text-xs text-base-content/70">
               شناسهٔ یک تصویر عمومی و تأییدشده را از <a class="link" href="/media">کتابخانهٔ رسانه</a> کپی کنید.
             </p>
+          </div>
+
+          <div class="grid gap-4 sm:grid-cols-2 border-t border-base-200 pt-4">
+            <div>
+              <label for="home-hero-badge" class="mb-1 block text-sm font-medium">برچسب بالای صفحه (Hero Badge)</label>
+              <input id="home-hero-badge" name="home_hero_badge" maxlength="160"
+                value={homeProfile?.hero_badge ?? ''}
+                placeholder="مثال: کلینیک تخصصی روان‌شناسی و مشاوره خانواده"
+                class="input input-bordered w-full text-sm" />
+            </div>
+            <div>
+              <label for="home-about-heading" class="mb-1 block text-sm font-medium">تیتر بخش درباره کلینیک</label>
+              <input id="home-about-heading" name="home_about_heading" maxlength="160"
+                value={homeProfile?.about_heading ?? ''}
+                placeholder="مثال: چرا کلینیک ما امن‌ترین انتخاب برای شماست؟"
+                class="input input-bordered w-full text-sm" />
+            </div>
+          </div>
+
+          <div class="grid gap-4 sm:grid-cols-2">
+            <div>
+              <label for="home-hero-highlights" class="mb-1 block text-sm font-medium">نکات اعتمادبخش هیرو (حداکثر ۶ سطر)</label>
+              <textarea id="home-hero-highlights" name="home_hero_highlights" rows="3"
+                class="textarea textarea-bordered w-full text-sm">{homeProfile?.hero_highlights?.join('\n') ?? ''}</textarea>
+            </div>
+            <div>
+              <label for="home-about-media" class="mb-1 block text-sm font-medium">شناسهٔ تصویر بخش درباره کلینیک</label>
+              <input id="home-about-media" name="home_about_media_id" maxlength="36" dir="ltr"
+                value={homeProfile?.about_media_id ?? ''}
+                class="input input-bordered w-full text-sm" />
+            </div>
+          </div>
+
+          <div class="space-y-2 border-t border-base-200 pt-4">
+            <span class="block text-sm font-medium">آمار کلیدی کلینیک (حداکثر ۳ مورد)</span>
+            <div class="grid gap-3 sm:grid-cols-3">
+              {[0, 1, 2].map((idx) => (
+                <div class="rounded-xl border border-base-200 p-3 space-y-2 bg-base-100">
+                  <input
+                    type="text"
+                    name={`home_stat_value_${idx}`}
+                    maxlength="40"
+                    value={homeProfile?.stats?.[idx]?.value ?? ''}
+                    placeholder={idx === 0 ? 'مثال: +۱۲٬۰۰۰' : idx === 1 ? 'مثال: ۲۸' : 'مثال: ۹۶٪'}
+                    aria-label={`مقدار آمار ${idx + 1}`}
+                    class="input input-bordered input-sm w-full"
+                  />
+                  <input
+                    type="text"
+                    name={`home_stat_label_${idx}`}
+                    maxlength="80"
+                    value={homeProfile?.stats?.[idx]?.label ?? ''}
+                    placeholder={idx === 0 ? 'جلسه مشاوره موفق' : idx === 1 ? 'درمانگر مجرب' : 'رضایت مراجعین'}
+                    aria-label={`عنوان آمار ${idx + 1}`}
+                    class="input input-bordered input-sm w-full"
+                  />
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <div class="grid gap-4 sm:grid-cols-2 border-t border-base-200 pt-4">
+            <div>
+              <label for="home-cta-heading" class="mb-1 block text-sm font-medium">عنوان بنر نوبت‌دهی انتهای صفحه</label>
+              <input id="home-cta-heading" name="home_cta_heading" maxlength="160"
+                value={homeProfile?.cta_heading ?? ''}
+                placeholder="آماده برداشتن اولین قدم هستید؟"
+                class="input input-bordered w-full text-sm" />
+            </div>
+            <div>
+              <label for="home-cta-description" class="mb-1 block text-sm font-medium">توضیح بنر انتهای صفحه</label>
+              <input id="home-cta-description" name="home_cta_description" maxlength="500"
+                value={homeProfile?.cta_description ?? ''}
+                class="input input-bordered w-full text-sm" />
+            </div>
+          </div>
+
+          <div class="grid gap-4 sm:grid-cols-2 border-t border-base-200 pt-4">
+            <div>
+              <label for="home-mobile-phone" class="mb-1 block text-sm font-medium">شماره همراه پذیرش (صفحه تماس و درباره)</label>
+              <input id="home-mobile-phone" name="home_mobile_phone" maxlength="32" dir="ltr"
+                value={homeProfile?.mobile_phone ?? ''}
+                placeholder="09905758590"
+                class="input input-bordered w-full text-sm" />
+            </div>
+            <div>
+              <label for="home-whatsapp" class="mb-1 block text-sm font-medium">شماره یا لینک واتساپ (https://wa.me/...)</label>
+              <input id="home-whatsapp" name="home_whatsapp" maxlength="240" dir="ltr"
+                value={homeProfile?.whatsapp ?? ''}
+                placeholder="https://wa.me/989905758590"
+                class="input input-bordered w-full text-sm" />
+            </div>
+          </div>
+
+          <div class="grid gap-4 sm:grid-cols-3">
+            <div>
+              <label for="home-about-hero-badge" class="mb-1 block text-sm font-medium">برچسب صفحه درباره/تماس</label>
+              <input id="home-about-hero-badge" name="home_about_hero_badge" maxlength="160"
+                value={homeProfile?.about_hero_badge ?? ''}
+                placeholder="در مسیر آرامش، کنار شما هستیم"
+                class="input input-bordered w-full text-sm" />
+            </div>
+            <div>
+              <label for="home-working-days-badge" class="mb-1 block text-sm font-medium">نشان وضعیت روزهای کاری</label>
+              <input id="home-working-days-badge" name="home_working_days_badge" maxlength="60"
+                value={homeProfile?.working_days_badge ?? ''}
+                placeholder="بدون تعطیلی"
+                class="input input-bordered w-full text-sm" />
+            </div>
+            <div>
+              <label for="home-address-hint" class="mb-1 block text-sm font-medium">برچسب کارت نشانی</label>
+              <input id="home-address-hint" name="home_address_hint" maxlength="80"
+                value={homeProfile?.address_hint ?? ''}
+                placeholder="به‌آسانی ما را پیدا کنید"
+                class="input input-bordered w-full text-sm" />
+            </div>
+          </div>
+
+          <div class="grid gap-4 sm:grid-cols-3">
+            <div>
+              <label for="home-waze-url" class="mb-1 block text-sm font-medium">لینک مسیریابی Waze</label>
+              <input id="home-waze-url" name="home_waze_url" type="url" maxlength="500" dir="ltr"
+                value={homeProfile?.waze_url ?? ''}
+                placeholder="https://waze.com/ul/..."
+                class="input input-bordered w-full text-sm" />
+            </div>
+            <div>
+              <label for="home-google-maps-url" class="mb-1 block text-sm font-medium">لینک مسیریابی Google Maps</label>
+              <input id="home-google-maps-url" name="home_google_maps_url" type="url" maxlength="500" dir="ltr"
+                value={homeProfile?.google_maps_url ?? ''}
+                placeholder="https://maps.app.goo.gl/..."
+                class="input input-bordered w-full text-sm" />
+            </div>
+            <div>
+              <label for="home-neshan-url" class="mb-1 block text-sm font-medium">لینک مسیریابی نشان (Neshan)</label>
+              <input id="home-neshan-url" name="home_neshan_url" type="url" maxlength="500" dir="ltr"
+                value={homeProfile?.neshan_url ?? ''}
+                placeholder="https://nshn.ir/..."
+                class="input input-bordered w-full text-sm" />
+            </div>
+          </div>
+
+          <div class="grid gap-4 sm:grid-cols-2">
+            <div>
+              <label for="home-video-duration" class="mb-1 block text-sm font-medium">مدت زمان معرفی محیط (اختیاری)</label>
+              <input id="home-video-duration" name="home_video_duration" maxlength="20"
+                value={homeProfile?.video_duration ?? ''}
+                placeholder="۰۱:۴۶"
+                class="input input-bordered w-full text-sm" />
+            </div>
+            <div>
+              <label for="home-video-caption" class="mb-1 block text-sm font-medium">عنوان کارت فضای کلینیک</label>
+              <input id="home-video-caption" name="home_video_caption" maxlength="100"
+                value={homeProfile?.video_caption ?? ''}
+                placeholder="آشنایی با محیط کلینیک"
+                class="input input-bordered w-full text-sm" />
+            </div>
+          </div>
+
+          <div>
+            <label for="home-specialty-cards" class="mb-1 block text-sm font-medium">کارت‌های تخصصی بنتو (JSON اختیاری)</label>
+            <textarea id="home-specialty-cards" name="home_specialty_cards" rows="4" dir="ltr"
+              class="textarea textarea-bordered w-full font-mono text-xs">{homeProfile?.specialty_cards?.length ? JSON.stringify(homeProfile.specialty_cards, null, 2) : ''}</textarea>
           </div>
         </fieldset>
 
@@ -290,6 +440,12 @@ const homeProfile = settings.home_profile;
       </div>
 
       <form id="appearance-form" class="space-y-8">
+        {!canManageAppearance && (
+          <div id="appearance-denied" role="alert" class="alert alert-warning text-xs font-medium shadow-xs">
+            <span>{appearanceDeniedMessage || 'دسترسی مشاهده و انتشار تنظیمات ظاهر سایت برای حساب شما فعال نیست.'}</span>
+          </div>
+        )}
+        <fieldset id="appearance-fieldset" disabled={!canManageAppearance} class="space-y-8 disabled:opacity-60">
         <!-- ۲.۱ انتخاب قالب وب‌سایت -->
         <div class="space-y-3">
           <div>
@@ -301,7 +457,7 @@ const homeProfile = settings.home_profile;
 
           <div class="grid grid-cols-1 md:grid-cols-3 gap-4" id="template-options">
             {TEMPLATE_CATALOG.map((tpl) => {
-              const isSelected = appearance.template_id === tpl.id;
+              const isSelected = activeAppearance.template_id === tpl.id;
               return (
                 <label
                   class={`flex flex-col justify-between p-4 rounded-xl border-2 cursor-pointer transition-all ${
@@ -344,7 +500,7 @@ const homeProfile = settings.home_profile;
 
           <div class="grid grid-cols-1 md:grid-cols-2 gap-4" id="palette-options">
             {PALETTE_CATALOG.map((pal) => {
-              const isSelected = appearance.palette_id === pal.id;
+              const isSelected = activeAppearance.palette_id === pal.id;
               return (
                 <label
                   class={`flex flex-col justify-between p-4 rounded-xl border-2 cursor-pointer transition-all ${
@@ -396,7 +552,7 @@ const homeProfile = settings.home_profile;
             </label>
             <div class="space-y-2" id="radius-options">
               {RADIUS_OPTIONS.map((opt) => {
-                const isSelected = appearance.theme_radius === opt.value;
+                const isSelected = activeAppearance.theme_radius === opt.value;
                 return (
                   <label
                     class={`flex items-center justify-between p-3 rounded-lg border cursor-pointer text-xs transition-colors ${
@@ -428,7 +584,7 @@ const homeProfile = settings.home_profile;
             </label>
             <div class="space-y-2" id="scale-options">
               {SCALE_OPTIONS.map((opt) => {
-                const isSelected = appearance.theme_scale === opt.value;
+                const isSelected = activeAppearance.theme_scale === opt.value;
                 return (
                   <label
                     class={`flex items-center justify-between p-3 rounded-lg border cursor-pointer text-xs transition-colors ${
@@ -476,15 +632,18 @@ const homeProfile = settings.home_profile;
             <button
               type="submit"
               id="save-appearance-btn"
+              disabled={!canManageAppearance}
               class="btn btn-primary btn-md flex-1 sm:flex-initial font-semibold"
             >
               ذخیره و انتشار تغییرات
             </button>
           </div>
         </div>
+        </fieldset>
       </form>
     </section>
   </div>
+  )}
 
   <script>
     const contentForm = document.getElementById('content-form') as HTMLFormElement;
@@ -513,8 +672,8 @@ const homeProfile = settings.home_profile;
 
     function getAppearanceValues() {
       const formData = new FormData(appearanceForm);
-      const templateId = (formData.get('template_id') as string) || 'minimal';
-      const paletteId = (formData.get('palette_id') as string) || 'calm-sage';
+      const templateId = (formData.get('template_id') as string) || 'family-clinic';
+      const paletteId = (formData.get('palette_id') as string) || 'teal-emerald';
       const themeRadius = (formData.get('theme_radius') as string) || 'md';
       const themeScale = (formData.get('theme_scale') as string) || 'md';
 
@@ -627,6 +786,27 @@ const homeProfile = settings.home_profile;
           return;
         }
 
+        let parsedSpecialtyCards: any[] | undefined;
+        const rawSpecialtyCards = homeField('home_specialty_cards');
+        if (homeProfileEdited && rawSpecialtyCards) {
+          try {
+            const parsed = JSON.parse(rawSpecialtyCards);
+            if (!Array.isArray(parsed)) throw new Error('must be array');
+            parsedSpecialtyCards = parsed;
+          } catch {
+            alertErrorMsg.textContent = 'فرمت JSON کارت‌های تخصصی بنتو نامعتبر است.';
+            alertError.classList.remove('hidden');
+            return;
+          }
+        }
+
+        const parsedStats = [0, 1, 2]
+          .map((idx) => ({
+            value: homeField(`home_stat_value_${idx}`),
+            label: homeField(`home_stat_label_${idx}`),
+          }))
+          .filter((item) => item.value || item.label);
+
         saveContentBtn.disabled = true;
         saveContentBtn.textContent = 'در حال ذخیره...';
 
@@ -647,6 +827,24 @@ const homeProfile = settings.home_profile;
                 credentials: homeList('home_credentials'),
                 office_hours: homeField('home_office_hours'),
                 portrait_media_id: homeField('home_portrait') || undefined,
+                hero_badge: homeField('home_hero_badge') || undefined,
+                hero_highlights: homeList('home_hero_highlights'),
+                about_heading: homeField('home_about_heading') || undefined,
+                about_media_id: homeField('home_about_media_id') || undefined,
+                specialty_cards: parsedSpecialtyCards,
+                stats: parsedStats.length ? parsedStats : undefined,
+                cta_heading: homeField('home_cta_heading') || undefined,
+                cta_description: homeField('home_cta_description') || undefined,
+                mobile_phone: homeField('home_mobile_phone') || undefined,
+                whatsapp: homeField('home_whatsapp') || undefined,
+                about_hero_badge: homeField('home_about_hero_badge') || undefined,
+                working_days_badge: homeField('home_working_days_badge') || undefined,
+                address_hint: homeField('home_address_hint') || undefined,
+                video_duration: homeField('home_video_duration') || undefined,
+                video_caption: homeField('home_video_caption') || undefined,
+                waze_url: homeField('home_waze_url') || undefined,
+                google_maps_url: homeField('home_google_maps_url') || undefined,
+                neshan_url: homeField('home_neshan_url') || undefined,
               } : undefined,
             }),
           });

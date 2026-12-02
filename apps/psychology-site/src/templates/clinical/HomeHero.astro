@@ -1,4 +1,5 @@
 ---
+import { Check } from '@lucide/astro';
 import type { HomeHeroVM } from '../view-models.js';
 
 interface Props extends HomeHeroVM {}
@@ -7,7 +8,7 @@ const { badgeText, title, description, primaryCta, secondaryCta } = Astro.props;
 ---
 
 <section class="py-16 md:py-24 bg-gradient-to-b from-base-200 to-base-100 border-b border-base-200 transition-colors">
-  <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+  <div class="site-container">
     <div class="max-w-3xl">
       {badgeText && (
         <div class="inline-flex items-center gap-2 px-3 py-1 rounded-md text-xs font-semibold bg-primary/10 text-primary mb-6 border border-primary/20">
@@ -38,15 +39,15 @@ const { badgeText, title, description, primaryCta, secondaryCta } = Astro.props;
       <!-- Trust signals / clinical highlights -->
       <div class="grid grid-cols-2 sm:grid-cols-3 gap-4 pt-8 border-t border-base-300 text-xs sm:text-sm text-base-content/70">
         <div class="flex items-center gap-2">
-          <span class="font-bold text-primary">✓</span>
+          <Check class="w-4 h-4 text-primary shrink-0" aria-hidden="true" />
           <span>رازداری کامل بالینی</span>
         </div>
         <div class="flex items-center gap-2">
-          <span class="font-bold text-primary">✓</span>
+          <Check class="w-4 h-4 text-primary shrink-0" aria-hidden="true" />
           <span>درمانگران دارای پروانه تخصصی</span>
         </div>
         <div class="flex items-center gap-2 col-span-2 sm:col-span-1">
-          <span class="font-bold text-primary">✓</span>
+          <Check class="w-4 h-4 text-primary shrink-0" aria-hidden="true" />
           <span>مشاوره حضوری و آنلاین</span>
         </div>
       </div>

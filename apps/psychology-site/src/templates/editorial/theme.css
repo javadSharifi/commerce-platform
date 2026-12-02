@@ -12,7 +12,9 @@
 }
 
 .editorial-shell {
-  --editorial-gutter: 1.5rem;
+  --shell-max-width: 80rem;
+  --shell-gutter: 1.5rem;
+  --editorial-gutter: var(--shell-gutter);
   --editorial-card: var(--color-surface-card, var(--color-base-100));
   --editorial-muted: var(--color-content-muted, color-mix(in oklab, var(--color-base-content) 75%, var(--color-base-100)));
   --editorial-primary-hover: var(--color-primary-hover, color-mix(in oklab, var(--color-primary) 86%, var(--color-base-content)));
@@ -21,14 +23,9 @@
 
 .editorial-container {
   inline-size: 100%;
-  max-inline-size: 80rem;
+  max-inline-size: var(--shell-max-width);
   margin-inline: auto;
-  padding-inline: var(--editorial-gutter);
-}
-
-/* Existing page containers already set their widths. Align their inner gutter with the shell. */
-.editorial-shell > main > .px-4 {
-  padding-inline: var(--editorial-gutter);
+  padding-inline: var(--shell-gutter);
 }
 
 .editorial-shell > main h1 {
@@ -40,7 +37,7 @@
 
 @media (width >= 48rem) {
   .editorial-shell {
-    --editorial-gutter: 2rem;
+    --shell-gutter: 2rem;
   }
 
   .editorial-shell > main h1 {

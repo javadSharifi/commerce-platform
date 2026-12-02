@@ -38,25 +38,32 @@ func GenerateCacheKey(host, path string) string {
 	return cleanHost + cleanPath
 }
 
-// IsCacheablePath returns true if the request path points to an allowed public HTML page:
+// IsCacheablePath returns true if the request path points to an allowed public HTML/XML page:
 // - "/" (Homepage)
+// - "/about", "/contact" (Clinic about and contact info)
+// - "/sitemap.xml" (Public clinic sitemap)
 // - "/therapists", "/booking" (Public directory / profiles)
 // - "/blog", "/blog/*" (Published blog articles)
 // - "/workshops", "/workshops/*" (Public workshop listings)
 // - "/courses", "/courses/*" (Public course listings)
 func IsCacheablePath(path string) bool {
 	clean := strings.TrimSpace(path)
-	if clean == "" || clean == "/" {
+	if clean == "" || clean == "/" || clean == "/sitemap.xml" {
 		return true
 	}
 	if !strings.HasPrefix(clean, "/") {
 		clean = "/" + clean
+	}
+	if clean == "/sitemap.xml" {
+		return true
 	}
 	if len(clean) > 1 && strings.HasSuffix(clean, "/") {
 		clean = strings.TrimSuffix(clean, "/")
 	}
 
 	allowedPrefixes := []string{
+		"/about",
+		"/contact",
 		"/blog",
 		"/therapists",
 		"/booking",
@@ -104,8 +111,11 @@ func ShouldBypassCache(req *http.Request) (bool, string) {
 		"/callbacks",
 		"/buyer",
 		"/v1/auth",
+		"/workshops/registrations",
 		"/public/workshops/registrations",
 		"/public/appointments",
+		"/preview",
+		"/api",
 	}
 	for _, priv := range privatePrefixes {
 		if strings.HasPrefix(path, priv) {

@@ -1,6 +1,6 @@
 import { ApiClientError, type ContentBlock, type PublicBlogPostItem } from '@psychology/api-client';
-import { formatDate, publicImagePath } from './home.js';
-import { publicSiteClient } from './site.js';
+import { formatDate, publicImagePath, publicPlaybackPath } from './home.js';
+import { publicSiteClient, type PublicSiteClientOptions } from './site.js';
 
 export const publicBlogCache = 'public, max-age=0, s-maxage=3600, stale-while-revalidate=60';
 
@@ -8,8 +8,8 @@ function isPublished(post: PublicBlogPostItem): boolean {
   return !('status' in post) || post.status === 'published';
 }
 
-export async function readBlogIndex(request: Request) {
-  const api = publicSiteClient(request);
+export async function readBlogIndex(request: Request, clientOptions?: PublicSiteClientOptions) {
+  const api = publicSiteClient(request, clientOptions);
   if (!api) return { posts: [], unavailable: true };
   try {
     const posts = await api.listPublicBlogPosts();
@@ -42,38 +42,39 @@ export function normalizeBlogSearch(value: string): string {
 }
 
 export function blogCard(post: PublicBlogPostItem) {
+  const encodedSlug = encodeURIComponent(post.slug);
   return {
-    id: post.id, slug: encodeURIComponent(post.slug), title: post.title, excerpt: post.seo_description,
+    id: post.id, slug: encodedSlug, href: `/blog/${encodedSlug}`, title: post.title, excerpt: post.seo_description,
     dateLabel: formatDate(post.published_at), coverUrl: publicImagePath(post.cover_media_id),
     category: post.category,
   };
 }
 
-export async function blogBlocks(request: Request, blocks: ContentBlock[]) {
-  const api = publicSiteClient(request);
-  let hasStreams = false;
-  const rendered = await Promise.all(blocks.map(async ({ type, data }) => {
-    if (!data) return undefined;
-    const text = typeof data.text === 'string' ? data.text : '';
-    if (type === 'heading' || type === 'paragraph') {
-      return text ? { type, text, level: Number(data.level) } : undefined;
-    }
-    if (!['image', 'audio', 'video'].includes(type)) return undefined;
-    const id = typeof data.media_id === 'string' ? data.media_id : undefined;
-    const imagePath = publicImagePath(id);
-    if (!imagePath) return undefined;
+export type RenderedBlogBlock =
+  | { type: 'heading'; text: string; level: number; src?: undefined; caption?: undefined }
+  | { type: 'paragraph'; text: string; level?: undefined; src?: undefined; caption?: undefined }
+  | { type: 'image' | 'audio' | 'video'; src: string; caption: string; text?: undefined; level?: undefined };
 
-    const caption = typeof data.caption === 'string' ? data.caption : '';
-    if (type === 'image') return { type, src: imagePath, caption };
-    if (!api || !id) return undefined;
-    hasStreams = true;
-    try {
-      const { stream_url: src } = await api.getPublicMediaStreamUrl(id);
-      return ['https:', 'http:'].includes(new URL(src).protocol) ? { type, src, caption } : undefined;
-    } catch (err) {
-      console.error('Public blog stream unavailable', err instanceof Error ? err.name : 'UnknownError');
-      return undefined;
+export function blogBlocks(blocks: ContentBlock[]): RenderedBlogBlock[] {
+  const rendered: RenderedBlogBlock[] = [];
+  for (const { type, data } of blocks) {
+    if (!data) continue;
+    const text = typeof data.text === 'string' ? data.text : '';
+    if (type === 'heading' && text) {
+      rendered.push({ type: 'heading', text, level: Number(data.level) || 2 });
+      continue;
     }
-  }));
-  return { blocks: rendered.filter(block => block !== undefined), hasStreams };
+    if (type === 'paragraph' && text) {
+      rendered.push({ type: 'paragraph', text });
+      continue;
+    }
+    if (type === 'image' || type === 'audio' || type === 'video') {
+      const id = typeof data.media_id === 'string' ? data.media_id : undefined;
+      const src = type === 'image' ? publicImagePath(id) : publicPlaybackPath(id);
+      if (!src) continue;
+      const caption = typeof data.caption === 'string' ? data.caption : '';
+      rendered.push({ type, src, caption });
+    }
+  }
+  return rendered;
 }

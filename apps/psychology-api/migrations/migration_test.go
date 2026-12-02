@@ -128,6 +128,26 @@ func TestAppointmentTablesRLSAndConstraints(t *testing.T) {
 	}
 }
 
+func TestTherapistProfileAndReviewsMigrationRLS(t *testing.T) {
+	upBytes, err := os.ReadFile("000023_therapist_profile_and_reviews.up.sql")
+	if err != nil {
+		t.Fatalf("failed to read 000023_therapist_profile_and_reviews.up.sql: %v", err)
+	}
+	up := string(upBytes)
+	required := []string{
+		"CREATE TABLE therapist_reviews",
+		"ALTER TABLE therapist_reviews ENABLE ROW LEVEL SECURITY;",
+		"ALTER TABLE therapist_reviews FORCE  ROW LEVEL SECURITY;",
+		"FOREIGN KEY (tenant_id, therapist_id) REFERENCES therapists(tenant_id, id)",
+		"GRANT SELECT, INSERT, UPDATE, DELETE ON therapist_reviews TO app_user;",
+	}
+	for _, needle := range required {
+		if !strings.Contains(up, needle) {
+			t.Errorf("000023 up migration missing %q", needle)
+		}
+	}
+}
+
 func TestCourseTablesRLSAndConstraints(t *testing.T) {
 	upContentBytes, err := os.ReadFile("000006_create_courses.up.sql")
 	if err != nil {
@@ -287,6 +307,58 @@ func TestOutboxWorkerPermissionsMigration(t *testing.T) {
 	downContent := string(downContentBytes)
 	if !strings.Contains(downContent, "DROP POLICY IF EXISTS outbox_worker_policy ON outbox_events") {
 		t.Errorf("000010 down missing drop outbox_worker_policy")
+	}
+
+	leaseUpBytes, err := os.ReadFile("000017_outbox_claim_leases.up.sql")
+	if err != nil {
+		t.Fatalf("failed to read 000017_outbox_claim_leases.up.sql: %v", err)
+	}
+	leaseUp := string(leaseUpBytes)
+	for _, needle := range []string{"claimed_by", "lease_expires_at", "next_retry_at", "idx_outbox_events_claimable", "TO worker_user"} {
+		if !strings.Contains(leaseUp, needle) {
+			t.Errorf("000017 missing %q", needle)
+		}
+	}
+
+	merchantUpBytes, err := os.ReadFile("000018_payment_attempt_merchant_binding.up.sql")
+	if err != nil {
+		t.Fatalf("failed to read 000018_payment_attempt_merchant_binding.up.sql: %v", err)
+	}
+	if !strings.Contains(string(merchantUpBytes), "merchant_binding") {
+		t.Errorf("000018 missing merchant_binding")
+	}
+
+	initUpBytes, err := os.ReadFile("000019_payment_attempt_durable_initiation.up.sql")
+	if err != nil {
+		t.Fatalf("failed to read 000019_payment_attempt_durable_initiation.up.sql: %v", err)
+	}
+	initUp := string(initUpBytes)
+	for _, needle := range []string{"initiating", "initiation_uncertain", "DROP NOT NULL", "payment_attempts_one_active_per_purchase_uq"} {
+		if !strings.Contains(initUp, needle) {
+			t.Errorf("000019 missing %q", needle)
+		}
+	}
+
+	retUpBytes, err := os.ReadFile("000020_retention_anonymization.up.sql")
+	if err != nil {
+		t.Fatalf("failed to read 000020_retention_anonymization.up.sql: %v", err)
+	}
+	retUp := string(retUpBytes)
+	for _, needle := range []string{"workshop_registrations_active_phone_uq", "guest_phone <> ''"} {
+		if !strings.Contains(retUp, needle) {
+			t.Errorf("000020 missing %q", needle)
+		}
+	}
+
+	mediaRecUpBytes, err := os.ReadFile("000021_media_upload_recovery.up.sql")
+	if err != nil {
+		t.Fatalf("failed to read 000021_media_upload_recovery.up.sql: %v", err)
+	}
+	mediaRecUp := string(mediaRecUpBytes)
+	for _, needle := range []string{"final_asset_id", "final_storage_key", "claim_token", "claim_expires_at", "staging_cleaned_at", "failure_code", "media_uploads_staging_cleanup_idx"} {
+		if !strings.Contains(mediaRecUp, needle) {
+			t.Errorf("000021 missing %q", needle)
+		}
 	}
 }
 

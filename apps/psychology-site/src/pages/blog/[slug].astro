@@ -18,18 +18,16 @@ if (!result.post) {
 const post = result.post;
 const cover = publicImagePath(post.cover_media_id);
 const date = formatDate(post.published_at);
-const [{ blocks, hasStreams }, related] = await Promise.all([
-  blogBlocks(Astro.request, post.content_blocks),
-  post.category ? readBlogIndex(Astro.request) : { posts: [], unavailable: false },
-]);
+const blocks = blogBlocks(post.content_blocks);
+const related = post.category ? await readBlogIndex(Astro.request) : { posts: [], unavailable: false };
 const relatedCards = related.posts.filter(item => item.category === post.category && item.slug !== post.slug)
   .slice(0, 3).map(blogCard);
-Astro.response.headers.set('Cache-Control', hasStreams || related.unavailable ? 'private, no-store' : publicBlogCache);
+Astro.response.headers.set('Cache-Control', related.unavailable ? 'private, no-store' : publicBlogCache);
 ---
 
 <BaseLayout title={`${post.title} | ${site.title}`} description={post.seo_description}
   paletteId={site.palette_id} templateId={site.template_id} themeRadius={site.theme_radius} themeScale={site.theme_scale}>
-  <div class="mx-auto max-w-5xl px-4 py-8 sm:px-6 sm:py-12">
+  <div class="site-container py-8 sm:py-12">
     <nav aria-label="مسیر راهنما" class="mb-6">
       <a href="/blog" class="rounded-sm text-sm text-base-content/70 hover:text-primary focus-visible:ring-2 focus-visible:ring-primary">
         <span aria-hidden="true">→</span> بازگشت به فهرست مقالات
@@ -75,13 +73,23 @@ Astro.response.headers.set('Cache-Control', hasStreams || related.unavailable ? 
           if (type === 'audio') return (
             <figure class="rounded-xl bg-base-200/50 p-4">
               {caption && <figcaption class="mb-2 text-sm">{caption}</figcaption>}
-              <audio controls preload="none" src={src} class="w-full"></audio>
+              <audio controls preload="none" src={src} class="w-full">
+                <a href={src}>شنیدن فایل صوتی</a>
+              </audio>
+              <a href={src} class="mt-2 inline-block text-xs text-base-content/70 underline hover:text-primary focus-visible:ring-2 focus-visible:ring-primary rounded-sm">
+                باز کردن مستقیم یا بارگذاری مجدد فایل صوتی
+              </a>
             </figure>
           );
           return (
             <figure class="rounded-xl bg-base-200/50 p-4">
-              <video controls playsinline preload="none" src={src} class="max-h-96 w-full rounded-lg"></video>
+              <video controls playsinline preload="none" src={src} class="max-h-96 w-full rounded-lg">
+                <a href={src}>تماشای ویدئو</a>
+              </video>
               {caption && <figcaption class="mt-2 text-sm">{caption}</figcaption>}
+              <a href={src} class="mt-2 inline-block text-xs text-base-content/70 underline hover:text-primary focus-visible:ring-2 focus-visible:ring-primary rounded-sm">
+                باز کردن مستقیم یا بارگذاری مجدد ویدئو
+              </a>
             </figure>
           );
         })}

@@ -167,7 +167,7 @@ paths:
       tags:
         - Public Blog
       summary: List published blog articles
-      description: Returns the published articles for the requested clinic in newest-first order.
+      description: Returns a plain JSON array of the clinic's published articles in newest-first order, or an empty array when no articles are published.
       operationId: getPublicBlogPosts
       responses:
         '200':
@@ -178,6 +178,12 @@ paths:
                 type: array
                 items:
                   $ref: '#/components/schemas/PublicBlogPostItem'
+        '404':
+          description: Clinic domain not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
 
   /public/blog/{slug}:
     get:
@@ -200,7 +206,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/PublicBlogPostDetail'
         '404':
-          description: Article not found
+          description: Clinic domain or published article not found
           content:
             application/json:
               schema:
@@ -236,15 +242,79 @@ paths:
                 example: private, no-store
         '404':
           description: Site or verified public image not found
+          content:
+            text/plain:
+              schema:
+                type: string
         '502':
           description: Signing the image URL failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: Media storage unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /public/media/{id}/playback:
+    get:
+      tags:
+        - Public Media
+      summary: Redirect on demand to a short-lived playback stream for verified public audio/video
+      operationId: redirectPublicPlayback
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '302':
+          description: Short-lived presigned audio/video URL. The redirect must not be cached.
+          headers:
+            Location:
+              schema:
+                type: string
+                format: uri
+            Cache-Control:
+              schema:
+                type: string
+                example: private, no-store
+        '403':
+          description: Media is not verified or not public
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Site or verified public audio/video not found
+          content:
+            text/plain:
+              schema:
+                type: string
+        '502':
+          description: Signing the playback URL failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: Media storage unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
 
   /public/media/{id}/stream-url:
     get:
       tags:
         - Public Media
       summary: Get short-lived stream URL for verified public media
-      description: Returns a short-lived presigned URL (TTL 5 minutes) for streaming audio/video attached to published content.
+      description: Returns a short-lived presigned URL (TTL 5 minutes) for verified public media attached to published content. The legacy /public/media/{id}/stream path has the same response.
       operationId: getPublicMediaStreamUrl
       parameters:
         - in: path
@@ -260,6 +330,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/StreamUrlResponse'
+        '400':
+          description: Invalid media UUID
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '403':
           description: Media is not verified or not public
           content:
@@ -267,7 +343,13 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
         '404':
-          description: Media asset not found
+          description: Clinic domain or media asset not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: Media storage unavailable
           content:
             application/json:
               schema:
@@ -281,7 +363,7 @@ paths:
       tags:
         - Admin Auth
       summary: Panel login
-      description: Authenticates a panel user (owner, therapist, receptionist) with email and password.
+      description: Authenticates a panel user and issues a host-only session cookie. The response body contains the user.
       operationId: loginAdmin
       requestBody:
         required: true
@@ -313,10 +395,11 @@ paths:
       tags:
         - Admin Auth
       summary: Panel logout
-      description: Terminates the current active panel session.
+      description: Revokes the selected session. Cookie credentials take precedence and browser logout requires a JSON request.
       operationId: logoutAdmin
       security:
         - SessionAuth: []
+        - PanelBearerAuth: []
       responses:
         '200':
           description: Logged out successfully
@@ -324,6 +407,14 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/MessageResponse'
+        '401':
+          description: Missing, invalid or expired session
+        '403':
+          description: Cross-site cookie logout rejected
+        '415':
+          description: Cookie logout requires application/json
+        '500':
+          description: Session revocation failed
 
   /admin/auth/me:
     get:
@@ -334,6 +425,7 @@ paths:
       operationId: getAdminMe
       security:
         - SessionAuth: []
+        - PanelBearerAuth: []
       responses:
         '200':
           description: Current user identity
@@ -1064,32 +1156,6 @@ paths:
                 $ref: '#/components/schemas/MediaListResponse'
 
   # ----------------------------------------------------
-  # ACCOUNT ENDPOINTS (Phase 3 Placeholder)
-  # ----------------------------------------------------
-  /account/profile:
-    get:
-      tags:
-        - Account
-      summary: Client / Buyer profile
-      description: Client profile scoped to the tenant (Phase 3).
-      operationId: getAccountProfile
-      security:
-        - BuyerAuth: []
-      responses:
-        '200':
-          description: Buyer profile
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/BuyerProfileResponse'
-        '401':
-          description: Unauthorized
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorResponse'
-
-  # ----------------------------------------------------
   # CALLBACK ENDPOINTS (Phase 1 Placeholder)
   # ----------------------------------------------------
   /callbacks/payments/zarinpal:
@@ -1789,13 +1855,19 @@ paths:
                 type: array
                 items:
                   $ref: '#/components/schemas/PublicCourseItem'
+        '404':
+          description: Clinic domain not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
 
   /public/courses/{slug}:
     get:
       tags:
         - Public Courses
       summary: Get course detail and syllabus
-      description: Returns course details and public syllabus outline.
+      description: Returns details and the public syllabus outline for a published course.
       operationId: getPublicCourse
       parameters:
         - in: path
@@ -1811,7 +1883,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/PublicCourseDetail'
         '404':
-          description: Course not found
+          description: Clinic domain or published course not found
           content:
             application/json:
               schema:
@@ -1826,6 +1898,7 @@ paths:
       operationId: initiateCourseCheckout
       security:
         - BuyerAuth: []
+        - BuyerBearerAuth: []
       parameters:
         - in: path
           name: slug
@@ -1932,7 +2005,7 @@ paths:
       tags:
         - Buyer Auth
       summary: Verify OTP code and establish session
-      description: Validates OTP code, provisions or retrieves buyer account, and sets buyer_session cookie.
+      description: Validates OTP code, provisions or retrieves buyer account, and sets the host-only buyer_session_token cookie.
       operationId: verifyBuyerOTP
       requestBody:
         required: true
@@ -1959,10 +2032,11 @@ paths:
       tags:
         - Buyer Auth
       summary: Terminate buyer session
-      description: Logs out the current buyer and clears buyer_session.
+      description: Revokes the selected buyer session. Cookie credentials take precedence and browser logout requires a JSON request.
       operationId: logoutBuyer
       security:
         - BuyerAuth: []
+        - BuyerBearerAuth: []
       responses:
         '200':
           description: Successfully logged out
@@ -1970,6 +2044,14 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/MessageResponse'
+        '401':
+          description: Missing, invalid or expired session
+        '403':
+          description: Cross-site cookie logout rejected
+        '415':
+          description: Cookie logout requires application/json
+        '500':
+          description: Session revocation failed
 
   /account/auth/me:
     get:
@@ -1979,15 +2061,27 @@ paths:
       operationId: getBuyerMe
       security:
         - BuyerAuth: []
+        - BuyerBearerAuth: []
       responses:
         '200':
           description: Current buyer identity
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                example: private, no-store
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/BuyerAccountMe'
         '401':
-          description: Unauthorized
+          description: Buyer session missing or invalid for this clinic
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Clinic domain not found
           content:
             application/json:
               schema:
@@ -2002,6 +2096,7 @@ paths:
       operationId: listMyCourses
       security:
         - BuyerAuth: []
+        - BuyerBearerAuth: []
       responses:
         '200':
           description: List of active entitlements
@@ -2012,6 +2107,43 @@ paths:
                 items:
                   $ref: '#/components/schemas/BuyerCourseEntitlementItem'
 
+  /account/courses/{courseId}:
+    get:
+      tags:
+        - Buyer Courses
+      summary: Get entitled course detail and syllabus
+      description: Returns full course metadata and ordered lesson syllabus for an authenticated buyer with an active entitlement, including archived courses.
+      operationId: getMyCourseDetail
+      security:
+        - BuyerAuth: []
+        - BuyerBearerAuth: []
+      parameters:
+        - in: path
+          name: courseId
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Entitled course metadata and lesson syllabus
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BuyerCourseDetail'
+        '403':
+          description: Entitlement missing, revoked, or course still in draft
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Course or clinic domain not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
   /account/courses/{courseId}/lessons/{lessonId}/stream:
     get:
       tags:
@@ -2021,6 +2153,7 @@ paths:
       operationId: getCourseLessonStreamUrl
       security:
         - BuyerAuth: []
+        - BuyerBearerAuth: []
       parameters:
         - in: path
           name: courseId
@@ -2417,10 +2550,18 @@ components:
       in: cookie
       name: session_token
       description: Server-side session token cookie for panel admins
+    PanelBearerAuth:
+      type: http
+      scheme: bearer
+      description: Existing panel credentials for server-side clients. Session issuance uses Set-Cookie.
+    BuyerBearerAuth:
+      type: http
+      scheme: bearer
+      description: Existing buyer credentials for server-side clients. Session issuance uses Set-Cookie.
     BuyerAuth:
       type: apiKey
       in: cookie
-      name: buyer_session
+      name: buyer_session_token
       description: Server-side session cookie for buyers/clients
 
   schemas:
@@ -2472,25 +2613,93 @@ components:
           example: 3
 
     # ---------------- Public Site ----------------
+    HomeSpecialtyCard:
+      type: object
+      required:
+        - title
+      properties:
+        title:
+          type: string
+          maxLength: 120
+        description:
+          type: string
+          maxLength: 300
+        tags:
+          type: array
+          maxItems: 4
+          items:
+            type: string
+            maxLength: 60
+        icon:
+          type: string
+          enum: [family, couple, child, individual, academic, medical, psychology]
+        badge:
+          type: string
+          maxLength: 40
+        topic:
+          type: string
+          maxLength: 80
+        featured:
+          type: boolean
+
+    HomeStatItem:
+      type: object
+      required:
+        - value
+        - label
+      properties:
+        value:
+          type: string
+          maxLength: 40
+        label:
+          type: string
+          maxLength: 80
+
     HomeProfile:
       type: object
       description: Optional plain-text content published on the clinic homepage. Omit on update to preserve existing content, or send an empty object to clear it.
       properties:
+        hero_badge:
+          type: string
+          maxLength: 160
+        hero_highlights:
+          type: array
+          maxItems: 4
+          items:
+            type: string
+            maxLength: 80
         introduction:
           type: string
           maxLength: 2000
+        about_heading:
+          type: string
+          maxLength: 160
+        about_media_id:
+          type: string
+          format: uuid
+          description: Verified public JPEG, PNG or WebP asset belonging to the same clinic for the About section.
         specialties:
           type: array
           maxItems: 8
           items:
             type: string
             maxLength: 120
+        specialty_cards:
+          type: array
+          maxItems: 6
+          items:
+            $ref: '#/components/schemas/HomeSpecialtyCard'
         credentials:
           type: array
           maxItems: 8
           items:
             type: string
             maxLength: 120
+        stats:
+          type: array
+          maxItems: 3
+          items:
+            $ref: '#/components/schemas/HomeStatItem'
         office_hours:
           type: string
           maxLength: 240
@@ -2499,6 +2708,42 @@ components:
           type: string
           format: uuid
           description: Verified public JPEG, PNG or WebP asset belonging to the same clinic.
+        cta_heading:
+          type: string
+          maxLength: 160
+        cta_description:
+          type: string
+          maxLength: 500
+        mobile_phone:
+          type: string
+          maxLength: 32
+        whatsapp:
+          type: string
+          maxLength: 240
+        about_hero_badge:
+          type: string
+          maxLength: 160
+        working_days_badge:
+          type: string
+          maxLength: 60
+        address_hint:
+          type: string
+          maxLength: 80
+        video_duration:
+          type: string
+          maxLength: 20
+        video_caption:
+          type: string
+          maxLength: 100
+        waze_url:
+          type: string
+          maxLength: 500
+        google_maps_url:
+          type: string
+          maxLength: 500
+        neshan_url:
+          type: string
+          maxLength: 500
 
     PublicSiteResponse:
       type: object
@@ -2532,6 +2777,8 @@ components:
           example: "تهران، خیابان ولیعصر"
         primary_color:
           type: string
+          deprecated: true
+          description: Legacy non-authoritative color field. Rendering uses palette_id; content updates may omit or reset this value without affecting template_id or palette_id.
           example: "#0284c7"
         logo_url:
           type: string
@@ -2575,11 +2822,7 @@ components:
       type: object
       required:
         - user
-        - token
       properties:
-        token:
-          type: string
-          example: "sess_6a7f8e9d0c..."
         user:
           $ref: '#/components/schemas/PanelUser'
 
@@ -2663,6 +2906,8 @@ components:
           type: string
         primary_color:
           type: string
+          deprecated: true
+          description: Legacy non-authoritative color field. Rendering uses palette_id; content updates may omit or reset this value without affecting template_id or palette_id.
         logo_media_id:
           type: string
           format: uuid
@@ -2756,21 +3001,6 @@ components:
           example: "md"
 
     # ---------------- Buyer / Account ----------------
-    BuyerProfileResponse:
-      type: object
-      required:
-        - id
-        - phone
-      properties:
-        id:
-          type: string
-          format: uuid
-        phone:
-          type: string
-        full_name:
-          type: string
-          nullable: true
-
     # ---------------- Public Workshops ----------------
     PublicWorkshopItem:
       type: object
@@ -2955,6 +3185,7 @@ components:
         - title
         - slug
         - seo_description
+        - is_featured
       properties:
         author_name:
           type: string
@@ -2989,6 +3220,7 @@ components:
         - slug
         - seo_description
         - content_blocks
+        - is_featured
       properties:
         author_name:
           type: string
@@ -3027,10 +3259,16 @@ components:
       properties:
         stream_url:
           type: string
+          format: uri
           example: "https://s3.parspack.com/media/audio.mp3?X-Amz-Signature=..."
         expires_in_seconds:
           type: integer
           example: 300
+        mime_type:
+          type: string
+        size_bytes:
+          type: integer
+          format: int64
 
     # ---------------- Admin Workshops ----------------
     AdminWorkshopItem:
@@ -3620,6 +3858,16 @@ components:
           type: string
         title:
           type: string
+        specialty_category:
+          type: string
+          enum: ['', family, child, individual]
+        supports_online:
+          type: boolean
+          default: true
+        next_available_slot_at:
+          type: string
+          format: date-time
+          nullable: true
         avatar_asset_id:
           type: string
           format: uuid
@@ -3649,6 +3897,12 @@ components:
           type: string
         bio:
           type: string
+        specialty_category:
+          type: string
+          enum: ['', family, child, individual]
+        supports_online:
+          type: boolean
+          default: true
         avatar_asset_id:
           type: string
           format: uuid
@@ -3702,6 +3956,10 @@ components:
         guest_phone:
           type: string
           example: '09123456789'
+        session_mode:
+          type: string
+          enum: [in_person, online]
+          default: in_person
         notes:
           type: string
           deprecated: true
@@ -3733,6 +3991,9 @@ components:
           type: string
         guest_lookup_hash:
           type: string
+        session_mode:
+          type: string
+          enum: [in_person, online]
         status:
           type: string
           enum: [pending, confirmed, cancelled, expired, completed]
@@ -3781,6 +4042,11 @@ components:
           type: string
         bio:
           type: string
+        specialty_category:
+          type: string
+          enum: ['', family, child, individual]
+        supports_online:
+          type: boolean
         avatar_asset_id:
           type: string
           format: uuid
@@ -3817,6 +4083,13 @@ components:
         bio:
           type: string
           default: ''
+        specialty_category:
+          type: string
+          enum: ['', family, child, individual]
+          default: ''
+        supports_online:
+          type: boolean
+          default: true
         avatar_asset_id:
           type: string
           format: uuid
@@ -3843,6 +4116,11 @@ components:
           type: string
         bio:
           type: string
+        specialty_category:
+          type: string
+          enum: ['', family, child, individual]
+        supports_online:
+          type: boolean
         avatar_asset_id:
           type: string
           format: uuid
@@ -4005,6 +4283,9 @@ components:
           type: string
         guest_phone:
           type: string
+        session_mode:
+          type: string
+          enum: [in_person, online]
         status:
           type: string
           enum: [pending, confirmed, cancelled, expired, completed]
@@ -4050,6 +4331,9 @@ components:
           type: string
         guest_phone:
           type: string
+        session_mode:
+          type: string
+          enum: [in_person, online]
         notes:
           type: string
         status:
@@ -4133,9 +4417,11 @@ components:
         - id
         - title
         - slug
+        - description
         - instructor_name
         - price_rials
         - status
+        - lessons_count
       properties:
         topic:
           type: string
@@ -4158,20 +4444,16 @@ components:
         cover_media_id:
           type: string
           format: uuid
-          nullable: true
+          description: Same-clinic verified public image. Omitted when unavailable. Resolve via the public image endpoint.
         status:
           type: string
           enum: [published]
         published_at:
           type: string
           format: date-time
-          nullable: true
         lessons_count:
           type: integer
-        total_lessons_count:
-          type: integer
-        total_duration_seconds:
-          type: integer
+          minimum: 0
 
     PublicCourseDetail:
       type: object
@@ -4179,6 +4461,7 @@ components:
         - id
         - title
         - slug
+        - description
         - instructor_name
         - price_rials
         - status
@@ -4205,14 +4488,13 @@ components:
         cover_media_id:
           type: string
           format: uuid
-          nullable: true
+          description: Same-clinic verified public image. Omitted when unavailable. Resolve via the public image endpoint.
         status:
           type: string
-          enum: [published, archived]
+          enum: [published]
         published_at:
           type: string
           format: date-time
-          nullable: true
         lessons:
           type: array
           items:
@@ -4223,6 +4505,7 @@ components:
       required:
         - id
         - title
+        - description
         - display_order
         - duration_seconds
         - is_free_preview
@@ -4344,10 +4627,14 @@ components:
     VerifyOTPResponse:
       type: object
       required:
-        - buyer
+        - account
+        - expires_at
       properties:
-        buyer:
+        account:
           $ref: '#/components/schemas/BuyerAccountMe'
+        expires_at:
+          type: string
+          format: date-time
 
     BuyerAccountMe:
       type: object
@@ -4397,6 +4684,59 @@ components:
         granted_at:
           type: string
           format: date-time
+
+    BuyerCourseDetail:
+      type: object
+      required:
+        - id
+        - title
+        - slug
+        - description
+        - instructor_name
+        - price_rials
+        - status
+        - entitlement_status
+        - granted_at
+        - lessons
+      properties:
+        topic:
+          type: string
+          maxLength: 80
+          description: موضوع عمومی اختیاری برای فیلتر آموزش همان مطب.
+        id:
+          type: string
+          format: uuid
+        title:
+          type: string
+        slug:
+          type: string
+        description:
+          type: string
+        instructor_name:
+          type: string
+        price_rials:
+          type: integer
+          format: int64
+        cover_media_id:
+          type: string
+          format: uuid
+          description: Same-clinic verified public image. Omitted when unavailable.
+        status:
+          type: string
+          enum: [published, archived]
+        published_at:
+          type: string
+          format: date-time
+        entitlement_status:
+          type: string
+          enum: [active, revoked]
+        granted_at:
+          type: string
+          format: date-time
+        lessons:
+          type: array
+          items:
+            $ref: '#/components/schemas/PublicLessonItem'
 
     # ---------------- Admin Courses & Lessons (Phase 3 - PSY-3.1) ----------------
     AdminCourseItem:

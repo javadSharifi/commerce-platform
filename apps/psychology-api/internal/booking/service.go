@@ -8,15 +8,21 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"regexp"
 	"strings"
 	"sync"
 	"time"
 
 	"psychology/api/internal/booking/bookingdb"
+	"psychology/api/internal/domain/domaindb"
+	"psychology/api/internal/platform/cache"
+	"psychology/api/internal/platform/db"
+	"psychology/api/internal/platform/tenantctx"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
@@ -25,6 +31,7 @@ var (
 	ErrSlotNotFound          = errors.New("booking: appointment slot not found")
 	ErrSlotNotAvailable      = errors.New("booking: appointment slot is not available")
 	ErrSlotInThePast         = errors.New("booking: cannot book or generate slot in the past")
+	ErrInvalidDateRange      = errors.New("booking: end date precedes start date")
 	ErrDateRangeTooLarge     = errors.New("booking: date range exceeds maximum allowed 30 days")
 	ErrInvalidWorkingHours   = errors.New("booking: start_time must be strictly before end_time")
 	ErrExceptionNotFound     = errors.New("booking: schedule exception not found")
@@ -33,10 +40,41 @@ var (
 	ErrAppointmentNotFound   = errors.New("booking: appointment not found")
 	ErrInvalidGuestName      = errors.New("booking: guest name cannot be empty")
 	ErrInvalidPhone          = errors.New("booking: invalid iranian mobile phone number")
-	ErrCannotCancel          = errors.New("booking: appointment cannot be cancelled in its current state")
-	ErrCannotCancelPastSlot  = errors.New("booking: cannot cancel appointment after session start time")
-	ErrRateLimitExceeded     = errors.New("booking: rate limit exceeded, please try again later")
+	ErrCannotCancel             = errors.New("booking: appointment cannot be cancelled in its current state")
+	ErrCannotCancelPastSlot     = errors.New("booking: cannot cancel appointment after session start time")
+	ErrRateLimitExceeded        = errors.New("booking: rate limit exceeded, please try again later")
+	ErrInvalidSessionMode       = errors.New("booking: invalid session mode (must be in_person or online)")
+	ErrOnlineSessionNotSupported = errors.New("booking: therapist does not offer online sessions")
+	ErrInvalidSpecialtyCategory  = errors.New("booking: invalid specialty_category")
+	ErrInvalidReviewRating       = errors.New("booking: rating must be between 1 and 5")
+	ErrInvalidReviewComment      = errors.New("booking: review comment cannot be empty")
+	ErrInvalidReviewStatus       = errors.New("booking: review status must be approved or rejected")
+	ErrReviewNotFound            = errors.New("booking: therapist review not found")
+	ErrReviewsUnsupported        = errors.New("booking: therapist reviews querier unavailable")
 )
+
+func NormalizeSpecialtyCategory(raw string) (string, error) {
+	cat := strings.TrimSpace(raw)
+	switch cat {
+	case "", "family", "child", "individual":
+		return cat, nil
+	default:
+		return "", ErrInvalidSpecialtyCategory
+	}
+}
+
+func NormalizeSessionMode(raw string) (string, error) {
+	mode := strings.TrimSpace(raw)
+	if mode == "" {
+		return "in_person", nil
+	}
+	switch mode {
+	case "in_person", "online":
+		return mode, nil
+	default:
+		return "", ErrInvalidSessionMode
+	}
+}
 
 var phoneRegex = regexp.MustCompile(`^09[0-9]{9}$`)
 
@@ -121,11 +159,17 @@ type Querier interface {
 }
 
 type Service struct {
-	scoped      bool
-	queries     Querier
-	tehranLoc   *time.Location
-	rateLimiter *RateLimiter
-	slotLocks   sync.Map
+	appointmentStore db.TenantTransactor
+	scoped           bool
+	queries          Querier
+	tehranLoc        *time.Location
+	rateLimiter      *RateLimiter
+	slotLocks        sync.Map
+}
+
+func (s *Service) WithAppointmentStore(store db.TenantTransactor) *Service {
+	s.appointmentStore = store
+	return s
 }
 
 func NewService(q Querier) *Service {
@@ -175,21 +219,28 @@ func formatTimeHMS(h, m, sec int) string {
 	return fmt.Sprintf("%02d:%02d:%02d", h, m, sec)
 }
 
-func timeStringToMicroseconds(s string) (int64, error) {
-	parts := strings.Split(s, ":")
-	if len(parts) < 2 {
-		return 0, fmt.Errorf("invalid time format: %s", s)
+func timeStringToMicroseconds(value string) (int64, error) {
+	if strings.Count(value, ":") == 1 {
+		value += ":00"
 	}
-	var h, m, sec int
-	fmt.Sscanf(parts[0], "%d", &h)
-	fmt.Sscanf(parts[1], "%d", &m)
-	if len(parts) >= 3 {
-		fmt.Sscanf(parts[2], "%d", &sec)
+	parsed, err := time.Parse("15:04:05", value)
+	if err != nil || parsed.Nanosecond() != 0 {
+		return 0, ErrInvalidWorkingHours
 	}
-	if h < 0 || h > 23 || m < 0 || m > 59 || sec < 0 || sec > 59 {
-		return 0, fmt.Errorf("time out of range: %s", s)
+	hour, minute, second := parsed.Clock()
+	return int64(hour*3600+minute*60+second) * 1000000, nil
+}
+
+func scheduleTimes(start, end string) (pgtype.Time, pgtype.Time, error) {
+	startMicros, err := timeStringToMicroseconds(start)
+	if err != nil {
+		return pgtype.Time{}, pgtype.Time{}, err
 	}
-	return int64(h*3600+m*60+sec) * 1000000, nil
+	endMicros, err := timeStringToMicroseconds(end)
+	if err != nil || startMicros >= endMicros {
+		return pgtype.Time{}, pgtype.Time{}, ErrInvalidWorkingHours
+	}
+	return pgtype.Time{Microseconds: startMicros, Valid: true}, pgtype.Time{Microseconds: endMicros, Valid: true}, nil
 }
 
 // GoWeekdayToDayOfWeek maps standard Go weekday (Sunday=0..Saturday=6) to Iran week order (Saturday=0..Friday=6)
@@ -217,6 +268,74 @@ func GoWeekdayToDayOfWeek(w time.Weekday) int16 {
 // Therapist Profile Management
 // ----------------------------------------------------
 
+type TherapistProfileDetails struct {
+	YearsExperience int      `json:"years_experience,omitempty"`
+	SpecialtyTags   []string `json:"specialty_tags,omitempty"`
+	ExpertiseAreas  []string `json:"expertise_areas,omitempty"`
+	Education       []string `json:"education,omitempty"`
+	Credentials     []string `json:"credentials,omitempty"`
+	Publications    []string `json:"publications,omitempty"`
+}
+
+func cleanProfileStringList(items []string, maxItems int) []string {
+	if len(items) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(items))
+	for _, raw := range items {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		out = append(out, trimmed)
+		if len(out) >= maxItems {
+			break
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func NormalizeProfileDetails(in *TherapistProfileDetails) (TherapistProfileDetails, []byte) {
+	if in == nil {
+		return TherapistProfileDetails{}, []byte("{}")
+	}
+	years := in.YearsExperience
+	if years < 0 {
+		years = 0
+	}
+	if years > 80 {
+		years = 80
+	}
+	normalized := TherapistProfileDetails{
+		YearsExperience: years,
+		SpecialtyTags:   cleanProfileStringList(in.SpecialtyTags, 12),
+		ExpertiseAreas:  cleanProfileStringList(in.ExpertiseAreas, 16),
+		Education:       cleanProfileStringList(in.Education, 12),
+		Credentials:     cleanProfileStringList(in.Credentials, 16),
+		Publications:    cleanProfileStringList(in.Publications, 24),
+	}
+	raw, err := json.Marshal(normalized)
+	if err != nil {
+		return TherapistProfileDetails{}, []byte("{}")
+	}
+	return normalized, raw
+}
+
+func ParseProfileDetails(raw []byte) TherapistProfileDetails {
+	if len(raw) == 0 {
+		return TherapistProfileDetails{}
+	}
+	var parsed TherapistProfileDetails
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return TherapistProfileDetails{}
+	}
+	normalized, _ := NormalizeProfileDetails(&parsed)
+	return normalized
+}
+
 type CreateTherapistInput struct {
 	UserID                 *uuid.UUID
 	Name                   string
@@ -226,12 +345,30 @@ type CreateTherapistInput struct {
 	AvatarAssetID          *uuid.UUID
 	SessionDurationMinutes int32
 	IsActive               bool
+	SpecialtyCategory      string
+	SupportsOnline         *bool
+	SupportsPhone          *bool
+	LicenseNumber          string
+	ProfileDetails         *TherapistProfileDetails
 }
 
 func (s *Service) CreateTherapist(ctx context.Context, tenantID uuid.UUID, in CreateTherapistInput) (*bookingdb.Therapist, error) {
 	if in.SessionDurationMinutes <= 0 {
 		in.SessionDurationMinutes = 45
 	}
+	cat, err := NormalizeSpecialtyCategory(in.SpecialtyCategory)
+	if err != nil {
+		return nil, err
+	}
+	supportsOnline := true
+	if in.SupportsOnline != nil {
+		supportsOnline = *in.SupportsOnline
+	}
+	supportsPhone := false
+	if in.SupportsPhone != nil {
+		supportsPhone = *in.SupportsPhone
+	}
+	_, profileBytes := NormalizeProfileDetails(in.ProfileDetails)
 	var uid pgtype.UUID
 	if in.UserID != nil {
 		uid = toPgUUID(*in.UserID)
@@ -251,6 +388,11 @@ func (s *Service) CreateTherapist(ctx context.Context, tenantID uuid.UUID, in Cr
 		AvatarAssetID:          avatarID,
 		SessionDurationMinutes: in.SessionDurationMinutes,
 		IsActive:               in.IsActive,
+		SpecialtyCategory:      cat,
+		SupportsOnline:         supportsOnline,
+		LicenseNumber:          strings.TrimSpace(in.LicenseNumber),
+		SupportsPhone:          supportsPhone,
+		ProfileDetails:         profileBytes,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("create therapist: %w", err)
@@ -288,6 +430,82 @@ func (s *Service) ListActiveTherapists(ctx context.Context, tenantID uuid.UUID) 
 	return s.queries.ListActiveTherapists(ctx, toPgUUID(tenantID))
 }
 
+type NextSlotTherapistLister interface {
+	ListActiveTherapistsWithNextSlot(ctx context.Context, tenantID pgtype.UUID) ([]bookingdb.ListActiveTherapistsWithNextSlotRow, error)
+}
+
+type PublicTherapistSummary struct {
+	ID                     uuid.UUID
+	Name                   string
+	Slug                   string
+	Title                  string
+	AvatarAssetID          *uuid.UUID
+	SessionDurationMinutes int32
+	SpecialtyCategory      string
+	SupportsOnline         bool
+	SupportsPhone          bool
+	LicenseNumber          string
+	NextAvailableSlotAt    *time.Time
+}
+
+func (s *Service) ListActiveTherapistsWithNextSlot(ctx context.Context, tenantID uuid.UUID) ([]PublicTherapistSummary, error) {
+	if lister, ok := s.queries.(NextSlotTherapistLister); ok {
+		rows, err := lister.ListActiveTherapistsWithNextSlot(ctx, toPgUUID(tenantID))
+		if err != nil {
+			return nil, err
+		}
+		res := make([]PublicTherapistSummary, 0, len(rows))
+		for _, r := range rows {
+			item := PublicTherapistSummary{
+				ID:                     fromPgUUID(r.ID),
+				Name:                   r.Name,
+				Slug:                   r.Slug,
+				Title:                  r.Title,
+				SessionDurationMinutes: r.SessionDurationMinutes,
+				SpecialtyCategory:      r.SpecialtyCategory,
+				SupportsOnline:         r.SupportsOnline,
+				SupportsPhone:          r.SupportsPhone,
+				LicenseNumber:          r.LicenseNumber,
+			}
+			if r.AvatarAssetID.Valid {
+				id := fromPgUUID(r.AvatarAssetID)
+				item.AvatarAssetID = &id
+			}
+			if r.NextAvailableSlotAt.Valid {
+				t := r.NextAvailableSlotAt.Time
+				item.NextAvailableSlotAt = &t
+			}
+			res = append(res, item)
+		}
+		return res, nil
+	}
+
+	rows, err := s.queries.ListActiveTherapists(ctx, toPgUUID(tenantID))
+	if err != nil {
+		return nil, err
+	}
+	res := make([]PublicTherapistSummary, 0, len(rows))
+	for _, r := range rows {
+		item := PublicTherapistSummary{
+			ID:                     fromPgUUID(r.ID),
+			Name:                   r.Name,
+			Slug:                   r.Slug,
+			Title:                  r.Title,
+			SessionDurationMinutes: r.SessionDurationMinutes,
+			SpecialtyCategory:      r.SpecialtyCategory,
+			SupportsOnline:         r.SupportsOnline,
+			SupportsPhone:          r.SupportsPhone,
+			LicenseNumber:          r.LicenseNumber,
+		}
+		if r.AvatarAssetID.Valid {
+			id := fromPgUUID(r.AvatarAssetID)
+			item.AvatarAssetID = &id
+		}
+		res = append(res, item)
+	}
+	return res, nil
+}
+
 type UpdateTherapistInput struct {
 	UserID                 *uuid.UUID
 	Name                   string
@@ -297,12 +515,30 @@ type UpdateTherapistInput struct {
 	AvatarAssetID          *uuid.UUID
 	SessionDurationMinutes int32
 	IsActive               bool
+	SpecialtyCategory      string
+	SupportsOnline         *bool
+	SupportsPhone          *bool
+	LicenseNumber          string
+	ProfileDetails         *TherapistProfileDetails
 }
 
 func (s *Service) UpdateTherapist(ctx context.Context, tenantID, therapistID uuid.UUID, in UpdateTherapistInput) (*bookingdb.Therapist, error) {
 	if in.SessionDurationMinutes <= 0 {
 		in.SessionDurationMinutes = 45
 	}
+	cat, err := NormalizeSpecialtyCategory(in.SpecialtyCategory)
+	if err != nil {
+		return nil, err
+	}
+	supportsOnline := true
+	if in.SupportsOnline != nil {
+		supportsOnline = *in.SupportsOnline
+	}
+	supportsPhone := false
+	if in.SupportsPhone != nil {
+		supportsPhone = *in.SupportsPhone
+	}
+	_, profileBytes := NormalizeProfileDetails(in.ProfileDetails)
 	var uid pgtype.UUID
 	if in.UserID != nil {
 		uid = toPgUUID(*in.UserID)
@@ -323,11 +559,245 @@ func (s *Service) UpdateTherapist(ctx context.Context, tenantID, therapistID uui
 		AvatarAssetID:          avatarID,
 		SessionDurationMinutes: in.SessionDurationMinutes,
 		IsActive:               in.IsActive,
+		SpecialtyCategory:      cat,
+		SupportsOnline:         supportsOnline,
+		LicenseNumber:          strings.TrimSpace(in.LicenseNumber),
+		SupportsPhone:          supportsPhone,
+		ProfileDetails:         profileBytes,
 	})
 	if err != nil {
 		return nil, ErrTherapistNotFound
 	}
 	return &th, nil
+}
+
+type TherapistReviewQuerier interface {
+	CreateTherapistReview(ctx context.Context, arg bookingdb.CreateTherapistReviewParams) (bookingdb.TherapistReview, error)
+	ListApprovedTherapistReviews(ctx context.Context, arg bookingdb.ListApprovedTherapistReviewsParams) ([]bookingdb.ListApprovedTherapistReviewsRow, error)
+	GetTherapistRatingSummary(ctx context.Context, arg bookingdb.GetTherapistRatingSummaryParams) (bookingdb.GetTherapistRatingSummaryRow, error)
+	ListAdminTherapistReviews(ctx context.Context, arg bookingdb.ListAdminTherapistReviewsParams) ([]bookingdb.ListAdminTherapistReviewsRow, error)
+	UpdateTherapistReviewStatus(ctx context.Context, arg bookingdb.UpdateTherapistReviewStatusParams) (bookingdb.TherapistReview, error)
+}
+
+type TherapistRatingSummary struct {
+	AverageRating float64 `json:"average_rating"`
+	ReviewCount   int64   `json:"review_count"`
+}
+
+type PublicTherapistReview struct {
+	ID         uuid.UUID `json:"id"`
+	AuthorName string    `json:"author_name"`
+	Rating     int16     `json:"rating"`
+	Comment    string    `json:"comment"`
+	CreatedAt  time.Time `json:"created_at"`
+}
+
+type CreateTherapistReviewInput struct {
+	TherapistID   uuid.UUID
+	TherapistSlug string
+	AuthorName    string
+	AuthorPhone   string
+	Rating        int16
+	Comment       string
+	ClientIP      string
+}
+
+func (s *Service) GetPublicTherapistReviewsAndSummary(ctx context.Context, tenantID, therapistID uuid.UUID, limit int32) (TherapistRatingSummary, []PublicTherapistReview, error) {
+	rq, ok := s.queries.(TherapistReviewQuerier)
+	if !ok {
+		return TherapistRatingSummary{}, nil, nil
+	}
+	if limit <= 0 || limit > 50 {
+		limit = 20
+	}
+	summaryRow, err := rq.GetTherapistRatingSummary(ctx, bookingdb.GetTherapistRatingSummaryParams{
+		TenantID:    toPgUUID(tenantID),
+		TherapistID: toPgUUID(therapistID),
+	})
+	if err != nil {
+		return TherapistRatingSummary{}, nil, err
+	}
+	rows, err := rq.ListApprovedTherapistReviews(ctx, bookingdb.ListApprovedTherapistReviewsParams{
+		TenantID:    toPgUUID(tenantID),
+		TherapistID: toPgUUID(therapistID),
+		Limit:       limit,
+	})
+	if err != nil {
+		return TherapistRatingSummary{}, nil, err
+	}
+	reviews := make([]PublicTherapistReview, 0, len(rows))
+	for _, r := range rows {
+		reviews = append(reviews, PublicTherapistReview{
+			ID:         fromPgUUID(r.ID),
+			AuthorName: r.AuthorName,
+			Rating:     r.Rating,
+			Comment:    r.Comment,
+			CreatedAt:  r.CreatedAt.Time,
+		})
+	}
+	return TherapistRatingSummary{
+		AverageRating: summaryRow.AverageRating,
+		ReviewCount:   summaryRow.ReviewCount,
+	}, reviews, nil
+}
+
+func (s *Service) CreatePublicTherapistReview(ctx context.Context, tenantID uuid.UUID, in CreateTherapistReviewInput, now time.Time) (*bookingdb.TherapistReview, error) {
+	if in.ClientIP != "" && s.rateLimiter != nil {
+		rateKey := tenantID.String() + ":review:" + in.ClientIP
+		if !s.rateLimiter.Allow(rateKey, now) {
+			return nil, ErrRateLimitExceeded
+		}
+	}
+
+	name := strings.TrimSpace(in.AuthorName)
+	if name == "" || len([]rune(name)) > 120 {
+		return nil, ErrInvalidGuestName
+	}
+	phone, err := NormalizePhone(in.AuthorPhone)
+	if err != nil {
+		return nil, err
+	}
+	if in.Rating < 1 || in.Rating > 5 {
+		return nil, ErrInvalidReviewRating
+	}
+	comment := strings.TrimSpace(in.Comment)
+	if comment == "" || len([]rune(comment)) > 2000 {
+		return nil, ErrInvalidReviewComment
+	}
+
+	run := func(bound *Service) (*bookingdb.TherapistReview, error) {
+		rq, ok := bound.queries.(TherapistReviewQuerier)
+		if !ok {
+			return nil, ErrReviewsUnsupported
+		}
+		var th *bookingdb.Therapist
+		var err error
+		if in.TherapistID != uuid.Nil {
+			th, err = bound.GetTherapistByID(ctx, tenantID, in.TherapistID)
+		} else if slug := strings.TrimSpace(in.TherapistSlug); slug != "" {
+			th, err = bound.GetTherapistBySlug(ctx, tenantID, slug)
+		} else {
+			return nil, ErrTherapistNotFound
+		}
+		if err != nil || !th.IsActive {
+			return nil, ErrTherapistNotFound
+		}
+		row, err := rq.CreateTherapistReview(ctx, bookingdb.CreateTherapistReviewParams{
+			TenantID:    toPgUUID(tenantID),
+			TherapistID: th.ID,
+			AuthorName:  name,
+			AuthorPhone: phone,
+			Rating:      in.Rating,
+			Comment:     comment,
+		})
+		if err != nil {
+			return nil, err
+		}
+		return &row, nil
+	}
+
+	if s.appointmentStore == nil {
+		return run(s)
+	}
+	if id, ok := tenantctx.ID(ctx); !ok || id != tenantID {
+		return nil, db.ErrNoTenant
+	}
+	var created *bookingdb.TherapistReview
+	err = s.appointmentStore.WithTenantTx(ctx, func(tx pgx.Tx, id uuid.UUID) error {
+		bound := &Service{queries: bookingdb.New(tx), scoped: true}
+		var err error
+		created, err = run(bound)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return created, nil
+}
+
+func (s *Service) ListAdminTherapistReviews(ctx context.Context, tenantID uuid.UUID, therapistID *uuid.UUID, status string, limit int32) ([]bookingdb.ListAdminTherapistReviewsRow, error) {
+	rq, ok := s.queries.(TherapistReviewQuerier)
+	if !ok {
+		return nil, ErrReviewsUnsupported
+	}
+	if limit <= 0 || limit > 100 {
+		limit = 50
+	}
+	var tid pgtype.UUID
+	if therapistID != nil {
+		tid = toPgUUID(*therapistID)
+	}
+	return rq.ListAdminTherapistReviews(ctx, bookingdb.ListAdminTherapistReviewsParams{
+		TenantID: toPgUUID(tenantID),
+		Column2:  tid,
+		Column3:  strings.TrimSpace(status),
+		Limit:    limit,
+	})
+}
+
+func (s *Service) ModerateTherapistReview(ctx context.Context, tenantID, reviewID uuid.UUID, status string) (*bookingdb.TherapistReview, error) {
+	cleanStatus := strings.TrimSpace(status)
+	if cleanStatus != "approved" && cleanStatus != "rejected" {
+		return nil, ErrInvalidReviewStatus
+	}
+
+	run := func(bound *Service, tx pgx.Tx) (*bookingdb.TherapistReview, error) {
+		rq, ok := bound.queries.(TherapistReviewQuerier)
+		if !ok {
+			return nil, ErrReviewsUnsupported
+		}
+		updated, err := rq.UpdateTherapistReviewStatus(ctx, bookingdb.UpdateTherapistReviewStatusParams{
+			TenantID: toPgUUID(tenantID),
+			ID:       toPgUUID(reviewID),
+			Status:   cleanStatus,
+		})
+		if err != nil {
+			return nil, ErrReviewNotFound
+		}
+		if tx != nil {
+			th, thErr := bound.GetTherapistByID(ctx, tenantID, fromPgUUID(updated.TherapistID))
+			if thErr == nil {
+				paths := []string{
+					"/",
+					"/therapists",
+					"/therapists/" + fromPgUUID(th.ID).String(),
+					"/therapists/" + url.PathEscape(th.Slug),
+				}
+				domains, dErr := domaindb.New(tx).ListDomainsByTenant(ctx, toPgUUID(tenantID))
+				if dErr != nil {
+					return nil, dErr
+				}
+				hosts := make([]string, 0, len(domains))
+				for _, d := range domains {
+					if d.IsVerified {
+						hosts = append(hosts, d.Host)
+					}
+				}
+				if err := cache.InsertCacheInvalidationEventsForHosts(ctx, tx, tenantID, "therapist.review.updated", hosts, paths); err != nil {
+					return nil, err
+				}
+			}
+		}
+		return &updated, nil
+	}
+
+	if s.appointmentStore == nil {
+		return run(s, nil)
+	}
+	if id, ok := tenantctx.ID(ctx); !ok || id != tenantID {
+		return nil, db.ErrNoTenant
+	}
+	var updated *bookingdb.TherapistReview
+	err := s.appointmentStore.WithTenantTx(ctx, func(tx pgx.Tx, _ uuid.UUID) error {
+		bound := &Service{queries: bookingdb.New(tx), scoped: true}
+		var err error
+		updated, err = run(bound, tx)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return updated, nil
 }
 
 func (s *Service) DeleteTherapist(ctx context.Context, tenantID, therapistID uuid.UUID) error {
@@ -349,71 +819,44 @@ type WorkingHourInput struct {
 }
 
 func (s *Service) ListWorkingHours(ctx context.Context, tenantID, therapistID uuid.UUID) ([]bookingdb.TherapistWorkingHour, error) {
-	return s.queries.ListWorkingHoursByTherapist(ctx, bookingdb.ListWorkingHoursByTherapistParams{
-		TenantID:    toPgUUID(tenantID),
-		TherapistID: toPgUUID(therapistID),
+	return withCalendar(ctx, s, tenantID, therapistID, false, func(c calendar) ([]bookingdb.TherapistWorkingHour, error) {
+		return c.ListWorkingHoursByTherapist(ctx, bookingdb.ListWorkingHoursByTherapistParams{
+			TenantID: c.therapist.TenantID, TherapistID: c.therapist.ID,
+		})
 	})
 }
 
 func (s *Service) SetWorkingHours(ctx context.Context, tenantID, therapistID uuid.UUID, items []WorkingHourInput) ([]bookingdb.TherapistWorkingHour, error) {
-	// 1. Verify therapist exists
-	_, err := s.GetTherapistByID(ctx, tenantID, therapistID)
-	if err != nil {
-		return nil, err
-	}
-
-	// 2. Validate hours
-	for _, it := range items {
-		startMicros, err := timeStringToMicroseconds(it.StartTime)
-		if err != nil {
-			return nil, err
-		}
-		endMicros, err := timeStringToMicroseconds(it.EndTime)
-		if err != nil {
-			return nil, err
-		}
-		if startMicros >= endMicros {
+	hours := make([]bookingdb.CreateWorkingHourParams, 0, len(items))
+	for _, item := range items {
+		start, end, err := scheduleTimes(item.StartTime, item.EndTime)
+		if err != nil || item.DayOfWeek < 0 || item.DayOfWeek > 6 {
 			return nil, ErrInvalidWorkingHours
 		}
-	}
-
-	// 3. Clear existing and rewrite
-	if err := s.queries.DeleteWorkingHoursByTherapist(ctx, bookingdb.DeleteWorkingHoursByTherapistParams{
-		TenantID:    toPgUUID(tenantID),
-		TherapistID: toPgUUID(therapistID),
-	}); err != nil {
-		return nil, fmt.Errorf("delete working hours: %w", err)
-	}
-
-	results := make([]bookingdb.TherapistWorkingHour, 0, len(items))
-	for _, it := range items {
-		startMicros, _ := timeStringToMicroseconds(it.StartTime)
-		endMicros, _ := timeStringToMicroseconds(it.EndTime)
-
-		wh, err := s.queries.CreateWorkingHour(ctx, bookingdb.CreateWorkingHourParams{
-			TenantID:    toPgUUID(tenantID),
-			TherapistID: toPgUUID(therapistID),
-			DayOfWeek:   it.DayOfWeek,
-			StartTime:   pgtype.Time{Microseconds: startMicros, Valid: true},
-			EndTime:     pgtype.Time{Microseconds: endMicros, Valid: true},
-			IsActive:    it.IsActive,
+		hours = append(hours, bookingdb.CreateWorkingHourParams{
+			TenantID: toPgUUID(tenantID), TherapistID: toPgUUID(therapistID), DayOfWeek: item.DayOfWeek,
+			StartTime: start, EndTime: end, IsActive: item.IsActive,
 		})
-		if err != nil {
-			return nil, fmt.Errorf("create working hour: %w", err)
-		}
-		results = append(results, wh)
 	}
-
-	// 4. Invalidate future available slots
-	// Deletes only available future slots; reserved/booked slots are left intact
-	nowUTC := time.Now().UTC()
-	_ = s.queries.DeleteFutureAvailableSlots(ctx, bookingdb.DeleteFutureAvailableSlotsParams{
-		TenantID:    toPgUUID(tenantID),
-		TherapistID: toPgUUID(therapistID),
-		StartsAt:    toPgTimestamptz(nowUTC),
+	return withCalendar(ctx, s, tenantID, therapistID, true, func(c calendar) ([]bookingdb.TherapistWorkingHour, error) {
+		if err := c.DeleteWorkingHoursByTherapist(ctx, bookingdb.DeleteWorkingHoursByTherapistParams{
+			TenantID: c.therapist.TenantID, TherapistID: c.therapist.ID,
+		}); err != nil {
+			return nil, fmt.Errorf("delete working hours: %w", err)
+		}
+		results := make([]bookingdb.TherapistWorkingHour, 0, len(hours))
+		for _, params := range hours {
+			hour, err := c.CreateWorkingHour(ctx, params)
+			if err != nil {
+				return nil, fmt.Errorf("create working hour: %w", err)
+			}
+			results = append(results, hour)
+		}
+		if err := c.invalidateSlots(ctx, pgtype.Timestamptz{}, pgtype.Timestamptz{}); err != nil {
+			return nil, err
+		}
+		return results, nil
 	})
-
-	return results, nil
 }
 
 type ScheduleExceptionInput struct {
@@ -425,86 +868,57 @@ type ScheduleExceptionInput struct {
 }
 
 func (s *Service) ListScheduleExceptions(ctx context.Context, tenantID, therapistID uuid.UUID) ([]bookingdb.TherapistScheduleException, error) {
-	return s.queries.ListScheduleExceptionsByTherapist(ctx, bookingdb.ListScheduleExceptionsByTherapistParams{
-		TenantID:    toPgUUID(tenantID),
-		TherapistID: toPgUUID(therapistID),
+	return withCalendar(ctx, s, tenantID, therapistID, false, func(c calendar) ([]bookingdb.TherapistScheduleException, error) {
+		return c.ListScheduleExceptionsByTherapist(ctx, bookingdb.ListScheduleExceptionsByTherapistParams{
+			TenantID: c.therapist.TenantID, TherapistID: c.therapist.ID,
+		})
 	})
 }
 
 func (s *Service) CreateScheduleException(ctx context.Context, tenantID, therapistID uuid.UUID, in ScheduleExceptionInput) (*bookingdb.TherapistScheduleException, error) {
-	_, err := s.GetTherapistByID(ctx, tenantID, therapistID)
-	if err != nil {
-		return nil, err
-	}
-
-	var startTimePg, endTimePg pgtype.Time
-	if !in.IsUnavailable && in.StartTime != "" && in.EndTime != "" {
-		sMicros, err := timeStringToMicroseconds(in.StartTime)
+	var start, end pgtype.Time
+	if !in.IsUnavailable || in.StartTime != "" || in.EndTime != "" {
+		var err error
+		start, end, err = scheduleTimes(in.StartTime, in.EndTime)
 		if err != nil {
 			return nil, err
 		}
-		eMicros, err := timeStringToMicroseconds(in.EndTime)
+	}
+	return withCalendar(ctx, s, tenantID, therapistID, true, func(c calendar) (*bookingdb.TherapistScheduleException, error) {
+		ex, err := c.CreateScheduleException(ctx, bookingdb.CreateScheduleExceptionParams{
+			TenantID: c.therapist.TenantID, TherapistID: c.therapist.ID,
+			Date: pgtype.Date{Time: in.Date, Valid: true}, IsUnavailable: in.IsUnavailable,
+			StartTime: start, EndTime: end, Reason: in.Reason,
+		})
 		if err != nil {
+			return nil, fmt.Errorf("create schedule exception: %w", err)
+		}
+		if err := c.invalidateExceptionDay(ctx, ex.Date.Time, s.tehranLoc); err != nil {
 			return nil, err
 		}
-		if sMicros >= eMicros {
-			return nil, ErrInvalidWorkingHours
-		}
-		startTimePg = pgtype.Time{Microseconds: sMicros, Valid: true}
-		endTimePg = pgtype.Time{Microseconds: eMicros, Valid: true}
-	}
-
-	ex, err := s.queries.CreateScheduleException(ctx, bookingdb.CreateScheduleExceptionParams{
-		TenantID:      toPgUUID(tenantID),
-		TherapistID:   toPgUUID(therapistID),
-		Date:          pgtype.Date{Time: in.Date, Valid: true},
-		IsUnavailable: in.IsUnavailable,
-		StartTime:     startTimePg,
-		EndTime:       endTimePg,
-		Reason:        in.Reason,
+		return &ex, nil
 	})
-	if err != nil {
-		return nil, fmt.Errorf("create schedule exception: %w", err)
-	}
-
-	// Clean up future available slots
-	nowUTC := time.Now().UTC()
-	_ = s.queries.DeleteFutureAvailableSlots(ctx, bookingdb.DeleteFutureAvailableSlotsParams{
-		TenantID:    toPgUUID(tenantID),
-		TherapistID: toPgUUID(therapistID),
-		StartsAt:    toPgTimestamptz(nowUTC),
-	})
-
-	return &ex, nil
 }
 
 func (s *Service) DeleteScheduleException(ctx context.Context, tenantID, therapistID, exceptionID uuid.UUID) error {
-	ex, err := s.queries.GetScheduleExceptionByID(ctx, bookingdb.GetScheduleExceptionByIDParams{
-		TenantID: toPgUUID(tenantID),
-		ID:       toPgUUID(exceptionID),
+	_, err := withCalendar(ctx, s, tenantID, therapistID, true, func(c calendar) (struct{}, error) {
+		ex, err := c.GetScheduleExceptionByID(ctx, bookingdb.GetScheduleExceptionByIDParams{
+			TenantID: c.therapist.TenantID, ID: toPgUUID(exceptionID),
+		})
+		if errors.Is(err, pgx.ErrNoRows) || (err == nil && ex.TherapistID != c.therapist.ID) {
+			return struct{}{}, ErrExceptionNotFound
+		}
+		if err != nil {
+			return struct{}{}, fmt.Errorf("load schedule exception: %w", err)
+		}
+		if err := c.DeleteScheduleException(ctx, bookingdb.DeleteScheduleExceptionParams{
+			TenantID: c.therapist.TenantID, ID: ex.ID,
+		}); err != nil {
+			return struct{}{}, fmt.Errorf("delete schedule exception: %w", err)
+		}
+		return struct{}{}, c.invalidateExceptionDay(ctx, ex.Date.Time, s.tehranLoc)
 	})
-	if err != nil {
-		return ErrExceptionNotFound
-	}
-	if fromPgUUID(ex.TherapistID) != therapistID {
-		return ErrExceptionNotFound
-	}
-
-	if err := s.queries.DeleteScheduleException(ctx, bookingdb.DeleteScheduleExceptionParams{
-		TenantID: toPgUUID(tenantID),
-		ID:       toPgUUID(exceptionID),
-	}); err != nil {
-		return err
-	}
-
-	nowUTC := time.Now().UTC()
-	_ = s.queries.DeleteFutureAvailableSlots(ctx, bookingdb.DeleteFutureAvailableSlotsParams{
-		TenantID:    toPgUUID(tenantID),
-		TherapistID: toPgUUID(therapistID),
-		StartsAt:    toPgTimestamptz(nowUTC),
-	})
-
-	return nil
+	return err
 }
 
 // ----------------------------------------------------
@@ -517,166 +931,20 @@ type GenerateSlotsResult struct {
 }
 
 func (s *Service) GenerateSlots(ctx context.Context, tenantID, therapistID uuid.UUID, fromDate, toDate time.Time) (*GenerateSlotsResult, error) {
-	// 1. Validate date range (max 30 days)
-	if toDate.Sub(fromDate) > 31*24*time.Hour {
+	from := calendarTime(fromDate.In(s.tehranLoc), 0)
+	to := calendarTime(toDate.In(s.tehranLoc), 0)
+	if to.Before(from) {
+		return nil, ErrInvalidDateRange
+	}
+	if to.After(from.AddDate(0, 0, 29)) {
 		return nil, ErrDateRangeTooLarge
 	}
-
-	th, err := s.GetTherapistByID(ctx, tenantID, therapistID)
-	if err != nil {
-		return nil, err
-	}
-	if !th.IsActive {
-		return nil, ErrTherapistInactive
-	}
-
-	duration := time.Duration(th.SessionDurationMinutes) * time.Minute
-	if duration <= 0 {
-		duration = 45 * time.Minute
-	}
-
-	// 2. Load working hours
-	workingHours, err := s.queries.ListWorkingHoursByTherapist(ctx, bookingdb.ListWorkingHoursByTherapistParams{
-		TenantID:    toPgUUID(tenantID),
-		TherapistID: toPgUUID(therapistID),
-	})
-	if err != nil {
-		return nil, fmt.Errorf("list working hours: %w", err)
-	}
-
-	// Map working hours by DayOfWeek
-	hoursByDay := make(map[int16][]bookingdb.TherapistWorkingHour)
-	for _, wh := range workingHours {
-		if wh.IsActive {
-			hoursByDay[wh.DayOfWeek] = append(hoursByDay[wh.DayOfWeek], wh)
+	return withCalendar(ctx, s, tenantID, therapistID, true, func(c calendar) (*GenerateSlotsResult, error) {
+		if !c.therapist.IsActive {
+			return nil, ErrTherapistInactive
 		}
-	}
-
-	// 3. Load schedule exceptions
-	exceptions, err := s.queries.ListScheduleExceptionsByTherapist(ctx, bookingdb.ListScheduleExceptionsByTherapistParams{
-		TenantID:    toPgUUID(tenantID),
-		TherapistID: toPgUUID(therapistID),
+		return c.generate(ctx, from, to)
 	})
-	if err != nil {
-		return nil, fmt.Errorf("list exceptions: %w", err)
-	}
-
-	exceptionsByDate := make(map[string][]bookingdb.TherapistScheduleException)
-	for _, ex := range exceptions {
-		dateStr := ex.Date.Time.Format("2006-01-02")
-		exceptionsByDate[dateStr] = append(exceptionsByDate[dateStr], ex)
-	}
-
-	// 4. Load existing slots in the range to avoid duplicate entries
-	existingSlots, err := s.queries.ListSlotsByTherapist(ctx, bookingdb.ListSlotsByTherapistParams{
-		TenantID:    toPgUUID(tenantID),
-		TherapistID: toPgUUID(therapistID),
-		StartsAt:    toPgTimestamptz(fromDate),
-		EndsAt:      toPgTimestamptz(toDate.AddDate(0, 0, 1)),
-	})
-	if err != nil {
-		return nil, fmt.Errorf("list existing slots: %w", err)
-	}
-
-	existingSlotMap := make(map[int64]bool)
-	for _, slot := range existingSlots {
-		existingSlotMap[slot.StartsAt.Time.Unix()] = true
-	}
-
-	nowUTC := time.Now().UTC()
-	result := &GenerateSlotsResult{}
-
-	// Convert fromDate to Tehran day start
-	curTehran := time.Date(fromDate.In(s.tehranLoc).Year(), fromDate.In(s.tehranLoc).Month(), fromDate.In(s.tehranLoc).Day(), 0, 0, 0, 0, s.tehranLoc)
-	endTehran := time.Date(toDate.In(s.tehranLoc).Year(), toDate.In(s.tehranLoc).Month(), toDate.In(s.tehranLoc).Day(), 23, 59, 59, 0, s.tehranLoc)
-
-	for !curTehran.After(endTehran) {
-		dateStr := curTehran.Format("2006-01-02")
-		dayExceptions := exceptionsByDate[dateStr]
-
-		// Check full-day unavailable exception
-		isFullDayBlocked := false
-		for _, ex := range dayExceptions {
-			if ex.IsUnavailable && !ex.StartTime.Valid {
-				isFullDayBlocked = true
-				break
-			}
-		}
-
-		if !isFullDayBlocked {
-			dayOfWeek := GoWeekdayToDayOfWeek(curTehran.Weekday())
-			whs := hoursByDay[dayOfWeek]
-
-			for _, wh := range whs {
-				sh, sm, ss := parseMicrosecondsToTime(wh.StartTime.Microseconds)
-				eh, em, es := parseMicrosecondsToTime(wh.EndTime.Microseconds)
-
-				windowStart := time.Date(curTehran.Year(), curTehran.Month(), curTehran.Day(), sh, sm, ss, 0, s.tehranLoc)
-				windowEnd := time.Date(curTehran.Year(), curTehran.Month(), curTehran.Day(), eh, em, es, 0, s.tehranLoc)
-
-				for slotStart := windowStart; !slotStart.Add(duration).After(windowEnd); slotStart = slotStart.Add(duration) {
-					slotEnd := slotStart.Add(duration)
-					slotStartUTC := slotStart.UTC()
-					slotEndUTC := slotEnd.UTC()
-
-					// Skip slots in the past
-					if slotStartUTC.Before(nowUTC) {
-						result.SkippedCount++
-						continue
-					}
-
-					// Check partial exceptions
-					isBlockedByException := false
-					for _, ex := range dayExceptions {
-						if ex.StartTime.Valid && ex.EndTime.Valid {
-							exSh, exSm, exSs := parseMicrosecondsToTime(ex.StartTime.Microseconds)
-							exEh, exEm, exEs := parseMicrosecondsToTime(ex.EndTime.Microseconds)
-							exStart := time.Date(curTehran.Year(), curTehran.Month(), curTehran.Day(), exSh, exSm, exSs, 0, s.tehranLoc)
-							exEnd := time.Date(curTehran.Year(), curTehran.Month(), curTehran.Day(), exEh, exEm, exEs, 0, s.tehranLoc)
-
-							// Overlap check
-							if slotStart.Before(exEnd) && slotEnd.After(exStart) {
-								isBlockedByException = true
-								break
-							}
-						}
-					}
-
-					if isBlockedByException {
-						result.SkippedCount++
-						continue
-					}
-
-					// Check existing slot collision
-					if existingSlotMap[slotStartUTC.Unix()] {
-						result.SkippedCount++
-						continue
-					}
-
-					// Create slot
-					_, err := s.queries.CreateAppointmentSlot(ctx, bookingdb.CreateAppointmentSlotParams{
-						TenantID:    toPgUUID(tenantID),
-						TherapistID: toPgUUID(therapistID),
-						StartsAt:    toPgTimestamptz(slotStartUTC),
-						EndsAt:      toPgTimestamptz(slotEndUTC),
-						Status:      "available",
-					})
-					if err != nil {
-						// Likely unique conflict, skip
-						result.SkippedCount++
-						continue
-					}
-
-					existingSlotMap[slotStartUTC.Unix()] = true
-					result.GeneratedCount++
-				}
-			}
-		}
-
-		curTehran = curTehran.AddDate(0, 0, 1)
-	}
-
-	return result, nil
 }
 
 func (s *Service) ListAvailableSlots(ctx context.Context, tenantID, therapistID uuid.UUID, fromDate time.Time) ([]bookingdb.AppointmentSlot, error) {
@@ -696,11 +964,11 @@ func (s *Service) ListAvailableSlots(ctx context.Context, tenantID, therapistID 
 }
 
 func (s *Service) ListSlots(ctx context.Context, tenantID, therapistID uuid.UUID, from, to time.Time) ([]bookingdb.AppointmentSlot, error) {
-	return s.queries.ListSlotsByTherapist(ctx, bookingdb.ListSlotsByTherapistParams{
-		TenantID:    toPgUUID(tenantID),
-		TherapistID: toPgUUID(therapistID),
-		StartsAt:    toPgTimestamptz(from),
-		EndsAt:      toPgTimestamptz(to),
+	return withCalendar(ctx, s, tenantID, therapistID, false, func(c calendar) ([]bookingdb.AppointmentSlot, error) {
+		return c.ListSlotsByTherapist(ctx, bookingdb.ListSlotsByTherapistParams{
+			TenantID: c.therapist.TenantID, TherapistID: c.therapist.ID,
+			StartsAt: toPgTimestamptz(from), EndsAt: toPgTimestamptz(to),
+		})
 	})
 }
 
@@ -713,7 +981,8 @@ type CreatePublicAppointmentInput struct {
 	SlotID      uuid.UUID
 	GuestName   string
 	GuestPhone  string
-	Notes       string
+	SessionMode string
+	Notes       string // Legacy callers can still send this field. It is ignored.
 	ClientIP    string
 }
 
@@ -724,6 +993,7 @@ type AppointmentResult struct {
 	GuestName       string    `json:"guest_name"`
 	GuestLookupHash string    `json:"guest_lookup_hash"`
 	Status          string    `json:"status"`
+	SessionMode     string    `json:"session_mode"`
 	ExpiresAt       time.Time `json:"expires_at"`
 	StartsAt        time.Time `json:"starts_at"`
 	EndsAt          time.Time `json:"ends_at"`
@@ -747,7 +1017,35 @@ func (s *Service) CreatePublicAppointment(ctx context.Context, tenantID uuid.UUI
 	if err != nil {
 		return nil, err
 	}
+	mode, err := NormalizeSessionMode(in.SessionMode)
+	if err != nil {
+		return nil, err
+	}
+	in.GuestName, in.GuestPhone, in.SessionMode = name, phone, mode
 
+	if s.appointmentStore == nil {
+		return s.createPublicAppointment(ctx, tenantID, in, now, nil)
+	}
+	if id, ok := tenantctx.ID(ctx); !ok || id != tenantID {
+		return nil, db.ErrNoTenant
+	}
+	var result *AppointmentResult
+	err = s.appointmentStore.WithTenantTx(ctx, func(tx pgx.Tx, id uuid.UUID) error {
+		q := bookingdb.New(tx)
+		bound := &Service{queries: q, scoped: true}
+		var err error
+		result, err = bound.createPublicAppointment(ctx, id, in, now, q.ReserveFutureAppointmentSlot)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+func (s *Service) createPublicAppointment(ctx context.Context, tenantID uuid.UUID, in CreatePublicAppointmentInput, now time.Time,
+	reserve func(context.Context, bookingdb.ReserveFutureAppointmentSlotParams) (bookingdb.AppointmentSlot, error),
+) (*AppointmentResult, error) {
 	// Verify therapist exists and is active
 	th, err := s.GetTherapistByID(ctx, tenantID, in.TherapistID)
 	if err != nil {
@@ -756,19 +1054,30 @@ func (s *Service) CreatePublicAppointment(ctx context.Context, tenantID uuid.UUI
 	if !th.IsActive {
 		return nil, ErrTherapistInactive
 	}
+	mode, err := NormalizeSessionMode(in.SessionMode)
+	if err != nil {
+		return nil, err
+	}
+	if mode == "online" && !th.SupportsOnline {
+		return nil, ErrOnlineSessionNotSupported
+	}
 
-	// Concurrency lock per slot
-	slotMu := s.getSlotLock(in.SlotID)
-	slotMu.Lock()
-	defer slotMu.Unlock()
+	if !s.scoped {
+		slotMu := s.getSlotLock(in.SlotID)
+		slotMu.Lock()
+		defer slotMu.Unlock()
+	}
 
 	// 1. Lock slot row in database
 	slot, err := s.queries.GetAppointmentSlotByIDForUpdate(ctx, bookingdb.GetAppointmentSlotByIDForUpdateParams{
 		TenantID: toPgUUID(tenantID),
 		ID:       toPgUUID(in.SlotID),
 	})
-	if err != nil {
+	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrSlotNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("lock slot: %w", err)
 	}
 	if fromPgUUID(slot.TherapistID) != in.TherapistID {
 		return nil, ErrSlotNotFound
@@ -784,26 +1093,39 @@ func (s *Service) CreatePublicAppointment(ctx context.Context, tenantID uuid.UUI
 		return nil, ErrSlotNotAvailable
 	}
 
-	// 4. Compute 2-hour pending TTL: min(now + 2h, slot.starts_at)
-	expiresAt := now.Add(2 * time.Hour)
-	if expiresAt.After(slot.StartsAt.Time) {
-		expiresAt = slot.StartsAt.Time
-	}
-
-	// 5. Generate secure guest lookup token
 	lookupHash, err := GenerateLookupHash()
 	if err != nil {
 		return nil, fmt.Errorf("generate lookup hash: %w", err)
 	}
 
-	// 6. Transition slot to reserved
-	_, err = s.queries.UpdateSlotStatus(ctx, bookingdb.UpdateSlotStatusParams{
-		TenantID: toPgUUID(tenantID),
-		ID:       toPgUUID(in.SlotID),
-		Status:   "reserved",
-	})
+	holdAt := now
+	if reserve != nil {
+		var held bookingdb.AppointmentSlot
+		held, err = reserve(ctx, bookingdb.ReserveFutureAppointmentSlotParams{
+			TenantID: toPgUUID(tenantID), ID: slot.ID, TherapistID: slot.TherapistID,
+			RequestedAt: toPgTimestamptz(now),
+		})
+		// The locked slot was available. Its start can still pass while the request waits.
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrSlotInThePast
+		}
+		if err == nil && held.UpdatedAt.Time.After(holdAt) {
+			holdAt = held.UpdatedAt.Time
+		}
+	} else {
+		_, err = s.queries.UpdateSlotStatus(ctx, bookingdb.UpdateSlotStatusParams{
+			TenantID: toPgUUID(tenantID), ID: slot.ID, Status: "reserved",
+		})
+	}
 	if err != nil {
 		return nil, fmt.Errorf("reserve slot: %w", err)
+	}
+	if !slot.StartsAt.Time.After(holdAt) {
+		return nil, ErrSlotInThePast
+	}
+	expiresAt := holdAt.Add(2 * time.Hour)
+	if expiresAt.After(slot.StartsAt.Time) {
+		expiresAt = slot.StartsAt.Time
 	}
 
 	// 7. Insert appointment record
@@ -812,14 +1134,19 @@ func (s *Service) CreatePublicAppointment(ctx context.Context, tenantID uuid.UUI
 		TherapistID:     toPgUUID(in.TherapistID),
 		SlotID:          toPgUUID(in.SlotID),
 		Status:          "pending",
-		GuestName:       name,
-		GuestPhone:      phone,
+		GuestName:       in.GuestName,
+		GuestPhone:      in.GuestPhone,
 		GuestLookupHash: lookupHash,
 		Notes:           "",
 		ExpiresAt:       toPgTimestamptz(expiresAt),
+		SessionMode:     mode,
 	})
 	if err != nil {
 		if s.scoped {
+			var pgErr *pgconn.PgError
+			if errors.As(err, &pgErr) && pgErr.Code == "23505" && pgErr.ConstraintName == "appointments_active_slot_uq" {
+				return nil, ErrSlotNotAvailable
+			}
 			return nil, fmt.Errorf("create appointment: %w", err)
 		}
 		_, releaseErr := s.queries.UpdateSlotStatus(ctx, bookingdb.UpdateSlotStatusParams{
@@ -853,6 +1180,7 @@ func (s *Service) CreatePublicAppointment(ctx context.Context, tenantID uuid.UUI
 		GuestName:       app.GuestName,
 		GuestLookupHash: app.GuestLookupHash,
 		Status:          app.Status,
+		SessionMode:     app.SessionMode,
 		ExpiresAt:       app.ExpiresAt.Time,
 		StartsAt:        slot.StartsAt.Time,
 		EndsAt:          slot.EndsAt.Time,
@@ -875,6 +1203,9 @@ func (s *Service) publicAppointment(ctx context.Context, tenantID, appointmentID
 }
 
 func (s *Service) GetPublicAppointmentStatus(ctx context.Context, tenantID, appointmentID uuid.UUID, lookupHash string, now time.Time) (*AppointmentResult, error) {
+	if s.appointmentStore != nil {
+		return s.guestAppointmentTransition(ctx, tenantID, appointmentID, lookupHash, false, "", now)
+	}
 	app, err := s.publicAppointment(ctx, tenantID, appointmentID)
 	if err != nil {
 		return nil, err
@@ -943,6 +1274,7 @@ func (s *Service) GetPublicAppointmentStatus(ctx context.Context, tenantID, appo
 		GuestName:       app.GuestName,
 		GuestLookupHash: app.GuestLookupHash,
 		Status:          app.Status,
+		SessionMode:     app.SessionMode,
 		ExpiresAt:       app.ExpiresAt.Time,
 		StartsAt:        slot.StartsAt.Time,
 		EndsAt:          slot.EndsAt.Time,
@@ -950,6 +1282,12 @@ func (s *Service) GetPublicAppointmentStatus(ctx context.Context, tenantID, appo
 }
 
 func (s *Service) CancelPublicAppointment(ctx context.Context, tenantID, appointmentID uuid.UUID, lookupHash, reason string, now time.Time) (*AppointmentResult, error) {
+	if reason == "" {
+		reason = "لغو نوبت توسط مراجع"
+	}
+	if s.appointmentStore != nil {
+		return s.guestAppointmentTransition(ctx, tenantID, appointmentID, lookupHash, true, reason, now)
+	}
 	app, err := s.publicAppointment(ctx, tenantID, appointmentID)
 	if err != nil {
 		return nil, err
@@ -979,10 +1317,6 @@ func (s *Service) CancelPublicAppointment(ctx context.Context, tenantID, appoint
 	// Cancellation allowed only before session start time
 	if !slot.StartsAt.Time.After(now) {
 		return nil, ErrCannotCancelPastSlot
-	}
-
-	if reason == "" {
-		reason = "لغو نوبت توسط مراجع"
 	}
 
 	updatedApp, err := s.queries.UpdateAppointmentStatus(ctx, bookingdb.UpdateAppointmentStatusParams{
@@ -1029,6 +1363,7 @@ func (s *Service) CancelPublicAppointment(ctx context.Context, tenantID, appoint
 		GuestName:       updatedApp.GuestName,
 		GuestLookupHash: updatedApp.GuestLookupHash,
 		Status:          updatedApp.Status,
+		SessionMode:     updatedApp.SessionMode,
 		ExpiresAt:       updatedApp.ExpiresAt.Time,
 		StartsAt:        slot.StartsAt.Time,
 		EndsAt:          slot.EndsAt.Time,
@@ -1036,6 +1371,9 @@ func (s *Service) CancelPublicAppointment(ctx context.Context, tenantID, appoint
 }
 
 func (s *Service) ExpirePendingAppointments(ctx context.Context, tenantID uuid.UUID, now time.Time) (int, error) {
+	if s.appointmentStore != nil {
+		return s.expireTenantAppointments(ctx, tenantID, now)
+	}
 	expiredList, err := s.queries.ListExpiredPendingAppointments(ctx, bookingdb.ListExpiredPendingAppointmentsParams{
 		TenantID:  toPgUUID(tenantID),
 		ExpiresAt: toPgTimestamptz(now),
@@ -1097,6 +1435,7 @@ type AdminAppointmentDetail struct {
 	GuestPhone         string     `json:"guest_phone"`
 	Notes              string     `json:"notes"`
 	Status             string     `json:"status"`
+	SessionMode        string     `json:"session_mode"`
 	ExpiresAt          time.Time  `json:"expires_at"`
 	ConfirmedAt        *time.Time `json:"confirmed_at,omitempty"`
 	CancelledAt        *time.Time `json:"cancelled_at,omitempty"`
@@ -1115,6 +1454,7 @@ type AdminAppointmentListItem struct {
 	GuestName     string    `json:"guest_name"`
 	GuestPhone    string    `json:"guest_phone"`
 	Status        string    `json:"status"`
+	SessionMode   string    `json:"session_mode"`
 	CreatedAt     time.Time `json:"created_at"`
 }
 
@@ -1182,6 +1522,7 @@ func (s *Service) ListAdminAppointments(ctx context.Context, tenantID uuid.UUID,
 			GuestName:     r.GuestName,
 			GuestPhone:    r.GuestPhone,
 			Status:        r.Status,
+			SessionMode:   r.SessionMode,
 			CreatedAt:     r.CreatedAt.Time,
 		})
 	}
@@ -1223,6 +1564,7 @@ func (s *Service) GetAdminAppointment(ctx context.Context, tenantID, appointment
 		GuestPhone:         row.GuestPhone,
 		Notes:              row.Notes,
 		Status:             row.Status,
+		SessionMode:        row.SessionMode,
 		ExpiresAt:          row.ExpiresAt.Time,
 		ConfirmedAt:        confirmedAt,
 		CancelledAt:        cancelledAt,
@@ -1233,21 +1575,25 @@ func (s *Service) GetAdminAppointment(ctx context.Context, tenantID, appointment
 }
 
 func (s *Service) ConfirmAdminAppointment(ctx context.Context, tenantID, appointmentID uuid.UUID, callerRole string, callerUserID uuid.UUID, now time.Time) (*AdminAppointmentDetail, error) {
+	const reason = "تأیید نوبت پس از هماهنگی تلفنی توسط پرسنل کلینیک"
+	if s.appointmentStore != nil {
+		return s.staffAppointmentTransition(ctx, tenantID, appointmentID, callerRole, callerUserID, "confirmed", reason, now)
+	}
 	detail, err := s.GetAdminAppointment(ctx, tenantID, appointmentID, callerRole, callerUserID)
 	if err != nil {
 		return nil, err
 	}
 
 	if detail.Status != "pending" {
-		return nil, errors.New("booking: only pending appointments can be confirmed")
+		return nil, ErrCannotConfirm
 	}
 
 	if now.After(detail.ExpiresAt) || now.Equal(detail.ExpiresAt) {
-		return nil, errors.New("booking: appointment has expired and cannot be confirmed")
+		return nil, ErrConfirmDeadline
 	}
 
 	if !detail.StartsAt.After(now) {
-		return nil, errors.New("booking: cannot confirm appointment for a session that has already started")
+		return nil, ErrConfirmDeadline
 	}
 
 	slotMu := s.getSlotLock(detail.SlotID)
@@ -1262,7 +1608,7 @@ func (s *Service) ConfirmAdminAppointment(ctx context.Context, tenantID, appoint
 		return nil, ErrSlotNotFound
 	}
 	if slot.Status != "reserved" {
-		return nil, errors.New("booking: slot is not in reserved status")
+		return nil, ErrSlotNotAvailable
 	}
 
 	// Update slot to booked
@@ -1286,7 +1632,7 @@ func (s *Service) ConfirmAdminAppointment(ctx context.Context, tenantID, appoint
 	}
 
 	// Record audit history
-	_, _ = s.queries.CreateAppointmentStatusHistory(ctx, bookingdb.CreateAppointmentStatusHistoryParams{
+	_, err = s.queries.CreateAppointmentStatusHistory(ctx, bookingdb.CreateAppointmentStatusHistoryParams{
 		TenantID:      toPgUUID(tenantID),
 		AppointmentID: toPgUUID(appointmentID),
 		FromStatus:    pgtype.Text{String: "pending", Valid: true},
@@ -1294,14 +1640,23 @@ func (s *Service) ConfirmAdminAppointment(ctx context.Context, tenantID, appoint
 		Action:        "confirmed",
 		ActorType:     "staff",
 		ActorID:       toPgUUID(callerUserID),
-		Reason:        "تأیید نوبت پس از هماهنگی تلفنی توسط پرسنل کلینیک",
+		Reason:        reason,
 		Metadata:      []byte("{}"),
 	})
+	if err != nil {
+		return nil, fmt.Errorf("record appointment confirmation: %w", err)
+	}
 
 	return s.GetAdminAppointment(ctx, tenantID, appointmentID, callerRole, callerUserID)
 }
 
 func (s *Service) CancelAdminAppointment(ctx context.Context, tenantID, appointmentID uuid.UUID, callerRole string, callerUserID uuid.UUID, reason string, now time.Time) (*AdminAppointmentDetail, error) {
+	if reason == "" {
+		reason = "لغو نوبت توسط پرسنل کلینیک"
+	}
+	if s.appointmentStore != nil {
+		return s.staffAppointmentTransition(ctx, tenantID, appointmentID, callerRole, callerUserID, "cancelled", reason, now)
+	}
 	detail, err := s.GetAdminAppointment(ctx, tenantID, appointmentID, callerRole, callerUserID)
 	if err != nil {
 		return nil, err
@@ -1327,10 +1682,6 @@ func (s *Service) CancelAdminAppointment(ctx context.Context, tenantID, appointm
 		return nil, ErrCannotCancelPastSlot
 	}
 
-	if reason == "" {
-		reason = "لغو نوبت توسط پرسنل کلینیک"
-	}
-
 	// Update appointment status to cancelled
 	_, err = s.queries.UpdateAppointmentStatus(ctx, bookingdb.UpdateAppointmentStatusParams{
 		TenantID:           toPgUUID(tenantID),
@@ -1353,7 +1704,7 @@ func (s *Service) CancelAdminAppointment(ctx context.Context, tenantID, appointm
 	}
 
 	// Record audit history
-	_, _ = s.queries.CreateAppointmentStatusHistory(ctx, bookingdb.CreateAppointmentStatusHistoryParams{
+	_, err = s.queries.CreateAppointmentStatusHistory(ctx, bookingdb.CreateAppointmentStatusHistoryParams{
 		TenantID:      toPgUUID(tenantID),
 		AppointmentID: toPgUUID(appointmentID),
 		FromStatus:    pgtype.Text{String: detail.Status, Valid: true},
@@ -1364,22 +1715,29 @@ func (s *Service) CancelAdminAppointment(ctx context.Context, tenantID, appointm
 		Reason:        reason,
 		Metadata:      []byte("{}"),
 	})
+	if err != nil {
+		return nil, fmt.Errorf("record appointment cancellation: %w", err)
+	}
 
 	return s.GetAdminAppointment(ctx, tenantID, appointmentID, callerRole, callerUserID)
 }
 
 func (s *Service) RescheduleAdminAppointment(ctx context.Context, tenantID, appointmentID, newSlotID uuid.UUID, callerRole string, callerUserID uuid.UUID, reason string, now time.Time) (*AdminAppointmentDetail, error) {
+	if s.appointmentStore != nil {
+		return s.rescheduleAppointment(ctx, tenantID, appointmentID, newSlotID, callerRole, callerUserID, reason, now)
+	}
+
 	detail, err := s.GetAdminAppointment(ctx, tenantID, appointmentID, callerRole, callerUserID)
 	if err != nil {
 		return nil, err
 	}
 
 	if detail.Status != "confirmed" && detail.Status != "pending" {
-		return nil, errors.New("booking: only confirmed or pending appointments can be rescheduled")
+		return nil, ErrCannotReschedule
 	}
 
 	if detail.SlotID == newSlotID {
-		return nil, errors.New("booking: new slot must be different from current slot")
+		return nil, ErrSameRescheduleSlot
 	}
 
 	// Strict Lock Ordering: lock slots in deterministic UUID order to prevent deadlocks
@@ -1415,7 +1773,7 @@ func (s *Service) RescheduleAdminAppointment(ctx context.Context, tenantID, appo
 
 	// Verify new slot belongs to the same therapist
 	if fromPgUUID(newSlot.TherapistID) != detail.TherapistID {
-		return nil, errors.New("booking: new slot must belong to the same therapist")
+		return nil, ErrRescheduleTherapist
 	}
 
 	// Verify new slot is in the future
@@ -1448,12 +1806,12 @@ func (s *Service) RescheduleAdminAppointment(ctx context.Context, tenantID, appo
 	})
 	if err != nil {
 		// Rollback new slot
-		_, _ = s.queries.UpdateSlotStatus(ctx, bookingdb.UpdateSlotStatusParams{
+		_, releaseErr := s.queries.UpdateSlotStatus(ctx, bookingdb.UpdateSlotStatusParams{
 			TenantID: toPgUUID(tenantID),
 			ID:       toPgUUID(newSlotID),
 			Status:   "available",
 		})
-		return nil, fmt.Errorf("release old slot: %w", err)
+		return nil, fmt.Errorf("release old slot: %w", errors.Join(err, releaseErr))
 	}
 
 	// Update appointment slot_id
@@ -1468,34 +1826,19 @@ func (s *Service) RescheduleAdminAppointment(ctx context.Context, tenantID, appo
 
 	// Ensure appointment is marked confirmed
 	if detail.Status == "pending" {
-		_, _ = s.queries.UpdateAppointmentStatus(ctx, bookingdb.UpdateAppointmentStatusParams{
+		if _, err := s.queries.UpdateAppointmentStatus(ctx, bookingdb.UpdateAppointmentStatusParams{
 			TenantID: toPgUUID(tenantID),
 			ID:       toPgUUID(appointmentID),
 			Status:   "confirmed",
-		})
+		}); err != nil {
+			return nil, fmt.Errorf("confirm moved appointment: %w", err)
+		}
 	}
 
-	if reason == "" {
-		reason = "جابه‌جایی نوبت به سانس جدید توسط پرسنل کلینیک"
+	if err := s.recordReschedule(ctx, toPgUUID(tenantID), toPgUUID(appointmentID), oldSlot.ID, newSlot.ID,
+		toPgUUID(callerUserID), detail.Status, reason); err != nil {
+		return nil, err
 	}
-
-	// Record audit history with metadata
-	meta, _ := json.Marshal(map[string]any{
-		"previous_slot_id": detail.SlotID.String(),
-		"new_slot_id":      newSlotID.String(),
-	})
-
-	_, _ = s.queries.CreateAppointmentStatusHistory(ctx, bookingdb.CreateAppointmentStatusHistoryParams{
-		TenantID:      toPgUUID(tenantID),
-		AppointmentID: toPgUUID(appointmentID),
-		FromStatus:    pgtype.Text{String: detail.Status, Valid: true},
-		ToStatus:      "confirmed",
-		Action:        "rescheduled",
-		ActorType:     "staff",
-		ActorID:       toPgUUID(callerUserID),
-		Reason:        reason,
-		Metadata:      meta,
-	})
 
 	return s.GetAdminAppointment(ctx, tenantID, appointmentID, callerRole, callerUserID)
 }

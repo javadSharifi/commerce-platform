@@ -2,6 +2,7 @@
 
 declare namespace App {
   interface Locals {
+    sessionToken?: string;
     user?: {
       id?: string;
       full_name: string;

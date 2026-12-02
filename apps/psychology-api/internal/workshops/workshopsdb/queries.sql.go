@@ -11,11 +11,48 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const cancelWorkshopRegistrations = `-- name: CancelWorkshopRegistrations :one
+WITH changed AS (
+    UPDATE workshop_registrations AS r
+    SET status = CASE WHEN r.status IN ('confirmed', 'cancelled') OR r.expires_at > statement_timestamp()
+                      THEN 'cancelled' ELSE 'expired' END,
+        -- A former confirmed registration has no active hold deadline.
+        expires_at = CASE WHEN r.status IN ('confirmed', 'cancelled') THEN NULL ELSE r.expires_at END,
+        updated_at = clock_timestamp()
+    WHERE r.tenant_id = $1 AND r.workshop_id = $2
+      AND ($3::uuid IS NULL OR r.id = $3::uuid)
+      AND (r.status IN ('confirmed', 'pending_payment') OR (r.status = 'cancelled' AND EXISTS (
+          SELECT FROM purchases p WHERE p.tenant_id = r.tenant_id AND p.id = r.purchase_id
+            AND p.item_type = 'workshop' AND p.item_id = r.workshop_id AND p.status = 'completed'
+      )))
+    RETURNING r.purchase_id
+), refunds AS (
+    UPDATE purchases p SET status = 'refund_required', updated_at = clock_timestamp()
+    WHERE p.tenant_id = $1 AND p.item_type = 'workshop' AND p.item_id = $2
+      AND p.status = 'completed'
+      AND p.id IN (SELECT c.purchase_id FROM changed c)
+)
+SELECT count(*)::bigint AS changed_registrations FROM changed
+`
+
+type CancelWorkshopRegistrationsParams struct {
+	TenantID       pgtype.UUID
+	WorkshopID     pgtype.UUID
+	RegistrationID pgtype.UUID
+}
+
+func (q *Queries) CancelWorkshopRegistrations(ctx context.Context, arg CancelWorkshopRegistrationsParams) (int64, error) {
+	row := q.db.QueryRow(ctx, cancelWorkshopRegistrations, arg.TenantID, arg.WorkshopID, arg.RegistrationID)
+	var changed_registrations int64
+	err := row.Scan(&changed_registrations)
+	return changed_registrations, err
+}
+
 const countActiveRegistrations = `-- name: CountActiveRegistrations :one
 SELECT COUNT(*)::bigint
 FROM workshop_registrations
 WHERE tenant_id = $1 AND workshop_id = $2
-  AND (status = 'confirmed' OR (status = 'pending_payment' AND expires_at > now()))
+  AND (status = 'confirmed' OR (status = 'pending_payment' AND expires_at > statement_timestamp()))
 `
 
 type CountActiveRegistrationsParams struct {
@@ -195,6 +232,83 @@ func (q *Queries) ExpirePendingRegistrations(ctx context.Context) (int64, error)
 	return result.RowsAffected(), nil
 }
 
+const expireTenantWorkshopHolds = `-- name: ExpireTenantWorkshopHolds :many
+WITH expired_holds AS (
+    SELECT r.id, r.workshop_id
+    FROM workshop_registrations r
+    WHERE r.tenant_id = $1
+      AND r.status = 'pending_payment'
+      AND r.expires_at IS NOT NULL
+      AND r.expires_at <= $2::timestamptz
+    ORDER BY r.expires_at ASC, r.id ASC
+    LIMIT $3
+    FOR UPDATE SKIP LOCKED
+), updated AS (
+    UPDATE workshop_registrations wr
+    SET status = 'expired',
+        updated_at = clock_timestamp()
+    FROM expired_holds eh
+    WHERE wr.tenant_id = $1
+      AND wr.id = eh.id
+    RETURNING wr.workshop_id
+)
+SELECT workshop_id, count(*)::bigint AS expired_count
+FROM updated
+GROUP BY workshop_id
+`
+
+type ExpireTenantWorkshopHoldsParams struct {
+	TenantID   pgtype.UUID
+	Cutoff     pgtype.Timestamptz
+	BatchLimit int32
+}
+
+type ExpireTenantWorkshopHoldsRow struct {
+	WorkshopID   pgtype.UUID
+	ExpiredCount int64
+}
+
+func (q *Queries) ExpireTenantWorkshopHolds(ctx context.Context, arg ExpireTenantWorkshopHoldsParams) ([]ExpireTenantWorkshopHoldsRow, error) {
+	rows, err := q.db.Query(ctx, expireTenantWorkshopHolds, arg.TenantID, arg.Cutoff, arg.BatchLimit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ExpireTenantWorkshopHoldsRow
+	for rows.Next() {
+		var i ExpireTenantWorkshopHoldsRow
+		if err := rows.Scan(&i.WorkshopID, &i.ExpiredCount); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const expireWorkshopHolds = `-- name: ExpireWorkshopHolds :execrows
+UPDATE workshop_registrations
+SET status = 'expired', updated_at = clock_timestamp()
+WHERE tenant_id = $1 AND workshop_id = $2
+  AND status = 'pending_payment' AND (expires_at IS NULL OR expires_at <= $3::timestamptz)
+`
+
+type ExpireWorkshopHoldsParams struct {
+	TenantID   pgtype.UUID
+	WorkshopID pgtype.UUID
+	Cutoff     pgtype.Timestamptz
+}
+
+func (q *Queries) ExpireWorkshopHolds(ctx context.Context, arg ExpireWorkshopHoldsParams) (int64, error) {
+	result, err := q.db.Exec(ctx, expireWorkshopHolds, arg.TenantID, arg.WorkshopID, arg.Cutoff)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const getActiveRegistrationByPhone = `-- name: GetActiveRegistrationByPhone :one
 SELECT id, tenant_id, workshop_id, guest_name, guest_phone, status, expires_at, purchase_id, guest_lookup_hash, created_at, updated_at FROM workshop_registrations
 WHERE tenant_id = $1 AND workshop_id = $2 AND guest_phone = $3
@@ -223,6 +337,50 @@ func (q *Queries) GetActiveRegistrationByPhone(ctx context.Context, arg GetActiv
 		&i.GuestLookupHash,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+	)
+	return i, err
+}
+
+const getGuestWorkshopRegistration = `-- name: GetGuestWorkshopRegistration :one
+SELECT r.id, r.workshop_id, w.title AS workshop_title, r.guest_name, r.expires_at,
+       CASE 
+            WHEN p.status = 'refund_required' THEN 'refund_required'
+            WHEN p.status = 'refunded' THEN 'refunded'
+            WHEN r.status = 'pending_payment' AND (r.expires_at IS NULL OR r.expires_at <= clock_timestamp())
+            THEN 'expired' 
+            ELSE r.status 
+       END::text AS status
+FROM workshop_registrations r 
+JOIN workshops w ON w.tenant_id = r.tenant_id AND w.id = r.workshop_id
+LEFT JOIN purchases p ON p.tenant_id = r.tenant_id AND p.id = r.purchase_id
+WHERE r.tenant_id = $1 AND r.id = $2 AND r.guest_lookup_hash = $3
+`
+
+type GetGuestWorkshopRegistrationParams struct {
+	TenantID        pgtype.UUID
+	ID              pgtype.UUID
+	GuestLookupHash string
+}
+
+type GetGuestWorkshopRegistrationRow struct {
+	ID            pgtype.UUID
+	WorkshopID    pgtype.UUID
+	WorkshopTitle string
+	GuestName     string
+	ExpiresAt     pgtype.Timestamptz
+	Status        string
+}
+
+func (q *Queries) GetGuestWorkshopRegistration(ctx context.Context, arg GetGuestWorkshopRegistrationParams) (GetGuestWorkshopRegistrationRow, error) {
+	row := q.db.QueryRow(ctx, getGuestWorkshopRegistration, arg.TenantID, arg.ID, arg.GuestLookupHash)
+	var i GetGuestWorkshopRegistrationRow
+	err := row.Scan(
+		&i.ID,
+		&i.WorkshopID,
+		&i.WorkshopTitle,
+		&i.GuestName,
+		&i.ExpiresAt,
+		&i.Status,
 	)
 	return i, err
 }
@@ -522,6 +680,82 @@ func (q *Queries) ListPublishedWorkshops(ctx context.Context, tenantID pgtype.UU
 	return items, nil
 }
 
+const listPublishedWorkshopsWithCounts = `-- name: ListPublishedWorkshopsWithCounts :many
+SELECT w.id, w.tenant_id, w.title, w.slug, w.description, w.instructor_name,
+       w.starts_at, w.ends_at, w.location, w.registration_deadline,
+       w.capacity, w.price_rials, w.status, w.created_at, w.updated_at, w.topic,
+       COUNT(r.id) FILTER (
+           WHERE r.status = 'confirmed'
+              OR (r.status = 'pending_payment' AND r.expires_at > statement_timestamp())
+       )::bigint AS active_registrations
+FROM workshops w
+LEFT JOIN workshop_registrations r
+  ON r.tenant_id = w.tenant_id AND r.workshop_id = w.id
+WHERE w.tenant_id = $1
+  AND w.status = 'published'
+  AND w.ends_at >= now()
+GROUP BY w.id
+ORDER BY w.starts_at ASC
+`
+
+type ListPublishedWorkshopsWithCountsRow struct {
+	ID                   pgtype.UUID
+	TenantID             pgtype.UUID
+	Title                string
+	Slug                 string
+	Description          string
+	InstructorName       string
+	StartsAt             pgtype.Timestamptz
+	EndsAt               pgtype.Timestamptz
+	Location             string
+	RegistrationDeadline pgtype.Timestamptz
+	Capacity             int32
+	PriceRials           int64
+	Status               string
+	CreatedAt            pgtype.Timestamptz
+	UpdatedAt            pgtype.Timestamptz
+	Topic                string
+	ActiveRegistrations  int64
+}
+
+func (q *Queries) ListPublishedWorkshopsWithCounts(ctx context.Context, tenantID pgtype.UUID) ([]ListPublishedWorkshopsWithCountsRow, error) {
+	rows, err := q.db.Query(ctx, listPublishedWorkshopsWithCounts, tenantID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListPublishedWorkshopsWithCountsRow
+	for rows.Next() {
+		var i ListPublishedWorkshopsWithCountsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.TenantID,
+			&i.Title,
+			&i.Slug,
+			&i.Description,
+			&i.InstructorName,
+			&i.StartsAt,
+			&i.EndsAt,
+			&i.Location,
+			&i.RegistrationDeadline,
+			&i.Capacity,
+			&i.PriceRials,
+			&i.Status,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.Topic,
+			&i.ActiveRegistrations,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listRegistrationsByWorkshop = `-- name: ListRegistrationsByWorkshop :many
 SELECT id, tenant_id, workshop_id, guest_name, guest_phone, status, expires_at, purchase_id, guest_lookup_hash, created_at, updated_at FROM workshop_registrations
 WHERE tenant_id = $1 AND workshop_id = $2
@@ -614,10 +848,175 @@ func (q *Queries) ListWorkshops(ctx context.Context, arg ListWorkshopsParams) ([
 	return items, nil
 }
 
+const listWorkshopsWithCounts = `-- name: ListWorkshopsWithCounts :many
+SELECT w.id, w.tenant_id, w.title, w.slug, w.description, w.instructor_name,
+       w.starts_at, w.ends_at, w.location, w.registration_deadline,
+       w.capacity, w.price_rials, w.status, w.created_at, w.updated_at, w.topic,
+       COUNT(r.id) FILTER (WHERE r.status = 'confirmed')::bigint AS confirmed_count,
+       COUNT(r.id) FILTER (
+           WHERE r.status = 'confirmed'
+              OR (r.status = 'pending_payment' AND r.expires_at > statement_timestamp())
+       )::bigint AS active_count
+FROM workshops w
+LEFT JOIN workshop_registrations r
+  ON r.tenant_id = w.tenant_id AND r.workshop_id = w.id
+WHERE w.tenant_id = $1
+  AND ($2::text IS NULL OR w.status = $2)
+GROUP BY w.id
+ORDER BY w.starts_at DESC
+`
+
+type ListWorkshopsWithCountsParams struct {
+	TenantID pgtype.UUID
+	Status   pgtype.Text
+}
+
+type ListWorkshopsWithCountsRow struct {
+	ID                   pgtype.UUID
+	TenantID             pgtype.UUID
+	Title                string
+	Slug                 string
+	Description          string
+	InstructorName       string
+	StartsAt             pgtype.Timestamptz
+	EndsAt               pgtype.Timestamptz
+	Location             string
+	RegistrationDeadline pgtype.Timestamptz
+	Capacity             int32
+	PriceRials           int64
+	Status               string
+	CreatedAt            pgtype.Timestamptz
+	UpdatedAt            pgtype.Timestamptz
+	Topic                string
+	ConfirmedCount       int64
+	ActiveCount          int64
+}
+
+func (q *Queries) ListWorkshopsWithCounts(ctx context.Context, arg ListWorkshopsWithCountsParams) ([]ListWorkshopsWithCountsRow, error) {
+	rows, err := q.db.Query(ctx, listWorkshopsWithCounts, arg.TenantID, arg.Status)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListWorkshopsWithCountsRow
+	for rows.Next() {
+		var i ListWorkshopsWithCountsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.TenantID,
+			&i.Title,
+			&i.Slug,
+			&i.Description,
+			&i.InstructorName,
+			&i.StartsAt,
+			&i.EndsAt,
+			&i.Location,
+			&i.RegistrationDeadline,
+			&i.Capacity,
+			&i.PriceRials,
+			&i.Status,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.Topic,
+			&i.ConfirmedCount,
+			&i.ActiveCount,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const lockWorkshopRegistration = `-- name: LockWorkshopRegistration :one
+SELECT id, tenant_id, workshop_id, guest_name, guest_phone, status, expires_at, purchase_id, guest_lookup_hash, created_at, updated_at FROM workshop_registrations
+WHERE tenant_id = $1 AND workshop_id = $2 AND id = $3
+FOR UPDATE
+`
+
+type LockWorkshopRegistrationParams struct {
+	TenantID   pgtype.UUID
+	WorkshopID pgtype.UUID
+	ID         pgtype.UUID
+}
+
+func (q *Queries) LockWorkshopRegistration(ctx context.Context, arg LockWorkshopRegistrationParams) (WorkshopRegistration, error) {
+	row := q.db.QueryRow(ctx, lockWorkshopRegistration, arg.TenantID, arg.WorkshopID, arg.ID)
+	var i WorkshopRegistration
+	err := row.Scan(
+		&i.ID,
+		&i.TenantID,
+		&i.WorkshopID,
+		&i.GuestName,
+		&i.GuestPhone,
+		&i.Status,
+		&i.ExpiresAt,
+		&i.PurchaseID,
+		&i.GuestLookupHash,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
+const reserveWorkshopSeat = `-- name: ReserveWorkshopSeat :one
+WITH reservation_time AS MATERIALIZED (
+    SELECT GREATEST(clock_timestamp(), $6::timestamptz) AS held_at
+)
+INSERT INTO workshop_registrations (tenant_id, workshop_id, guest_name, guest_phone, status, expires_at, guest_lookup_hash)
+SELECT w.tenant_id, w.id, $1, $2,
+       CASE WHEN w.price_rials = 0 THEN 'confirmed' ELSE 'pending_payment' END,
+       CASE WHEN w.price_rials > 0 THEN LEAST(reservation_time.held_at + interval '15 minutes', w.registration_deadline) END,
+       $3
+FROM workshops w CROSS JOIN reservation_time
+WHERE w.tenant_id = $4 AND w.id = $5
+  AND w.status = 'published' AND w.registration_deadline > reservation_time.held_at
+RETURNING id, tenant_id, workshop_id, guest_name, guest_phone, status, expires_at, purchase_id, guest_lookup_hash, created_at, updated_at
+`
+
+type ReserveWorkshopSeatParams struct {
+	GuestName       string
+	GuestPhone      string
+	GuestLookupHash string
+	TenantID        pgtype.UUID
+	WorkshopID      pgtype.UUID
+	RequestedAt     pgtype.Timestamptz
+}
+
+func (q *Queries) ReserveWorkshopSeat(ctx context.Context, arg ReserveWorkshopSeatParams) (WorkshopRegistration, error) {
+	row := q.db.QueryRow(ctx, reserveWorkshopSeat,
+		arg.GuestName,
+		arg.GuestPhone,
+		arg.GuestLookupHash,
+		arg.TenantID,
+		arg.WorkshopID,
+		arg.RequestedAt,
+	)
+	var i WorkshopRegistration
+	err := row.Scan(
+		&i.ID,
+		&i.TenantID,
+		&i.WorkshopID,
+		&i.GuestName,
+		&i.GuestPhone,
+		&i.Status,
+		&i.ExpiresAt,
+		&i.PurchaseID,
+		&i.GuestLookupHash,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
 const updateRegistrationStatus = `-- name: UpdateRegistrationStatus :one
 UPDATE workshop_registrations
-SET status = $3,
-    purchase_id = COALESCE($4, purchase_id),
+SET status = $4::text,
+    purchase_id = COALESCE($3, purchase_id),
+    expires_at = CASE WHEN $4::text = 'confirmed' THEN NULL ELSE expires_at END,
     updated_at = now()
 WHERE tenant_id = $1 AND id = $2
 RETURNING id, tenant_id, workshop_id, guest_name, guest_phone, status, expires_at, purchase_id, guest_lookup_hash, created_at, updated_at
@@ -626,16 +1025,16 @@ RETURNING id, tenant_id, workshop_id, guest_name, guest_phone, status, expires_a
 type UpdateRegistrationStatusParams struct {
 	TenantID   pgtype.UUID
 	ID         pgtype.UUID
-	Status     string
 	PurchaseID pgtype.UUID
+	Status     string
 }
 
 func (q *Queries) UpdateRegistrationStatus(ctx context.Context, arg UpdateRegistrationStatusParams) (WorkshopRegistration, error) {
 	row := q.db.QueryRow(ctx, updateRegistrationStatus,
 		arg.TenantID,
 		arg.ID,
-		arg.Status,
 		arg.PurchaseID,
+		arg.Status,
 	)
 	var i WorkshopRegistration
 	err := row.Scan(
@@ -800,4 +1199,38 @@ func (q *Queries) UpdateWorkshopStatus(ctx context.Context, arg UpdateWorkshopSt
 		&i.Topic,
 	)
 	return i, err
+}
+
+const workshopHasConfirmedRegistration = `-- name: WorkshopHasConfirmedRegistration :one
+SELECT EXISTS (
+    SELECT FROM workshop_registrations r
+    WHERE r.tenant_id = $1 AND r.workshop_id = $2
+      AND (r.status = 'confirmed' OR (r.status = 'cancelled' AND (r.expires_at IS NULL OR EXISTS (
+          SELECT FROM purchases p WHERE p.tenant_id = r.tenant_id AND p.id = r.purchase_id
+            AND p.item_type = 'workshop' AND p.item_id = r.workshop_id AND p.status = 'completed'
+      ))))
+) AS has_confirmed
+`
+
+type WorkshopHasConfirmedRegistrationParams struct {
+	TenantID   pgtype.UUID
+	WorkshopID pgtype.UUID
+}
+
+func (q *Queries) WorkshopHasConfirmedRegistration(ctx context.Context, arg WorkshopHasConfirmedRegistrationParams) (bool, error) {
+	row := q.db.QueryRow(ctx, workshopHasConfirmedRegistration, arg.TenantID, arg.WorkshopID)
+	var has_confirmed bool
+	err := row.Scan(&has_confirmed)
+	return has_confirmed, err
+}
+
+const workshopReservationTime = `-- name: WorkshopReservationTime :one
+SELECT GREATEST(clock_timestamp(), $1::timestamptz)::timestamptz AS checked_at
+`
+
+func (q *Queries) WorkshopReservationTime(ctx context.Context, requestedAt pgtype.Timestamptz) (pgtype.Timestamptz, error) {
+	row := q.db.QueryRow(ctx, workshopReservationTime, requestedAt)
+	var checked_at pgtype.Timestamptz
+	err := row.Scan(&checked_at)
+	return checked_at, err
 }

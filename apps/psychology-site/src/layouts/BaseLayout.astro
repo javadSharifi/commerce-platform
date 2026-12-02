@@ -1,5 +1,7 @@
 ---
 import '@psychology/ui/styles/base.css';
+import '../templates/family-clinic/theme.css';
+import '../templates/solo-therapist/theme.css';
 import '../templates/minimal/theme.css';
 import '../templates/clinical/theme.css';
 import '../templates/mobile-app/theme.css';
@@ -12,7 +14,7 @@ import {
   isValidScale,
   resolvePaletteMeta,
 } from '@psychology/ui';
-import { resolveTemplate } from '../templates/registry.js';
+import { resolveTemplateWithVersion } from '../templates/registry.js';
 import type { SiteHeaderVM, FooterVM, SiteShellVM } from '../templates/view-models.js';
 
 interface Props {
@@ -20,6 +22,7 @@ interface Props {
   description?: string;
   paletteId?: string | null;
   templateId?: string | null;
+  templateVersion?: string | null;
   themeRadius?: string | null;
   themeScale?: string | null;
   hideHeaderFooter?: boolean;
@@ -31,13 +34,21 @@ const {
   description = 'سامانه تخصصی مشاوره، کارگاه‌ها و آموزش روان‌شناسی',
   paletteId,
   templateId,
+  templateVersion,
   themeRadius,
   themeScale,
   hideHeaderFooter = false,
   robots,
 } = Astro.props;
 
-const activeTemplate = resolveTemplate(templateId);
+const effectivePersistedVersion =
+  templateVersion !== undefined
+    ? templateVersion
+    : templateId && templateId === Astro.locals.site?.template_id
+      ? Astro.locals.site?.template_version
+      : undefined;
+const resolvedTemplate = resolveTemplateWithVersion(templateId, effectivePersistedVersion);
+const activeTemplate = resolvedTemplate.template;
 const safePalette = resolvePaletteMeta(paletteId);
 const HeaderComponent = activeTemplate.components.Header;
 const FooterComponent = activeTemplate.components.Footer;
@@ -47,22 +58,34 @@ const safeRadius = themeRadius && isValidRadius(themeRadius) ? themeRadius : DEF
 const safeScale = themeScale && isValidScale(themeScale) ? themeScale : DEFAULT_SCALE;
 
 const isEditorial = activeTemplate.meta.id === 'editorial';
-const editorialSite = isEditorial ? Astro.locals.site : undefined;
-const clinicName = editorialSite?.name || title;
+const isFamilyClinic = activeTemplate.meta.id === 'family-clinic';
+const richShellSite = (isEditorial || isFamilyClinic) ? Astro.locals.site : undefined;
+const clinicName = richShellSite?.name || title;
 const path = Astro.url.pathname;
-const currentPath = isEditorial && path === '/preview' ? '/' : path;
+const currentPath = (isEditorial || isFamilyClinic) && path === '/preview' ? '/' : path;
 const headerVM: SiteHeaderVM = {
   clinicTitle: clinicName,
-  navItems: [
-    { label: 'صفحه اصلی', href: '/', isActive: currentPath === '/' },
-    { label: 'دوره‌ها', href: '/courses', isActive: currentPath.startsWith('/courses') },
-    { label: 'کارگاه‌ها', href: '/workshops', isActive: currentPath.startsWith('/workshops') },
-    { label: 'وبلاگ', href: '/blog', isActive: currentPath.startsWith('/blog') },
-    { label: 'درخواست نوبت', href: '/booking', isActive: currentPath.startsWith('/booking') },
-    { label: 'حساب کاربری', href: '/account/courses', isActive: currentPath.startsWith('/account') },
-  ],
+  navItems: isFamilyClinic
+    ? [
+        { label: 'صفحه اصلی', href: '/', isActive: currentPath === '/' },
+        { label: 'درمانگران', href: '/therapists', isActive: currentPath.startsWith('/therapists') },
+        { label: 'دوره‌ها', href: '/courses', isActive: currentPath.startsWith('/courses') },
+        { label: 'کارگاه‌ها', href: '/workshops', isActive: currentPath.startsWith('/workshops') },
+        { label: 'مجله و وبلاگ', href: '/blog', isActive: currentPath.startsWith('/blog') },
+        { label: 'درباره و تماس', href: '/about', isActive: currentPath === '/about' },
+        { label: 'حساب کاربری', href: '/account/courses', isActive: currentPath.startsWith('/account') },
+      ]
+    : [
+        { label: 'صفحه اصلی', href: '/', isActive: currentPath === '/' },
+        { label: 'دوره‌ها', href: '/courses', isActive: currentPath.startsWith('/courses') },
+        { label: 'کارگاه‌ها', href: '/workshops', isActive: currentPath.startsWith('/workshops') },
+        { label: 'وبلاگ', href: '/blog', isActive: currentPath.startsWith('/blog') },
+        { label: 'درباره و تماس', href: '/about', isActive: currentPath === '/about' },
+        { label: 'درخواست نوبت', href: '/booking', isActive: currentPath.startsWith('/booking') },
+        { label: 'حساب کاربری', href: '/account/courses', isActive: currentPath.startsWith('/account') },
+      ],
   primaryAction: {
-    label: isEditorial ? 'درخواست نوبت' : 'دریافت نوبت',
+    label: isEditorial ? 'درخواست نوبت' : isFamilyClinic ? 'رزرو آنلاین نوبت' : 'دریافت نوبت',
     href: '/booking',
   },
 };
@@ -70,9 +93,10 @@ const headerVM: SiteHeaderVM = {
 const footerVM: FooterVM = {
   clinicName,
   copyrightYear: new Date().toLocaleDateString('fa-IR', { year: 'numeric' }),
-  description: editorialSite ? editorialSite.description : description,
-  phone: editorialSite?.phone,
-  address: editorialSite?.address,
+  description: richShellSite ? richShellSite.description : description,
+  phone: richShellSite?.phone,
+  address: richShellSite?.address,
+  officeHours: richShellSite?.home_profile?.office_hours,
 };
 
 const shellVM: SiteShellVM = {
@@ -89,6 +113,8 @@ const shellVM: SiteShellVM = {
   lang="fa"
   dir="rtl"
   data-theme={activeTemplate.meta.daisyTheme}
+  data-template-version={resolvedTemplate.activeVersion}
+  data-template-version-status={resolvedTemplate.versionStatus}
   data-palette={safePalette.id}
   data-radius={safeRadius}
   data-scale={safeScale}

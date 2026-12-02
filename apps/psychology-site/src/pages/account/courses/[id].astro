@@ -1,12 +1,12 @@
 ---
+import { Lock, Mic, Check, RefreshCw, TriangleAlert } from '@lucide/astro';
 import BaseLayout from '../../../layouts/BaseLayout.astro';
-import { fetchPublicSite } from '../../../lib/site.js';
 
 // Strict private no-store header: buyer course streaming & lesson playback
 Astro.response.headers.set('Cache-Control', 'no-store, no-cache, must-revalidate, private');
 
 const { id } = Astro.params;
-const site = Astro.locals.site || (await fetchPublicSite(Astro.request));
+const site = Astro.locals.site!;
 ---
 
 <BaseLayout
@@ -18,11 +18,19 @@ const site = Astro.locals.site || (await fetchPublicSite(Astro.request));
   themeScale={site.theme_scale}
 >
   <div class="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 py-8">
-    <div class="mb-6">
+    <div class="flex flex-wrap items-center justify-between gap-3 mb-6">
       <a href="/account/courses" class="text-sm text-base-content/70 hover:text-primary transition-colors inline-flex items-center gap-1.5">
         <span>&larr;</span> بازگشت به لیست دوره‌های من
       </a>
+      <div id="viewer-buyer-controls" class="hidden items-center gap-3">
+        <span id="viewer-buyer-phone" class="text-xs font-semibold text-base-content/70"></span>
+        <button id="btn-logout" type="button" class="btn btn-ghost btn-xs text-error">
+          خروج
+        </button>
+      </div>
     </div>
+
+    <p id="buyer-logout-error" role="alert" class="hidden mb-4 text-sm text-error"></p>
 
     <div id="course-viewer-root" data-course-id={id}>
       <!-- Loading State -->
@@ -33,19 +41,21 @@ const site = Astro.locals.site || (await fetchPublicSite(Astro.request));
 
       <!-- Error State (Not Entitled / Revoked / Unauthenticated) -->
       <div id="viewer-error" class="hidden card bg-base-100 border border-error/30 rounded-box p-8 max-w-lg mx-auto text-center shadow-sm my-8">
-        <div class="text-4xl text-error mb-3">🔒</div>
+        <div class="mb-3 flex justify-center text-error">
+          <Lock class="w-10 h-10" aria-hidden="true" />
+        </div>
         <h2 id="viewer-error-title" class="text-lg font-bold text-error mb-2">
           عدم دسترسی به این دوره
         </h2>
         <p id="viewer-error-desc" class="text-xs text-base-content/70 mb-6 leading-relaxed">
           دسترسی معتبری برای حساب شما در این دوره یافت نشد.
         </p>
-        <div id="viewer-error-actions" class="flex gap-3 justify-center">
+        <div id="viewer-error-actions" class="flex gap-3 justify-center flex-wrap">
           <a href="/account/courses" class="btn btn-ghost btn-sm">
             بازگشت به دوره‌های من
           </a>
           <a id="btn-public-course-link" href="/courses" class="btn btn-primary btn-sm hidden">
-            مشاهده صفحه دوره
+            مشاهده صفحه دوره‌ها
           </a>
         </div>
       </div>
@@ -54,6 +64,13 @@ const site = Astro.locals.site || (await fetchPublicSite(Astro.request));
       <div id="viewer-content" class="hidden grid-cols-1 lg:grid-cols-3 gap-8 items-start">
         <!-- Left Column: Video/Audio Player & Active Lesson Info -->
         <div class="lg:col-span-2 flex flex-col gap-6">
+          <div id="stream-error-alert" role="alert" class="hidden alert alert-error text-xs font-medium justify-between flex-wrap gap-2">
+            <span id="stream-error-text"></span>
+            <button id="btn-retry-stream" type="button" class="btn btn-xs btn-ghost border border-current">
+              تلاش مجدد
+            </button>
+          </div>
+
           <!-- Unified Media Container -->
           <div class="bg-black rounded-box overflow-hidden shadow-md relative min-h-[260px] flex flex-col justify-center">
             <!-- 1. Video Player Element (for video/mp4) -->
@@ -70,8 +87,8 @@ const site = Astro.locals.site || (await fetchPublicSite(Astro.request));
             <!-- 2. Audio/Voice Player Element (for audio/mpeg) -->
             <div id="audio-player-wrapper" class="hidden p-8 bg-gradient-to-br from-neutral to-neutral-focus text-neutral-content">
               <div class="flex items-center justify-center gap-4 mb-6">
-                <div class="w-14 h-14 rounded-full bg-primary/20 border border-primary/40 flex items-center justify-center text-2xl text-primary">
-                  🎙️
+                <div class="w-14 h-14 rounded-full bg-primary/20 border border-primary/40 flex items-center justify-center text-primary">
+                  <Mic class="w-6 h-6" aria-hidden="true" />
                 </div>
                 <div>
                   <span class="text-xs text-neutral-content/70 block">فایل صوتی اختصاصی جلسه</span>
@@ -80,20 +97,20 @@ const site = Astro.locals.site || (await fetchPublicSite(Astro.request));
               </div>
 
               <!-- Native Audio Tag -->
-              <audio id="main-audio-player" preload="metadata" class="w-full mb-4"></audio>
+              <audio id="main-audio-player" controls preload="metadata" class="w-full mb-4"></audio>
 
               <!-- Extra Audio Quick Controls for Mobile Seek & Speed -->
               <div class="flex items-center justify-between flex-wrap gap-3 border-t border-white/10 pt-4">
                 <div class="flex gap-2">
-                  <button id="btn-audio-back10" class="btn btn-ghost btn-xs text-neutral-content border border-white/20">
+                  <button id="btn-audio-back10" type="button" class="btn btn-ghost btn-xs text-neutral-content border border-white/20">
                     ↺ ۱۰ ثانیه قبل
                   </button>
-                  <button id="btn-audio-fwd10" class="btn btn-ghost btn-xs text-neutral-content border border-white/20">
+                  <button id="btn-audio-fwd10" type="button" class="btn btn-ghost btn-xs text-neutral-content border border-white/20">
                     ↻ ۱۰ ثانیه بعد
                   </button>
                 </div>
                 <div class="flex items-center gap-2">
-                  <label class="text-xs text-neutral-content/70">سرعت پخش:</label>
+                  <label for="audio-speed-select" class="text-xs text-neutral-content/70">سرعت پخش:</label>
                   <select id="audio-speed-select" class="select select-bordered select-xs bg-neutral text-neutral-content">
                     <option value="0.75">۰.۷۵x</option>
                     <option value="1.0" selected>۱.۰x (طبیعی)</option>
@@ -122,15 +139,22 @@ const site = Astro.locals.site || (await fetchPublicSite(Astro.request));
           <div class="card bg-base-100 border border-base-200 rounded-box p-6 shadow-xs">
             <div class="flex justify-between items-start gap-4 mb-3 flex-wrap">
               <div>
-                <span id="media-type-badge" class="badge badge-ghost text-xs mb-2">
-                  ویدیو آموزشی
-                </span>
+                <div class="flex items-center gap-2 flex-wrap mb-2">
+                  <span id="media-type-badge" class="badge badge-ghost text-xs">
+                    ویدیو آموزشی
+                  </span>
+                  <span id="course-archived-badge" class="hidden badge badge-warning badge-outline text-xs">
+                    دوره آرشیوشده — دسترسی خریدار فعال است
+                  </span>
+                </div>
                 <h1 id="active-lesson-title" class="text-lg sm:text-xl font-bold text-base-content leading-snug">
                   عنوان جلسه
                 </h1>
               </div>
-              <span id="stream-ttl-badge" class="badge badge-success badge-sm text-xs py-2 whitespace-nowrap">
-                🔒 لینک امن فعال
+              <span id="stream-ttl-badge" class="badge badge-success badge-sm text-xs py-2 whitespace-nowrap gap-1">
+                <span id="stream-ttl-icon-lock"><Lock class="w-3 h-3" aria-hidden="true" /></span>
+                <span id="stream-ttl-icon-warn" class="hidden"><TriangleAlert class="w-3 h-3" aria-hidden="true" /></span>
+                <span id="stream-ttl-text">لینک امن فعال</span>
               </span>
             </div>
             <p id="active-lesson-desc" class="text-xs sm:text-sm text-base-content/80 leading-relaxed mb-4">
@@ -139,9 +163,13 @@ const site = Astro.locals.site || (await fetchPublicSite(Astro.request));
             <div class="flex items-center justify-between border-t border-base-200 pt-4 text-xs text-base-content/60 flex-wrap gap-2">
               <span id="active-course-title">دوره: -</span>
               <div class="flex gap-2 items-center">
-                <span id="seek-status-label" class="text-xs text-success hidden">موقعیت بازنشانی شد ✓</span>
-                <button id="btn-renew-stream" class="btn btn-ghost btn-xs border border-base-300">
-                  🔄 تمدید لینک پخش
+                <span id="seek-status-label" class="text-xs text-success hidden inline-flex items-center gap-1">
+                  <span>موقعیت بازنشانی شد</span>
+                  <Check class="w-3.5 h-3.5" aria-hidden="true" />
+                </span>
+                <button id="btn-renew-stream" type="button" class="btn btn-ghost btn-xs border border-base-300 gap-1">
+                  <RefreshCw class="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>تمدید لینک پخش</span>
                 </button>
               </div>
             </div>
@@ -171,83 +199,247 @@ const site = Astro.locals.site || (await fetchPublicSite(Astro.request));
     is_free_preview: boolean;
   }
 
-  interface CourseDetail {
+  interface BuyerCourseDetail {
     id: string;
     title: string;
     slug: string;
     description: string;
     instructor_name: string;
-    status: string;
+    status: 'published' | 'archived';
+    entitlement_status: 'active' | 'revoked';
     lessons: LessonItem[];
   }
 
-  interface CourseEntitlement {
-    id: string;
-    course_id: string;
-    course_slug?: string;
-    course_title_snapshot: string;
-    status: 'active' | 'revoked';
+  interface StreamPayload {
+    stream_url: string;
+    expires_at?: string;
+    expires_in_seconds?: number;
+    mime_type?: string;
   }
 
   const rootEl = document.getElementById('course-viewer-root');
   const courseIdParam = rootEl?.getAttribute('data-course-id') || '';
 
+  const buyerControls = document.getElementById('viewer-buyer-controls');
+  const buyerPhoneEl = document.getElementById('viewer-buyer-phone');
+  const btnLogout = document.getElementById('btn-logout') as HTMLButtonElement | null;
+  const logoutError = document.getElementById('buyer-logout-error');
+
   const loadingEl = document.getElementById('viewer-loading');
   const errorEl = document.getElementById('viewer-error');
   const errorTitle = document.getElementById('viewer-error-title');
   const errorDesc = document.getElementById('viewer-error-desc');
+  const publicCourseLink = document.getElementById('btn-public-course-link') as HTMLAnchorElement | null;
 
   const contentEl = document.getElementById('viewer-content');
-  const videoPlayer = document.getElementById('main-video-player') as HTMLVideoElement;
+  const streamErrorAlert = document.getElementById('stream-error-alert');
+  const streamErrorText = document.getElementById('stream-error-text');
+  const btnRetryStream = document.getElementById('btn-retry-stream') as HTMLButtonElement | null;
+
+  const videoPlayer = document.getElementById('main-video-player') as HTMLVideoElement | null;
   const audioWrapper = document.getElementById('audio-player-wrapper');
-  const audioPlayer = document.getElementById('main-audio-player') as HTMLAudioElement;
+  const audioPlayer = document.getElementById('main-audio-player') as HTMLAudioElement | null;
   const audioTitleDisplay = document.getElementById('audio-title-display');
   const mediaTypeBadge = document.getElementById('media-type-badge');
+  const archivedBadge = document.getElementById('course-archived-badge');
+  const ttlBadge = document.getElementById('stream-ttl-badge');
+  const ttlIconLock = document.getElementById('stream-ttl-icon-lock');
+  const ttlIconWarn = document.getElementById('stream-ttl-icon-warn');
+  const ttlText = document.getElementById('stream-ttl-text');
+  const seekStatusLabel = document.getElementById('seek-status-label');
+
+  function setTtlBadge(state: 'active' | 'error', label: string) {
+    if (!ttlBadge) return;
+    ttlBadge.className =
+      state === 'active'
+        ? 'badge badge-success badge-sm text-xs py-2 whitespace-nowrap gap-1'
+        : 'badge badge-error badge-sm text-xs py-2 whitespace-nowrap gap-1';
+    ttlIconLock?.classList.toggle('hidden', state !== 'active');
+    ttlIconWarn?.classList.toggle('hidden', state !== 'error');
+    if (ttlText) ttlText.textContent = label;
+  }
 
   const playerOverlay = document.getElementById('player-loading-overlay');
+  const bufferingOverlay = document.getElementById('player-buffering-overlay');
 
   const activeTitle = document.getElementById('active-lesson-title');
   const activeDesc = document.getElementById('active-lesson-desc');
   const activeCourseTitle = document.getElementById('active-course-title');
-  const btnRenew = document.getElementById('btn-renew-stream');
+  const btnRenew = document.getElementById('btn-renew-stream') as HTMLButtonElement | null;
   const playlistEl = document.getElementById('lessons-playlist');
 
   const btnAudioBack10 = document.getElementById('btn-audio-back10');
   const btnAudioFwd10 = document.getElementById('btn-audio-fwd10');
-  const audioSpeedSelect = document.getElementById('audio-speed-select') as HTMLSelectElement;
+  const audioSpeedSelect = document.getElementById('audio-speed-select') as HTMLSelectElement | null;
 
-  let currentCourse: CourseDetail | null = null;
+  let currentCourse: BuyerCourseDetail | null = null;
   let activeLesson: LessonItem | null = null;
+  let activeRequestToken = 0;
+  let activeStreamAbort: AbortController | null = null;
+  let autoRenewTimer: number | null = null;
+  let currentMediaMode: 'video' | 'audio' | null = null;
+
+  function clearAutoRenewTimer() {
+    if (autoRenewTimer !== null) {
+      window.clearTimeout(autoRenewTimer);
+      autoRenewTimer = null;
+    }
+  }
+
+  function hideStreamError() {
+    streamErrorAlert?.classList.add('hidden');
+    streamErrorAlert?.classList.remove('flex');
+  }
+
+  function showStreamError(message: string) {
+    if (!streamErrorAlert || !streamErrorText) return;
+    streamErrorText.textContent = message;
+    streamErrorAlert.classList.remove('hidden');
+    streamErrorAlert.classList.add('flex');
+  }
+
+  function resetMediaElement(el: HTMLMediaElement | null) {
+    if (!el) return;
+    try {
+      el.pause();
+    } catch {
+      // ignore
+    }
+    el.removeAttribute('src');
+    el.load();
+  }
+
+  function clearMediaPlayers() {
+    clearAutoRenewTimer();
+    currentMediaMode = null;
+    resetMediaElement(videoPlayer);
+    resetMediaElement(audioPlayer);
+    bufferingOverlay?.classList.add('hidden');
+    bufferingOverlay?.classList.remove('flex');
+    seekStatusLabel?.classList.add('hidden');
+    hideStreamError();
+  }
+
+  function showOverlay(show: boolean) {
+    if (!playerOverlay) return;
+    if (show) {
+      playerOverlay.classList.remove('hidden');
+      playerOverlay.classList.add('flex');
+    } else {
+      playerOverlay.classList.add('hidden');
+      playerOverlay.classList.remove('flex');
+    }
+  }
+
+  function showError(title: string, desc: string, opts: { showPublicLink?: boolean } = {}) {
+    activeRequestToken += 1;
+    activeStreamAbort?.abort();
+    clearMediaPlayers();
+    showOverlay(false);
+
+    if (loadingEl) loadingEl.classList.add('hidden');
+    if (contentEl) {
+      contentEl.classList.add('hidden');
+      contentEl.classList.remove('grid');
+    }
+    if (publicCourseLink) {
+      if (opts.showPublicLink) {
+        publicCourseLink.classList.remove('hidden');
+      } else {
+        publicCourseLink.classList.add('hidden');
+      }
+    }
+    if (errorEl) {
+      errorEl.classList.remove('hidden');
+      if (errorTitle) errorTitle.textContent = title;
+      if (errorDesc) errorDesc.textContent = desc;
+    }
+  }
 
   async function initViewer() {
+    if (!courseIdParam) {
+      showError('دوره نامعتبر', 'شناسه دوره در نشانی صفحه وجود ندارد.');
+      return;
+    }
+
     try {
       const authRes = await fetch('/v1/account/auth/me');
+      if (authRes.status === 401) {
+        showError(
+          'ورود به حساب کاربری الزامی است',
+          'جهت مشاهده جلسات دوره، ابتدا باید وارد حساب کاربری خود شوید.'
+        );
+        return;
+      }
       if (!authRes.ok) {
-        showError('ورود به حساب کاربری الزامی است', 'جهت مشاهده جلسات دوره، ابتدا باید وارد حساب کاربری خود شوید.');
+        const authErr = await authRes.json().catch(() => null);
+        showError(
+          'عدم امکان بررسی حساب کاربری',
+          authErr?.message || 'بررسی وضعیت حساب کاربری موقتاً با خطا مواجه شد.'
+        );
         return;
       }
 
-      const coursesRes = await fetch('/v1/account/courses');
-      if (!coursesRes.ok) {
-        showError('عدم دسترسی به دوره', 'اطلاعات دوره‌های خریداری‌شده شما یافت نشد.');
-        return;
+      const buyer = await authRes.json().catch(() => null);
+      if (buyerControls) {
+        buyerControls.classList.remove('hidden');
+        buyerControls.classList.add('flex');
       }
-      const myCourses: CourseEntitlement[] = await coursesRes.json();
-      const entitlement = myCourses.find(c => c.course_id === courseIdParam || c.id === courseIdParam);
-
-      if (!entitlement || entitlement.status === 'revoked') {
-        showError('عدم دسترسی به دوره', 'شما به این دوره دسترسی ندارید یا دسترسی لغو شده است.');
-        return;
+      if (buyerPhoneEl && buyer?.phone) {
+        buyerPhoneEl.textContent = buyer.phone;
       }
 
-      const detailRes = await fetch(`/v1/public/courses/${entitlement.course_slug || entitlement.course_id}`);
+      const detailRes = await fetch(`/v1/account/courses/${encodeURIComponent(courseIdParam)}`);
       if (!detailRes.ok) {
-        showError('خطا در دریافت اطلاعات دوره', 'امکان دریافت سرفصل‌ها و جلسات دوره میسر نشد.');
+        const err = await detailRes.json().catch(() => null);
+        const code = err?.code || '';
+        const serverMsg = typeof err?.message === 'string' && err.message ? err.message : '';
+
+        if (detailRes.status === 401) {
+          showError('نشست کاربری منقضی شده است', serverMsg || 'لطفاً دوباره وارد حساب کاربری خود شوید.');
+          return;
+        }
+        if (code === 'ENTITLEMENT_REVOKED') {
+          showError(
+            'دسترسی شما به این دوره لغو شده است',
+            serverMsg || 'دسترسی شما به این دوره لغو شده است.'
+          );
+          return;
+        }
+        if (code === 'COURSE_NOT_PUBLISHED') {
+          showError(
+            'دوره در حال آماده‌سازی است',
+            serverMsg || 'این دوره هنوز منتشر نشده است.'
+          );
+          return;
+        }
+        if (detailRes.status === 403) {
+          showError(
+            'شما به این دوره دسترسی ندارید',
+            serverMsg || 'مجوز دسترسی معتبری برای این دوره در حساب شما یافت نشد.',
+            { showPublicLink: true }
+          );
+          return;
+        }
+        if (detailRes.status === 404 || detailRes.status === 400) {
+          showError('دوره یافت نشد', serverMsg || 'دوره مورد نظر یافت نشد.');
+          return;
+        }
+        showError(
+          'خطای موقت در دریافت اطلاعات دوره',
+          serverMsg || 'امکان دریافت سرفصل‌ها و جلسات دوره موقتاً میسر نشد.'
+        );
         return;
       }
-      currentCourse = await detailRes.json();
 
-      if (!currentCourse || !currentCourse.lessons || currentCourse.lessons.length === 0) {
+      const detail: BuyerCourseDetail = await detailRes.json();
+      if (!detail || detail.entitlement_status === 'revoked') {
+        showError('دسترسی شما به این دوره لغو شده است', 'دسترسی شما به این دوره لغو شده است.');
+        return;
+      }
+      currentCourse = detail;
+
+      if (!currentCourse.lessons || currentCourse.lessons.length === 0) {
         showError('جلسه‌ای یافت نشد', 'این دوره هنوز هیچ جلسه بارگذاری‌شده‌ای ندارد.');
         return;
       }
@@ -258,31 +450,32 @@ const site = Astro.locals.site || (await fetchPublicSite(Astro.request));
     }
   }
 
-  function showError(title: string, desc: string) {
-    if (loadingEl) loadingEl.classList.add('hidden');
-    if (contentEl) contentEl.classList.add('hidden');
-    if (errorEl) {
-      errorEl.classList.remove('hidden');
-      if (errorTitle) errorTitle.textContent = title;
-      if (errorDesc) errorDesc.textContent = desc;
-    }
-  }
-
   function renderViewer() {
     if (!currentCourse) return;
     if (loadingEl) loadingEl.classList.add('hidden');
+    if (errorEl) errorEl.classList.add('hidden');
     if (contentEl) {
       contentEl.classList.remove('hidden');
       contentEl.classList.add('grid');
     }
 
-    if (activeCourseTitle) activeCourseTitle.textContent = `دوره: ${currentCourse.title}`;
+    if (activeCourseTitle) {
+      activeCourseTitle.textContent = `دوره: ${currentCourse.title}`;
+    }
+    if (archivedBadge) {
+      if (currentCourse.status === 'archived') {
+        archivedBadge.classList.remove('hidden');
+      } else {
+        archivedBadge.classList.add('hidden');
+      }
+    }
 
     if (playlistEl) {
       playlistEl.replaceChildren();
       currentCourse.lessons.forEach((l) => {
-        const item = document.createElement('div');
-        item.className = 'flex items-center gap-3 p-3 rounded-box border border-base-200 bg-base-200/40 cursor-pointer hover:bg-base-200 transition-all text-xs';
+        const item = document.createElement('button');
+        item.type = 'button';
+        item.className = 'w-full text-start flex items-center gap-3 p-3 rounded-box border border-base-200 bg-base-200/40 cursor-pointer hover:bg-base-200 transition-all text-xs';
         item.setAttribute('data-lesson-id', l.id);
 
         const orderSpan = document.createElement('span');
@@ -300,11 +493,10 @@ const site = Astro.locals.site || (await fetchPublicSite(Astro.request));
 
         const durationDiv = document.createElement('div');
         durationDiv.className = 'text-[11px] text-base-content/60';
-        durationDiv.textContent = `${Math.round(l.duration_seconds / 60)} دقیقه`;
+        durationDiv.textContent = `${Math.max(1, Math.round(l.duration_seconds / 60))} دقیقه`;
         textDiv.appendChild(durationDiv);
 
         item.appendChild(textDiv);
-
         item.addEventListener('click', () => switchLesson(l));
         playlistEl.appendChild(item);
       });
@@ -317,78 +509,266 @@ const site = Astro.locals.site || (await fetchPublicSite(Astro.request));
 
   async function switchLesson(lesson: LessonItem) {
     activeLesson = lesson;
+    activeRequestToken += 1;
+    const token = activeRequestToken;
+
+    activeStreamAbort?.abort();
+    activeStreamAbort = new AbortController();
+
+    // Immediately clear outdated sources so previous lesson never keeps playing or visible on failure
+    clearMediaPlayers();
+
     if (activeTitle) activeTitle.textContent = lesson.title;
     if (activeDesc) activeDesc.textContent = lesson.description || 'توضیحات تکمیلی برای این جلسه ثبت نشده است.';
 
     if (playlistEl) {
-      const items = playlistEl.querySelectorAll('div[data-lesson-id]');
+      const items = playlistEl.querySelectorAll('[data-lesson-id]');
       items.forEach((it) => {
         if (it.getAttribute('data-lesson-id') === lesson.id) {
-          it.className = 'flex items-center gap-3 p-3 rounded-box border border-primary bg-primary/10 text-primary cursor-pointer transition-all text-xs font-bold';
+          it.className = 'w-full text-start flex items-center gap-3 p-3 rounded-box border border-primary bg-primary/10 text-primary cursor-pointer transition-all text-xs font-bold';
+          it.setAttribute('aria-current', 'true');
         } else {
-          it.className = 'flex items-center gap-3 p-3 rounded-box border border-base-200 bg-base-200/40 cursor-pointer hover:bg-base-200 transition-all text-xs';
+          it.className = 'w-full text-start flex items-center gap-3 p-3 rounded-box border border-base-200 bg-base-200/40 cursor-pointer hover:bg-base-200 transition-all text-xs';
+          it.removeAttribute('aria-current');
         }
       });
     }
 
-    await loadLessonMedia(lesson.id);
+    await loadLessonMedia(lesson.id, token, activeStreamAbort.signal, { preservePosition: false });
   }
 
-  async function loadLessonMedia(lessonId: string) {
-    if (playerOverlay) {
-      playerOverlay.classList.remove('hidden');
-      playerOverlay.classList.add('flex');
+  function scheduleAutoRenewal(lessonId: string, token: number, streamData: StreamPayload) {
+    clearAutoRenewTimer();
+    let ttlMs = 0;
+    if (typeof streamData.expires_in_seconds === 'number' && streamData.expires_in_seconds > 0) {
+      ttlMs = streamData.expires_in_seconds * 1000;
+    } else if (streamData.expires_at) {
+      ttlMs = Date.parse(streamData.expires_at) - Date.now();
     }
-    try {
-      const res = await fetch(`/v1/account/courses/${courseIdParam}/lessons/${lessonId}/stream`);
-      if (res.ok) {
-        const streamData = await res.json();
-        const streamUrl = streamData.stream_url;
-        const mimeType = streamData.mime_type || 'video/mp4';
+    if (!Number.isFinite(ttlMs) || ttlMs <= 0) return;
 
-        if (mimeType.startsWith('audio/')) {
-          if (videoPlayer) videoPlayer.classList.add('hidden');
-          if (audioWrapper) audioWrapper.classList.remove('hidden');
-          if (audioTitleDisplay && activeLesson) audioTitleDisplay.textContent = activeLesson.title;
-          if (mediaTypeBadge) mediaTypeBadge.textContent = 'صوت آموزشی';
-          if (audioPlayer) {
-            audioPlayer.src = streamUrl;
-            audioPlayer.load();
+    const leadMs = ttlMs > 45000 ? 30000 : Math.floor(ttlMs * 0.25);
+    const delayMs = Math.max(1000, ttlMs - leadMs);
+
+    autoRenewTimer = window.setTimeout(() => {
+      if (token !== activeRequestToken || activeLesson?.id !== lessonId) return;
+      activeRequestToken += 1;
+      const nextToken = activeRequestToken;
+      activeStreamAbort?.abort();
+      activeStreamAbort = new AbortController();
+      loadLessonMedia(lessonId, nextToken, activeStreamAbort.signal, { preservePosition: true });
+    }, delayMs);
+  }
+
+  async function loadLessonMedia(
+    lessonId: string,
+    token: number,
+    signal: AbortSignal,
+    opts: { preservePosition: boolean }
+  ) {
+    if (!opts.preservePosition) {
+      showOverlay(true);
+    }
+    hideStreamError();
+
+    const currentPlayer =
+      currentMediaMode === 'audio' ? audioPlayer : currentMediaMode === 'video' ? videoPlayer : null;
+    const resumeTime = opts.preservePosition && currentPlayer ? currentPlayer.currentTime : 0;
+    const wasPlaying = opts.preservePosition && currentPlayer ? !currentPlayer.paused : false;
+
+    try {
+      const res = await fetch(
+        `/v1/account/courses/${encodeURIComponent(courseIdParam)}/lessons/${encodeURIComponent(lessonId)}/stream`,
+        { signal }
+      );
+
+      if (token !== activeRequestToken || activeLesson?.id !== lessonId) {
+        return;
+      }
+
+      if (!res.ok) {
+        const err = await res.json().catch(() => null);
+        const code = err?.code || '';
+        const msg = typeof err?.message === 'string' && err.message ? err.message : '';
+        clearMediaPlayers();
+
+        if (res.status === 401) {
+          showError('نشست کاربری منقضی شده است', msg || 'لطفاً دوباره وارد حساب کاربری خود شوید.');
+          return;
+        }
+        if (code === 'ENTITLEMENT_REVOKED') {
+          showError('دسترسی شما به این دوره لغو شده است', msg || 'دسترسی شما به این دوره لغو شده است.');
+          return;
+        }
+        if (res.status === 403) {
+          showError('عدم مجوز پخش جلسه', msg || 'دسترسی به این جلسه مجاز نیست.', { showPublicLink: true });
+          return;
+        }
+
+        setTtlBadge('error', 'خطا در لینک پخش');
+        showStreamError(msg || 'خطا در صدور لینک پخش امن. لطفاً دوباره تلاش کنید.');
+        return;
+      }
+
+      const streamData: StreamPayload = await res.json();
+      if (token !== activeRequestToken || activeLesson?.id !== lessonId) {
+        return;
+      }
+
+      if (!streamData || !streamData.stream_url) {
+        clearMediaPlayers();
+        showStreamError('پاسخ لینک پخش از سرور نامعتبر است.');
+        return;
+      }
+
+      const mimeType = streamData.mime_type || 'video/mp4';
+      const isAudio = mimeType.startsWith('audio/');
+
+      if (isAudio) {
+        currentMediaMode = 'audio';
+        resetMediaElement(videoPlayer);
+        videoPlayer?.classList.add('hidden');
+        audioWrapper?.classList.remove('hidden');
+        if (audioTitleDisplay && activeLesson) audioTitleDisplay.textContent = activeLesson.title;
+        if (mediaTypeBadge) mediaTypeBadge.textContent = 'صوت آموزشی';
+        if (audioPlayer) {
+          if (resumeTime > 0) {
+            audioPlayer.addEventListener(
+              'loadedmetadata',
+              () => {
+                if (token !== activeRequestToken || activeLesson?.id !== lessonId) return;
+                audioPlayer.currentTime = Math.min(resumeTime, audioPlayer.duration || resumeTime);
+                if (wasPlaying) audioPlayer.play().catch(() => {});
+              },
+              { once: true }
+            );
           }
-        } else {
-          if (audioWrapper) audioWrapper.classList.add('hidden');
-          if (videoPlayer) {
-            videoPlayer.classList.remove('hidden');
-            videoPlayer.src = streamUrl;
-            videoPlayer.load();
+          audioPlayer.src = streamData.stream_url;
+          audioPlayer.load();
+        }
+      } else {
+        currentMediaMode = 'video';
+        resetMediaElement(audioPlayer);
+        audioWrapper?.classList.add('hidden');
+        if (mediaTypeBadge) mediaTypeBadge.textContent = 'ویدیو آموزشی';
+        if (videoPlayer) {
+          videoPlayer.classList.remove('hidden');
+          if (resumeTime > 0) {
+            videoPlayer.addEventListener(
+              'loadedmetadata',
+              () => {
+                if (token !== activeRequestToken || activeLesson?.id !== lessonId) return;
+                videoPlayer.currentTime = Math.min(resumeTime, videoPlayer.duration || resumeTime);
+                if (wasPlaying) videoPlayer.play().catch(() => {});
+              },
+              { once: true }
+            );
           }
-          if (mediaTypeBadge) mediaTypeBadge.textContent = 'ویدیو آموزشی';
+          videoPlayer.src = streamData.stream_url;
+          videoPlayer.load();
         }
       }
-    } catch (err) {
-      console.error('Media stream error:', err);
+
+      setTtlBadge('active', 'لینک امن فعال');
+
+      scheduleAutoRenewal(lessonId, token, streamData);
+    } catch (err: unknown) {
+      if (err instanceof Error && err.name === 'AbortError') {
+        return;
+      }
+      if (token !== activeRequestToken || activeLesson?.id !== lessonId) {
+        return;
+      }
+      clearMediaPlayers();
+      setTtlBadge('error', 'خطای اتصال');
+      showStreamError('خطا در برقراری ارتباط برای دریافت لینک پخش.');
     } finally {
-      if (playerOverlay) {
-        playerOverlay.classList.add('hidden');
-        playerOverlay.classList.remove('flex');
+      if (token === activeRequestToken) {
+        showOverlay(false);
       }
     }
   }
 
-  btnRenew?.addEventListener('click', () => {
-    if (activeLesson) loadLessonMedia(activeLesson.id);
-  });
+  function triggerManualRenew() {
+    if (!activeLesson) return;
+    const lessonId = activeLesson.id;
+    activeRequestToken += 1;
+    const token = activeRequestToken;
+    activeStreamAbort?.abort();
+    activeStreamAbort = new AbortController();
+    loadLessonMedia(lessonId, token, activeStreamAbort.signal, { preservePosition: true });
+  }
+
+  btnRenew?.addEventListener('click', triggerManualRenew);
+  btnRetryStream?.addEventListener('click', triggerManualRenew);
+
+  function bindMediaEvents(el: HTMLMediaElement | null) {
+    if (!el) return;
+    el.addEventListener('waiting', () => {
+      if (!el.getAttribute('src')) return;
+      bufferingOverlay?.classList.remove('hidden');
+      bufferingOverlay?.classList.add('flex');
+    });
+    const hideBuffering = () => {
+      bufferingOverlay?.classList.add('hidden');
+      bufferingOverlay?.classList.remove('flex');
+    };
+    el.addEventListener('playing', hideBuffering);
+    el.addEventListener('canplay', hideBuffering);
+    el.addEventListener('seeked', () => {
+      hideBuffering();
+      if (seekStatusLabel && el.getAttribute('src')) {
+        seekStatusLabel.classList.remove('hidden');
+      }
+    });
+    el.addEventListener('error', () => {
+      hideBuffering();
+      if (el.getAttribute('src')) {
+        showStreamError('پخش فایل با خطا مواجه شد یا مهلت لینک امن منقضی شده است. می‌توانید لینک پخش را تمدید کنید.');
+      }
+    });
+  }
+
+  bindMediaEvents(videoPlayer);
+  bindMediaEvents(audioPlayer);
 
   btnAudioBack10?.addEventListener('click', () => {
     if (audioPlayer) audioPlayer.currentTime = Math.max(0, audioPlayer.currentTime - 10);
   });
 
   btnAudioFwd10?.addEventListener('click', () => {
-    if (audioPlayer) audioPlayer.currentTime = Math.min(audioPlayer.duration || 0, audioPlayer.currentTime + 10);
+    if (audioPlayer) {
+      const cap = Number.isFinite(audioPlayer.duration) && audioPlayer.duration > 0
+        ? audioPlayer.duration
+        : audioPlayer.currentTime + 10;
+      audioPlayer.currentTime = Math.min(cap, audioPlayer.currentTime + 10);
+    }
   });
 
   audioSpeedSelect?.addEventListener('change', () => {
     if (audioPlayer) audioPlayer.playbackRate = parseFloat(audioSpeedSelect.value);
+  });
+
+  btnLogout?.addEventListener('click', async () => {
+    btnLogout.disabled = true;
+    logoutError?.classList.add('hidden');
+    try {
+      const res = await fetch('/v1/account/auth/logout', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+      });
+      if (res.ok) {
+        clearMediaPlayers();
+        window.location.replace('/account/courses');
+        return;
+      }
+      const error = await res.json().catch(() => null);
+      if (logoutError) logoutError.textContent = error?.message || 'خروج انجام نشد. دوباره تلاش کنید.';
+    } catch {
+      if (logoutError) logoutError.textContent = 'ارتباط با سرور برقرار نشد. دوباره تلاش کنید.';
+    }
+    logoutError?.classList.remove('hidden');
+    btnLogout.disabled = false;
   });
 
   initViewer();

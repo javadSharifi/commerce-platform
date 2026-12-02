@@ -4,11 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"regexp"
 	"strings"
 
+	"psychology/api/internal/domain/domaindb"
 	"psychology/api/internal/media"
 	"psychology/api/internal/platform/cache"
+	"psychology/api/internal/platform/db"
 	"psychology/api/internal/platform/tenantctx"
 	"psychology/api/internal/settings/settingsdb"
 
@@ -32,21 +35,47 @@ var (
 	templateIDRegex = regexp.MustCompile(`^[a-z0-9-]{2,40}$`)
 )
 
+const (
+	defaultTemplateID = "family-clinic"
+	defaultPaletteID  = "teal-emerald"
+)
+
 // activeTemplateVersions tracks the current active versions of supported templates.
 var activeTemplateVersions = map[string]string{
-	"minimal":    "1.0.0",
-	"clinical":   "1.0.0",
-	"mobile-app": "1.0.0",
-	"editorial":  "1.0.0",
+	"family-clinic":  "1.0.0",
+	"solo-therapist": "1.0.0",
+	"minimal":        "1.0.0",
+	"clinical":       "1.0.0",
+	"mobile-app":     "1.0.0",
+	"editorial":      "1.0.0",
 }
 
 // activePaletteIDs tracks supported color palettes.
 var activePaletteIDs = map[string]bool{
+	"teal-emerald":     true,
 	"calm-sage":        true,
 	"ocean-trust":      true,
 	"warm-sand":        true,
 	"royal-plum":       true,
 	"stitch-editorial": true,
+}
+
+// ActiveTemplateVersions returns a copy of supported template IDs mapped to their active audit version.
+func ActiveTemplateVersions() map[string]string {
+	out := make(map[string]string, len(activeTemplateVersions))
+	for k, v := range activeTemplateVersions {
+		out[k] = v
+	}
+	return out
+}
+
+// ActivePaletteIDs returns a copy of supported palette IDs.
+func ActivePaletteIDs() map[string]bool {
+	out := make(map[string]bool, len(activePaletteIDs))
+	for k, v := range activePaletteIDs {
+		out[k] = v
+	}
+	return out
 }
 
 type PublicSiteProfile struct {
@@ -131,13 +160,8 @@ type SettingsQuerier interface {
 	GetPrimaryVerifiedDomain(ctx context.Context, tenantID pgtype.UUID) (string, error)
 }
 
-// TenantStore executes operations within a tenant-scoped transaction that enforces RLS.
-type TenantStore interface {
-	WithTenantTx(ctx context.Context, fn func(tx pgx.Tx, tenantID uuid.UUID) error) error
-}
-
 type Service struct {
-	store   TenantStore
+	store   db.TenantTransactor
 	queries SettingsQuerier
 }
 
@@ -147,7 +171,7 @@ func NewService(q SettingsQuerier) *Service {
 }
 
 // NewServiceWithStore creates a settings Service that executes operations inside Store.WithTenantTx.
-func NewServiceWithStore(store TenantStore) *Service {
+func NewServiceWithStore(store db.TenantTransactor) *Service {
 	return &Service{store: store}
 }
 
@@ -164,9 +188,7 @@ func fromPgUUID(p pgtype.UUID) uuid.UUID {
 // GetPublicProfile returns only the public, publishable profile fields for a clinic.
 func (s *Service) GetPublicProfile(ctx context.Context, tenantID uuid.UUID) (*PublicSiteProfile, error) {
 	if s.store != nil {
-		if _, ok := tenantctx.ID(ctx); !ok {
-			ctx = tenantctx.With(ctx, tenantID)
-		}
+		ctx = tenantctx.With(ctx, tenantID)
 		var profile *PublicSiteProfile
 		err := s.store.WithTenantTx(ctx, func(tx pgx.Tx, tid uuid.UUID) error {
 			row, err := settingsdb.New(tx).GetPublicSiteProfile(ctx, toPgUUID(tid))
@@ -189,7 +211,7 @@ func (s *Service) GetPublicProfile(ctx context.Context, tenantID uuid.UUID) (*Pu
 
 			tplID := row.TemplateID
 			if tplID == "" {
-				tplID = "minimal"
+				tplID = defaultTemplateID
 			}
 			tplVer := row.TemplateVersion
 			if tplVer == "" {
@@ -205,10 +227,10 @@ func (s *Service) GetPublicProfile(ctx context.Context, tenantID uuid.UUID) (*Pu
 			}
 			paletteID := row.PaletteID
 			if paletteID == "" {
-				paletteID = "calm-sage"
+				paletteID = defaultPaletteID
 			}
 
-			home, err := decodeHomeProfile(row.HomeProfile, row.PortraitMediaID)
+			home, err := decodeHomeProfile(row.HomeProfile, row.PortraitMediaID, row.AboutMediaID)
 			if err != nil {
 				return err
 			}
@@ -254,7 +276,7 @@ func (s *Service) GetPublicProfile(ctx context.Context, tenantID uuid.UUID) (*Pu
 
 	tplID := row.TemplateID
 	if tplID == "" {
-		tplID = "minimal"
+		tplID = defaultTemplateID
 	}
 	tplVer := row.TemplateVersion
 	if tplVer == "" {
@@ -270,10 +292,10 @@ func (s *Service) GetPublicProfile(ctx context.Context, tenantID uuid.UUID) (*Pu
 	}
 	paletteID := row.PaletteID
 	if paletteID == "" {
-		paletteID = "calm-sage"
+		paletteID = defaultPaletteID
 	}
 
-	home, err := decodeHomeProfile(row.HomeProfile, row.PortraitMediaID)
+	home, err := decodeHomeProfile(row.HomeProfile, row.PortraitMediaID, row.AboutMediaID)
 	if err != nil {
 		return nil, err
 	}
@@ -296,9 +318,7 @@ func (s *Service) GetPublicProfile(ctx context.Context, tenantID uuid.UUID) (*Pu
 // GetSettings returns full settings for the clinic admin panel.
 func (s *Service) GetSettings(ctx context.Context, tenantID uuid.UUID) (*SiteSettings, error) {
 	if s.store != nil {
-		if _, ok := tenantctx.ID(ctx); !ok {
-			ctx = tenantctx.With(ctx, tenantID)
-		}
+		ctx = tenantctx.With(ctx, tenantID)
 		var siteSettings *SiteSettings
 		err := s.store.WithTenantTx(ctx, func(tx pgx.Tx, tid uuid.UUID) error {
 			row, err := settingsdb.New(tx).GetSiteSettings(ctx, toPgUUID(tid))
@@ -314,11 +334,11 @@ func (s *Service) GetSettings(ctx context.Context, tenantID uuid.UUID) (*SiteSet
 						Phone:           "",
 						Address:         "",
 						PrimaryColor:    "#0284c7",
-						TemplateID:      "minimal",
+						TemplateID:      defaultTemplateID,
 						TemplateVersion: "1.0.0",
 						ThemeRadius:     "md",
 						ThemeScale:      "md",
-						PaletteID:       "calm-sage",
+						PaletteID:       defaultPaletteID,
 					}
 					return nil
 				}
@@ -333,7 +353,7 @@ func (s *Service) GetSettings(ctx context.Context, tenantID uuid.UUID) (*SiteSet
 
 			tplID := row.TemplateID
 			if tplID == "" {
-				tplID = "minimal"
+				tplID = defaultTemplateID
 			}
 			tplVer := row.TemplateVersion
 			if tplVer == "" {
@@ -349,10 +369,10 @@ func (s *Service) GetSettings(ctx context.Context, tenantID uuid.UUID) (*SiteSet
 			}
 			paletteID := row.PaletteID
 			if paletteID == "" {
-				paletteID = "calm-sage"
+				paletteID = defaultPaletteID
 			}
 
-			home, err := decodeHomeProfile(row.HomeProfile, row.PortraitMediaID)
+			home, err := decodeHomeProfile(row.HomeProfile, row.PortraitMediaID, row.AboutMediaID)
 			if err != nil {
 				return err
 			}
@@ -394,11 +414,11 @@ func (s *Service) GetSettings(ctx context.Context, tenantID uuid.UUID) (*SiteSet
 				Phone:           "",
 				Address:         "",
 				PrimaryColor:    "#0284c7",
-				TemplateID:      "minimal",
+				TemplateID:      defaultTemplateID,
 				TemplateVersion: "1.0.0",
 				ThemeRadius:     "md",
 				ThemeScale:      "md",
-				PaletteID:       "calm-sage",
+				PaletteID:       defaultPaletteID,
 			}, nil
 		}
 		return nil, err
@@ -412,7 +432,7 @@ func (s *Service) GetSettings(ctx context.Context, tenantID uuid.UUID) (*SiteSet
 
 	tplID := row.TemplateID
 	if tplID == "" {
-		tplID = "minimal"
+		tplID = defaultTemplateID
 	}
 	tplVer := row.TemplateVersion
 	if tplVer == "" {
@@ -428,10 +448,10 @@ func (s *Service) GetSettings(ctx context.Context, tenantID uuid.UUID) (*SiteSet
 	}
 	paletteID := row.PaletteID
 	if paletteID == "" {
-		paletteID = "calm-sage"
+		paletteID = defaultPaletteID
 	}
 
-	home, err := decodeHomeProfile(row.HomeProfile, row.PortraitMediaID)
+	home, err := decodeHomeProfile(row.HomeProfile, row.PortraitMediaID, row.AboutMediaID)
 	if err != nil {
 		return nil, err
 	}
@@ -456,9 +476,7 @@ func (s *Service) GetSettings(ctx context.Context, tenantID uuid.UUID) (*SiteSet
 // GetAppearance returns the appearance settings for the clinic.
 func (s *Service) GetAppearance(ctx context.Context, tenantID uuid.UUID) (*SiteAppearance, error) {
 	if s.store != nil {
-		if _, ok := tenantctx.ID(ctx); !ok {
-			ctx = tenantctx.With(ctx, tenantID)
-		}
+		ctx = tenantctx.With(ctx, tenantID)
 		var appearance *SiteAppearance
 		err := s.store.WithTenantTx(ctx, func(tx pgx.Tx, tid uuid.UUID) error {
 			row, err := settingsdb.New(tx).GetSiteAppearance(ctx, toPgUUID(tid))
@@ -466,9 +484,9 @@ func (s *Service) GetAppearance(ctx context.Context, tenantID uuid.UUID) (*SiteA
 				if errors.Is(err, pgx.ErrNoRows) {
 					appearance = &SiteAppearance{
 						TenantID:        tid,
-						TemplateID:      "minimal",
+						TemplateID:      defaultTemplateID,
 						TemplateVersion: "1.0.0",
-						PaletteID:       "calm-sage",
+						PaletteID:       defaultPaletteID,
 						ThemeRadius:     "md",
 						ThemeScale:      "md",
 					}
@@ -479,7 +497,7 @@ func (s *Service) GetAppearance(ctx context.Context, tenantID uuid.UUID) (*SiteA
 
 			tplID := row.TemplateID
 			if tplID == "" {
-				tplID = "minimal"
+				tplID = defaultTemplateID
 			}
 			tplVer := row.TemplateVersion
 			if tplVer == "" {
@@ -487,7 +505,7 @@ func (s *Service) GetAppearance(ctx context.Context, tenantID uuid.UUID) (*SiteA
 			}
 			paletteID := row.PaletteID
 			if paletteID == "" {
-				paletteID = "calm-sage"
+				paletteID = defaultPaletteID
 			}
 			radius := row.ThemeRadius
 			if radius == "" {
@@ -519,9 +537,9 @@ func (s *Service) GetAppearance(ctx context.Context, tenantID uuid.UUID) (*SiteA
 		if errors.Is(err, pgx.ErrNoRows) {
 			return &SiteAppearance{
 				TenantID:        tenantID,
-				TemplateID:      "minimal",
+				TemplateID:      defaultTemplateID,
 				TemplateVersion: "1.0.0",
-				PaletteID:       "calm-sage",
+				PaletteID:       defaultPaletteID,
 				ThemeRadius:     "md",
 				ThemeScale:      "md",
 			}, nil
@@ -531,7 +549,7 @@ func (s *Service) GetAppearance(ctx context.Context, tenantID uuid.UUID) (*SiteA
 
 	tplID := row.TemplateID
 	if tplID == "" {
-		tplID = "minimal"
+		tplID = defaultTemplateID
 	}
 	tplVer := row.TemplateVersion
 	if tplVer == "" {
@@ -539,7 +557,7 @@ func (s *Service) GetAppearance(ctx context.Context, tenantID uuid.UUID) (*SiteA
 	}
 	paletteID := row.PaletteID
 	if paletteID == "" {
-		paletteID = "calm-sage"
+		paletteID = defaultPaletteID
 	}
 	radius := row.ThemeRadius
 	if radius == "" {
@@ -574,7 +592,7 @@ func (s *Service) UpdateSettings(ctx context.Context, tenantID uuid.UUID, params
 
 	templateID := strings.TrimSpace(params.TemplateID)
 	if templateID == "" {
-		templateID = "minimal"
+		templateID = defaultTemplateID
 	} else if !templateIDRegex.MatchString(templateID) {
 		return nil, ErrInvalidTemplateID
 	}
@@ -600,15 +618,13 @@ func (s *Service) UpdateSettings(ctx context.Context, tenantID uuid.UUID, params
 
 	paletteID := strings.TrimSpace(params.PaletteID)
 	if paletteID == "" {
-		paletteID = "calm-sage"
+		paletteID = defaultPaletteID
 	} else if !activePaletteIDs[paletteID] {
 		return nil, ErrInvalidPaletteID
 	}
 
 	if s.store != nil {
-		if _, ok := tenantctx.ID(ctx); !ok {
-			ctx = tenantctx.With(ctx, tenantID)
-		}
+		ctx = tenantctx.With(ctx, tenantID)
 		var updated *SiteSettings
 		err := s.store.WithTenantTx(ctx, func(tx pgx.Tx, tid uuid.UUID) error {
 			var logoMediaID pgtype.UUID
@@ -635,12 +651,10 @@ func (s *Service) UpdateSettings(ctx context.Context, tenantID uuid.UUID, params
 				return err
 			}
 
-			// Record Outbox cache invalidation event within the SAME transaction (AP-11 / PSY-5.3)
-			host, err := q.GetPrimaryVerifiedDomain(ctx, toPgUUID(tid))
-			if err == nil && host != "" {
-				if err := cache.InsertCacheInvalidationEvent(ctx, tx, tid, "site.updated", host, []string{"/", "/courses", "/workshops", "/blog"}); err != nil {
-					return fmt.Errorf("failed to record cache invalidation event: %w", err)
-				}
+			// Record Outbox cache invalidation events across all verified hosts & affected routes within the SAME transaction (AP-11 / P7-T04)
+			host, err := s.invalidatePublishedSite(ctx, tx, tid)
+			if err != nil {
+				return err
 			}
 
 			var savedLogoID *uuid.UUID
@@ -735,15 +749,13 @@ func (s *Service) UpdateProfile(ctx context.Context, tenantID uuid.UUID, params 
 		return nil, ErrInvalidColor
 	}
 
-	homeText, portrait, err := encodeHomeProfile(params.HomeProfile)
+	homeText, portrait, aboutMedia, err := encodeHomeProfile(params.HomeProfile)
 	if err != nil {
 		return nil, err
 	}
 
 	if s.store != nil {
-		if _, ok := tenantctx.ID(ctx); !ok {
-			ctx = tenantctx.With(ctx, tenantID)
-		}
+		ctx = tenantctx.With(ctx, tenantID)
 		var updated *SiteSettings
 		err := s.store.WithTenantTx(ctx, func(tx pgx.Tx, tid uuid.UUID) error {
 			var logoMediaID pgtype.UUID
@@ -751,17 +763,11 @@ func (s *Service) UpdateProfile(ctx context.Context, tenantID uuid.UUID, params 
 				logoMediaID = toPgUUID(*params.LogoMediaID)
 			}
 
-			if portrait.Valid {
-				if err := media.ValidatePublicImage(ctx, tx, tid, fromPgUUID(portrait)); err != nil {
-					switch {
-					case errors.Is(err, media.ErrMediaNotFound), errors.Is(err, media.ErrMediaNotPublic),
-						errors.Is(err, media.ErrMediaNotVerified), errors.Is(err, media.ErrInvalidMimeType),
-						errors.Is(err, media.ErrFileSizeExceeded):
-						return ErrInvalidPortrait
-					default:
-						return err
-					}
-				}
+			if err := validateOptionalHomeMedia(ctx, tx, tid, portrait, ErrInvalidPortrait); err != nil {
+				return err
+			}
+			if err := validateOptionalHomeMedia(ctx, tx, tid, aboutMedia, ErrInvalidAboutMedia); err != nil {
+				return err
 			}
 			q := settingsdb.New(tx)
 			row, err := q.UpsertSiteProfile(ctx, settingsdb.UpsertSiteProfileParams{
@@ -774,20 +780,16 @@ func (s *Service) UpdateProfile(ctx context.Context, tenantID uuid.UUID, params 
 				LogoMediaID:     logoMediaID,
 				HomeProfile:     homeText,
 				PortraitMediaID: portrait,
+				AboutMediaID:    aboutMedia,
 			})
 			if err != nil {
 				return err
 			}
 
-			// Record Outbox cache invalidation event within the SAME transaction (AP-11 / PSY-5.3)
-			host, err := q.GetPrimaryVerifiedDomain(ctx, toPgUUID(tid))
-			if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-				return fmt.Errorf("resolve profile publication host: %w", err)
-			}
-			if host != "" {
-				if err := cache.InsertCacheInvalidationEvent(ctx, tx, tid, "site.updated", host, []string{"/", "/courses", "/workshops", "/blog"}); err != nil {
-					return fmt.Errorf("failed to record cache invalidation event: %w", err)
-				}
+			// Record Outbox cache invalidation events across all verified hosts & affected routes within the SAME transaction (AP-11 / P7-T04)
+			host, err := s.invalidatePublishedSite(ctx, tx, tid)
+			if err != nil {
+				return err
 			}
 
 			var savedLogoID *uuid.UUID
@@ -796,7 +798,7 @@ func (s *Service) UpdateProfile(ctx context.Context, tenantID uuid.UUID, params 
 				savedLogoID = &id
 			}
 
-			home, err := decodeHomeProfile(row.HomeProfile, row.PortraitMediaID)
+			home, err := decodeHomeProfile(row.HomeProfile, row.PortraitMediaID, row.AboutMediaID)
 			if err != nil {
 				return err
 			}
@@ -827,6 +829,9 @@ func (s *Service) UpdateProfile(ctx context.Context, tenantID uuid.UUID, params 
 	if portrait.Valid {
 		return nil, ErrInvalidPortrait
 	}
+	if aboutMedia.Valid {
+		return nil, ErrInvalidAboutMedia
+	}
 	primaryDomain, _ := s.queries.GetPrimaryVerifiedDomain(ctx, toPgUUID(tenantID))
 
 	var logoMediaID pgtype.UUID
@@ -844,6 +849,7 @@ func (s *Service) UpdateProfile(ctx context.Context, tenantID uuid.UUID, params 
 		LogoMediaID:     logoMediaID,
 		HomeProfile:     homeText,
 		PortraitMediaID: portrait,
+		AboutMediaID:    aboutMedia,
 	})
 	if err != nil {
 		return nil, err
@@ -855,7 +861,7 @@ func (s *Service) UpdateProfile(ctx context.Context, tenantID uuid.UUID, params 
 		savedLogoID = &id
 	}
 
-	home, err := decodeHomeProfile(row.HomeProfile, row.PortraitMediaID)
+	home, err := decodeHomeProfile(row.HomeProfile, row.PortraitMediaID, row.AboutMediaID)
 	if err != nil {
 		return nil, err
 	}
@@ -904,54 +910,26 @@ func (s *Service) UpdateAppearance(ctx context.Context, tenantID uuid.UUID, para
 	}
 
 	if s.store != nil {
-		if _, ok := tenantctx.ID(ctx); !ok {
-			ctx = tenantctx.With(ctx, tenantID)
-		}
+		ctx = tenantctx.With(ctx, tenantID)
 		var appearance *SiteAppearance
 		err := s.store.WithTenantTx(ctx, func(tx pgx.Tx, tid uuid.UUID) error {
 			q := settingsdb.New(tx)
-
-			radius := themeRadius
-			scale := themeScale
-			if radius == "" || scale == "" {
-				current, err := q.GetSiteAppearance(ctx, toPgUUID(tid))
-				if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-					return err
-				}
-				if radius == "" {
-					if current.ThemeRadius != "" {
-						radius = current.ThemeRadius
-					} else {
-						radius = "md"
-					}
-				}
-				if scale == "" {
-					if current.ThemeScale != "" {
-						scale = current.ThemeScale
-					} else {
-						scale = "md"
-					}
-				}
-			}
 
 			row, err := q.UpsertSiteAppearance(ctx, settingsdb.UpsertSiteAppearanceParams{
 				TenantID:        toPgUUID(tid),
 				TemplateID:      templateID,
 				TemplateVersion: templateVersion,
 				PaletteID:       paletteID,
-				ThemeRadius:     radius,
-				ThemeScale:      scale,
+				ThemeRadius:     themeRadius,
+				ThemeScale:      themeScale,
 			})
 			if err != nil {
 				return err
 			}
 
-			// Record Outbox event within SAME transaction
-			host, err := q.GetPrimaryVerifiedDomain(ctx, toPgUUID(tid))
-			if err == nil && host != "" {
-				if err := cache.InsertCacheInvalidationEvent(ctx, tx, tid, "site.updated", host, []string{"/", "/courses", "/workshops", "/blog"}); err != nil {
-					return fmt.Errorf("failed to record cache invalidation event: %w", err)
-				}
+			// Record Outbox cache invalidation events across all verified hosts & affected routes within the SAME transaction (P7-T04)
+			if _, err := s.invalidatePublishedSite(ctx, tx, tid); err != nil {
+				return err
 			}
 
 			appearance = &SiteAppearance{
@@ -970,36 +948,13 @@ func (s *Service) UpdateAppearance(ctx context.Context, tenantID uuid.UUID, para
 		return appearance, nil
 	}
 
-	radius := themeRadius
-	scale := themeScale
-	if radius == "" || scale == "" {
-		current, err := s.queries.GetSiteAppearance(ctx, toPgUUID(tenantID))
-		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-			return nil, err
-		}
-		if radius == "" {
-			if current.ThemeRadius != "" {
-				radius = current.ThemeRadius
-			} else {
-				radius = "md"
-			}
-		}
-		if scale == "" {
-			if current.ThemeScale != "" {
-				scale = current.ThemeScale
-			} else {
-				scale = "md"
-			}
-		}
-	}
-
 	row, err := s.queries.UpsertSiteAppearance(ctx, settingsdb.UpsertSiteAppearanceParams{
 		TenantID:        toPgUUID(tenantID),
 		TemplateID:      templateID,
 		TemplateVersion: templateVersion,
 		PaletteID:       paletteID,
-		ThemeRadius:     radius,
-		ThemeScale:      scale,
+		ThemeRadius:     themeRadius,
+		ThemeScale:      themeScale,
 	})
 	if err != nil {
 		return nil, err
@@ -1013,4 +968,65 @@ func (s *Service) UpdateAppearance(ctx context.Context, tenantID uuid.UUID, para
 		ThemeRadius:     row.ThemeRadius,
 		ThemeScale:      row.ThemeScale,
 	}, nil
+}
+
+func (s *Service) invalidatePublishedSite(ctx context.Context, tx pgx.Tx, tid uuid.UUID) (string, error) {
+	domains, err := domaindb.New(tx).ListDomainsByTenant(ctx, toPgUUID(tid))
+	if err != nil {
+		return "", fmt.Errorf("resolve publication hosts: %w", err)
+	}
+	var primaryHost string
+	verifiedHosts := make([]string, 0, len(domains))
+	for _, d := range domains {
+		if !d.IsVerified {
+			continue
+		}
+		verifiedHosts = append(verifiedHosts, d.Host)
+		if d.IsPrimary || primaryHost == "" {
+			primaryHost = d.Host
+		}
+	}
+	if len(verifiedHosts) == 0 {
+		return "", nil
+	}
+
+	routes, err := settingsdb.New(tx).ListPublishedContentRoutes(ctx, toPgUUID(tid))
+	if err != nil {
+		return "", fmt.Errorf("list published clinic routes: %w", err)
+	}
+	detailPaths := make([]string, 0, len(routes))
+	for _, route := range routes {
+		escaped := url.PathEscape(route.RouteKey)
+		switch route.Kind {
+		case "blog":
+			detailPaths = append(detailPaths, "/blog/"+escaped)
+		case "course":
+			detailPaths = append(detailPaths, "/courses/"+escaped)
+		case "workshop":
+			detailPaths = append(detailPaths, "/workshops/"+escaped)
+		}
+	}
+
+	paths := cache.SiteRouteFamilyPaths(detailPaths...)
+	if err := cache.InsertCacheInvalidationEventsForHosts(ctx, tx, tid, "site.updated", verifiedHosts, paths); err != nil {
+		return "", fmt.Errorf("failed to record cache invalidation event: %w", err)
+	}
+	return primaryHost, nil
+}
+
+func validateOptionalHomeMedia(ctx context.Context, tx pgx.Tx, tid uuid.UUID, assetID pgtype.UUID, invalidErr error) error {
+	if !assetID.Valid {
+		return nil
+	}
+	if err := media.ValidatePublicImage(ctx, tx, tid, fromPgUUID(assetID)); err != nil {
+		switch {
+		case errors.Is(err, media.ErrMediaNotFound), errors.Is(err, media.ErrMediaNotPublic),
+			errors.Is(err, media.ErrMediaNotVerified), errors.Is(err, media.ErrInvalidMimeType),
+			errors.Is(err, media.ErrFileSizeExceeded):
+			return invalidErr
+		default:
+			return err
+		}
+	}
+	return nil
 }

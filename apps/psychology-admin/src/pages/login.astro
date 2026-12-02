@@ -1,5 +1,6 @@
 ---
 import '@psychology/ui/styles/base.css';
+import { Lock } from '@lucide/astro';
 
 const title = 'ورود به پنل مدیریت مطب';
 
@@ -24,8 +25,8 @@ Astro.response.headers.set('Cache-Control', 'no-store, no-cache, must-revalidate
     <div class="card w-full max-w-md bg-base-100 shadow-xl border border-base-300">
       <div class="card-body p-6 sm:p-8">
         <div class="text-center mb-6">
-          <div class="inline-flex items-center justify-center w-14 h-14 rounded-2xl bg-primary/10 text-primary text-2xl mb-3 shadow-inner">
-            🔐
+          <div class="inline-flex items-center justify-center w-14 h-14 rounded-2xl bg-primary/10 text-primary mb-3 shadow-inner">
+            <Lock class="w-7 h-7" aria-hidden="true" />
           </div>
           <h1 class="text-xl font-bold text-base-content">ورود به پنل مدیریت</h1>
           <p class="text-xs text-base-content/60 mt-1.5">
@@ -90,7 +91,6 @@ Astro.response.headers.set('Cache-Control', 'no-store, no-cache, must-revalidate
       const submitBtn = document.getElementById('login-submit-btn') as HTMLButtonElement | null;
       const errorAlert = document.getElementById('login-error-alert');
       const errorText = document.getElementById('login-error-text');
-      const apiBase = import.meta.env.PUBLIC_API_URL || '';
 
       form?.addEventListener('submit', async (e) => {
         e.preventDefault();
@@ -111,8 +111,7 @@ Astro.response.headers.set('Cache-Control', 'no-store, no-cache, must-revalidate
         }
 
         try {
-          const loginUrl = apiBase ? `${apiBase}/v1/admin/auth/login` : '/v1/admin/auth/login';
-          const res = await fetch(loginUrl, {
+          const res = await fetch('/v1/admin/auth/login', {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
@@ -121,10 +120,6 @@ Astro.response.headers.set('Cache-Control', 'no-store, no-cache, must-revalidate
           });
 
           if (res.ok) {
-            const data = await res.json().catch(() => ({}));
-            if (data?.token) {
-              document.cookie = `session_token=${data.token}; path=/; SameSite=Lax;`;
-            }
             window.location.href = '/';
             return;
           }

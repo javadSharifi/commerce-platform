@@ -1,0 +1,75 @@
+{
+  "version_policy": {
+    "mode": "audit_marker",
+    "render_resolution": "active_by_template_id",
+    "breaking_change_strategy": "new_template_id",
+    "decision_ref": "PSY-D09"
+  },
+  "defaults": {
+    "template_id": "family-clinic",
+    "template_version": "1.0.0",
+    "palette_id": "teal-emerald",
+    "theme_radius": "md",
+    "theme_scale": "md"
+  },
+  "templates": [
+    {
+      "id": "family-clinic",
+      "version": "1.0.0",
+      "daisy_theme": "family-clinic"
+    },
+    {
+      "id": "solo-therapist",
+      "version": "1.0.0",
+      "daisy_theme": "solo-therapist"
+    },
+    {
+      "id": "minimal",
+      "version": "1.0.0",
+      "daisy_theme": "minimal"
+    },
+    {
+      "id": "clinical",
+      "version": "1.0.0",
+      "daisy_theme": "clinical"
+    },
+    {
+      "id": "mobile-app",
+      "version": "1.0.0",
+      "daisy_theme": "mobile-app"
+    },
+    {
+      "id": "editorial",
+      "version": "1.0.0",
+      "daisy_theme": "editorial"
+    }
+  ],
+  "palettes": [
+    {
+      "id": "teal-emerald",
+      "primary_color": "#005C70"
+    },
+    {
+      "id": "calm-sage",
+      "primary_color": "#3b7a57"
+    },
+    {
+      "id": "ocean-trust",
+      "primary_color": "#0369a1"
+    },
+    {
+      "id": "warm-sand",
+      "primary_color": "#b45309"
+    },
+    {
+      "id": "royal-plum",
+      "primary_color": "#7e22ce"
+    },
+    {
+      "id": "stitch-editorial",
+      "primary_color": "#2d4f43"
+    }
+  ],
+  "radii": ["sm", "md", "lg"],
+  "scales": ["sm", "md", "lg"]
+}

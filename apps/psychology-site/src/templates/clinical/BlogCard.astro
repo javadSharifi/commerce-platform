@@ -1,40 +1,40 @@
 ---
-import type { BlogCardVM } from '../view-models.js';
+import ContentCard from '../shared/ContentCard.astro';
+import { safeInternalHref, type BlogCardVM } from '../view-models.js';
 
 interface Props extends BlogCardVM {}
 
-const { slug, title, excerpt, dateLabel, coverUrl } = Astro.props;
+const { slug, href, ctaLabel, title, excerpt, dateLabel, coverUrl, category } = Astro.props;
+const targetHref = safeInternalHref(href ?? (slug ? `/blog/${slug}` : undefined), '/blog');
 ---
 
-<article class="card bg-base-100 border border-base-300 hover:border-primary/60 transition-all duration-200 overflow-hidden shadow-xs rounded-xl flex flex-col h-full">
-  {coverUrl && (
-    <figure class="aspect-video w-full bg-base-200 overflow-hidden">
-      <img src={coverUrl} alt={title} class="w-full h-full object-cover" loading="lazy" />
-    </figure>
+<ContentCard
+  title={title}
+  href={targetHref}
+  coverUrl={coverUrl}
+  cardClass="card bg-base-100 border border-base-300 hover:border-primary/60 transition-all duration-200 overflow-hidden shadow-xs rounded-xl flex flex-col h-full"
+  bodyClass="card-body p-5 flex flex-col flex-1 justify-between"
+  footerClass="pt-3 border-t border-base-200"
+>
+  {(dateLabel || category) && (
+    <div slot="meta" class="flex items-center gap-2 text-xs text-base-content/70 mb-2">
+      <span class="w-1.5 h-1.5 rounded-full bg-primary inline-block" aria-hidden="true"></span>
+      {category && <span class="badge badge-sm badge-outline">{category}</span>}
+      {dateLabel && <time>{dateLabel}</time>}
+    </div>
   )}
 
-  <div class="card-body p-5 flex flex-col flex-1 justify-between">
-    <div>
-      <div class="flex items-center gap-2 text-xs text-base-content/60 mb-2">
-        <span class="w-1.5 h-1.5 rounded-full bg-primary inline-block"></span>
-        <time>{dateLabel}</time>
-      </div>
+  {excerpt && (
+    <p slot="body" class="text-sm text-base-content/75 line-clamp-3 leading-relaxed mb-4">
+      {excerpt}
+    </p>
+  )}
 
-      <h3 class="card-title text-base sm:text-lg font-bold text-base-content mb-2 line-clamp-2">
-        <a href={`/blog/${slug}`} class="hover:text-primary transition-colors">
-          {title}
-        </a>
-      </h3>
-
-      <p class="text-sm text-base-content/75 line-clamp-3 leading-relaxed mb-4">
-        {excerpt}
-      </p>
-    </div>
-
-    <div class="pt-3 border-t border-base-200">
-      <a href={`/blog/${slug}`} class="text-sm font-semibold text-primary hover:text-primary/80 inline-flex items-center gap-1">
-        مطالعه مقاله تخصصی &larr;
-      </a>
-    </div>
-  </div>
-</article>
+  <a
+    slot="footer"
+    href={targetHref}
+    class="text-sm font-semibold text-primary hover:text-primary/80 inline-flex items-center gap-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary rounded-sm"
+  >
+    {ctaLabel || 'مطالعه مقاله تخصصی'} &larr;
+  </a>
+</ContentCard>

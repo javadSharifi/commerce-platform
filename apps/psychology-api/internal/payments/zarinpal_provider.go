@@ -64,6 +64,13 @@ func (p *ZarinPalProvider) Name() string {
 	return "zarinpal"
 }
 
+// Capabilities records verified gateway guarantees for ZarinPal v4.
+// ZarinPal request.json has no verified idempotent initiation-correlation lookup by client reference;
+// ambiguous timeouts must therefore remain in initiation_uncertain pending review.
+func (p *ZarinPalProvider) Capabilities() ProviderCapabilities {
+	return ProviderCapabilities{CorrelatesInitiation: false}
+}
+
 type zpMetadata struct {
 	Mobile string `json:"mobile,omitempty"`
 	Email  string `json:"email,omitempty"`

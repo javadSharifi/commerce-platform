@@ -6,13 +6,47 @@ import { spawn } from 'node:child_process';
 test('PSY-5.15: SSR runtime with INTERNAL_API_URL, unknown host 404, unreachable 503, no-store and no sample data leak', async () => {
   // 1. Setup mock backend API on an ephemeral port
   let apiCallCount = 0;
+  let siteCallCount = 0;
+  let hangCatalog = false;
+  let failBlogCatalog = false;
+  let emptyBookingHost = false;
+  let failBookingHost = false;
   const mockApi = http.createServer((req, res) => {
     apiCallCount++;
-    const host = (req.headers.host || '').split(':')[0];
+    const host = req.headers.host === 'alias-alpha.ir' ? 'clinic-alpha.ir' : req.headers.host;
+
+    if (req.url === '/v1/public/site') {
+      siteCallCount++;
+    }
+    if (hangCatalog && req.url === '/v1/public/workshops') {
+      // Leave open beyond request deadline; closed when server shuts down.
+      res.socket?.unref();
+      return;
+    }
+    if (failBlogCatalog && req.url === '/v1/public/blog') {
+      return res.writeHead(503, { 'Content-Type': 'application/json' }).end(JSON.stringify({ code: 'UNAVAILABLE' }));
+    }
+    if (req.url === '/v1/public/therapists') {
+      if (failBookingHost) {
+        return res.writeHead(503, { 'Content-Type': 'application/json' }).end(JSON.stringify({ code: 'UNAVAILABLE' }));
+      }
+      if (emptyBookingHost) {
+        return res.writeHead(200, { 'Content-Type': 'application/json' }).end('[]');
+      }
+      return res.writeHead(200, { 'Content-Type': 'application/json' }).end('[]');
+    }
 
     if (['clinic-alpha.ir', 'clinic-beta.ir'].includes(host) &&
         ['/v1/public/courses', '/v1/public/workshops', '/v1/public/blog'].includes(req.url)) {
-      return res.writeHead(200, { 'Content-Type': 'application/json' }).end('[]');
+      const items = req.url.endsWith('/courses')
+        ? [{ slug: host.split('.')[0], status: 'published' }, { slug: `${host.split('.')[0]}-draft`, status: 'draft' }]
+        : [];
+      return res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(items));
+    }
+    if (host === 'clinic-alpha.ir' && req.url === '/v1/public/workshops/registrations/a?lookup_token=fixture') {
+      return res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({
+        registration_id: 'a', workshop_title: 'کارگاه آلفا', guest_name: 'مراجع آلفا', status: 'confirmed',
+      }));
     }
 
     if (req.url === '/v1/public/site') {
@@ -73,10 +107,10 @@ test('PSY-5.15: SSR runtime with INTERNAL_API_URL, unknown host 404, unreachable
 
   // 2. Spawn psychology-site production build with runtime INTERNAL_API_URL
   const sitePort = 4396;
-  const getAsHost = (host, forwardedHost) => new Promise((resolve, reject) => {
+  const getAsHost = (host, forwardedHost, path = '/') => new Promise((resolve, reject) => {
     http.get({
-      hostname: '127.0.0.1', port: sitePort, path: '/',
-      headers: { Host: host, ...(forwardedHost && { 'X-Forwarded-Host': forwardedHost }) },
+      hostname: '127.0.0.1', port: sitePort, path,
+      headers: { Host: host, ...(forwardedHost && { 'X-Forwarded-Host': forwardedHost, 'X-Forwarded-Proto': 'http' }) },
     }, async response => {
       try {
         const body = Buffer.concat(await Array.fromAsync(response));
@@ -150,6 +184,94 @@ test('PSY-5.15: SSR runtime with INTERNAL_API_URL, unknown host 404, unreachable
     assert.doesNotMatch(htmlUnknown, /کلینیک روان‌شناسی و مشاوره مهر/);
     assert.doesNotMatch(htmlUnknown, /دکتر علوی/);
 
+    const alias = await getAsHost('ALIAS-ALPHA.IR.:443', 'clinic-beta.ir');
+    assert.strictEqual(alias.status, 200);
+    assert.match(await alias.text(), /دکتر آلفایی/);
+    const registrationPath = '/workshops/registrations/a?lookup_token=fixture';
+    const registration = await getAsHost('ALIAS-ALPHA.IR.:443', 'clinic-beta.ir', registrationPath);
+    assert.strictEqual(registration.headers.get('cache-control'), 'private, no-store');
+    assert.match(await registration.text(), /کارگاه آلفا/);
+    const otherRegistration = await getAsHost('clinic-beta.ir', 'clinic-alpha.ir', registrationPath);
+    assert.doesNotMatch(await otherRegistration.text(), /کارگاه آلفا/);
+
+    for (const [authority, scope, otherScope] of [
+      ['CLINIC-ALPHA.IR.:443', 'clinic-alpha', 'clinic-beta'],
+      ['clinic-beta.ir', 'clinic-beta', 'clinic-alpha'],
+      ['ALIAS-ALPHA.IR.:443', 'clinic-alpha', 'clinic-beta'],
+    ]) {
+      const sitemap = await getAsHost(authority, `${otherScope}.ir`, '/sitemap.xml');
+      assert.strictEqual(sitemap.status, 200);
+      assert.match(sitemap.headers.get('cache-control') ?? '', /public/);
+      const xml = await sitemap.text();
+      const expectedHost = authority.toLowerCase().split(':')[0].replace(/\.$/, '');
+      assert.ok(xml.includes(`https://${expectedHost}/courses/${scope}</loc>`), xml);
+      assert.ok(!xml.includes(`${scope}-draft`), xml);
+      assert.ok(!xml.includes(otherScope), xml);
+    }
+
+    // Single site-resolution request per route across all route families (P7-T01)
+    for (const routePath of [
+      '/',
+      '/preview',
+      '/courses',
+      '/workshops',
+      '/blog',
+      '/booking',
+      '/workshops/registrations/a?lookup_token=fixture',
+      '/account/courses',
+      '/account/courses/c-1',
+      '/sitemap.xml',
+    ]) {
+      const beforeSite = siteCallCount;
+      const beforeTotal = apiCallCount;
+      const started = performance.now();
+      const resp = await getAsHost('clinic-alpha.ir', 'clinic-beta.ir', routePath);
+      const elapsedMs = performance.now() - started;
+      await resp.arrayBuffer();
+      assert.strictEqual(siteCallCount - beforeSite, 1, `expected exactly 1 /v1/public/site call for ${routePath}`);
+      assert.ok(apiCallCount - beforeTotal >= 1, `expected bounded API calls for ${routePath}`);
+      assert.ok(elapsedMs < 2000, `expected fast response on ${routePath}, got ${elapsedMs.toFixed(1)}ms`);
+    }
+
+    // Booking empty vs upstream unavailable (P5-T07)
+    emptyBookingHost = true;
+    const bookingEmpty = await getAsHost('clinic-alpha.ir', undefined, '/booking');
+    assert.strictEqual(bookingEmpty.status, 200);
+    assert.strictEqual(bookingEmpty.headers.get('cache-control'), 'private, no-store');
+    assert.match(await bookingEmpty.text(), /در حال حاضر درمانگری برای رزرو حضوری معرفی نشده است/);
+    emptyBookingHost = false;
+
+    failBookingHost = true;
+    const bookingDown = await getAsHost('clinic-alpha.ir', undefined, '/booking');
+    assert.strictEqual(bookingDown.status, 200);
+    assert.strictEqual(bookingDown.headers.get('cache-control'), 'private, no-store');
+    assert.match(await bookingDown.text(), /دریافت فهرست درمانگران موقتاً ممکن نیست/);
+    failBookingHost = false;
+
+    // Explicit sitemap availability policy: 503 + private, no-store on catalog error or deadline timeout (P7-T01)
+    failBlogCatalog = true;
+    const sitemapPartialErr = await getAsHost('clinic-alpha.ir', undefined, '/sitemap.xml');
+    assert.strictEqual(sitemapPartialErr.status, 503);
+    assert.strictEqual(sitemapPartialErr.headers.get('cache-control'), 'private, no-store');
+    assert.doesNotMatch(await sitemapPartialErr.text(), /<urlset/);
+    failBlogCatalog = false;
+
+    hangCatalog = true;
+    const timeoutStart = performance.now();
+    const sitemapTimedOut = await getAsHost('clinic-alpha.ir', undefined, '/sitemap.xml');
+    const timeoutElapsed = performance.now() - timeoutStart;
+    assert.strictEqual(sitemapTimedOut.status, 503);
+    assert.strictEqual(sitemapTimedOut.headers.get('cache-control'), 'private, no-store');
+    assert.ok(timeoutElapsed < 2800, `sitemap timeout exceeded bound: ${timeoutElapsed.toFixed(1)}ms`);
+    hangCatalog = false;
+
+    for (const host of ['unknown-random-clinic.ir', 'unverified-clinic.ir', '.clinic-alpha.ir']) {
+      const sitemap = await getAsHost(host, 'clinic-alpha.ir', '/sitemap.xml');
+      assert.strictEqual(sitemap.status, 404, host);
+      assert.strictEqual(sitemap.headers.get('cache-control'), 'private, no-store');
+      assert.doesNotMatch(await sitemap.text(), /<urlset/);
+    }
+
     // -------------------------------------------------------------------------
     // Scenario 4: Unreachable API receives explicit 503 without shared cache (no-store)
     // -------------------------------------------------------------------------
@@ -162,6 +284,9 @@ test('PSY-5.15: SSR runtime with INTERNAL_API_URL, unknown host 404, unreachable
     assert.match(htmlUnreachable, /سرویس موقتاً در دسترس نیست/);
     assert.doesNotMatch(htmlUnreachable, /کلینیک روان‌شناسی و مشاوره مهر/);
     assert.doesNotMatch(htmlUnreachable, /دکتر علوی/);
+    const sitemapUnreachable = await getAsHost('clinic-alpha.ir', undefined, '/sitemap.xml');
+    assert.strictEqual(sitemapUnreachable.status, 503);
+    assert.strictEqual(sitemapUnreachable.headers.get('cache-control'), 'private, no-store');
   } finally {
     child.kill('SIGTERM');
     try {

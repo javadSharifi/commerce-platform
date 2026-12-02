@@ -12,24 +12,37 @@ type MockPaymentProvider struct {
 	mu                       sync.Mutex
 	RequestCalls             []PaymentRequest
 	VerifyCalls              []VerifyRequest
+	CorrelateCalls           []string
 	SimulateTimeout          bool
+	SimulatePostSendTimeout  bool
 	SimulateNetworkError     bool
 	SimulateGatewayRejection bool
+	SupportsCorrelation      bool
 	GatewayErrorMessage      string
 	FixedAuthority           string
 	CustomRequestHandler     func(ctx context.Context, req PaymentRequest) (*PaymentResponse, error)
 	CustomVerifyHandler      func(ctx context.Context, req VerifyRequest) (*VerifyResponse, error)
+	CustomCorrelateHandler   func(ctx context.Context, clientReference string, amountRials int64) (*PaymentResponse, error)
+	correlatedResponses      map[string]*PaymentResponse
 }
 
 func NewMockPaymentProvider() *MockPaymentProvider {
 	return &MockPaymentProvider{
-		RequestCalls: make([]PaymentRequest, 0),
-		VerifyCalls:  make([]VerifyRequest, 0),
+		RequestCalls:        make([]PaymentRequest, 0),
+		VerifyCalls:         make([]VerifyRequest, 0),
+		CorrelateCalls:      make([]string, 0),
+		correlatedResponses: make(map[string]*PaymentResponse),
 	}
 }
 
 func (m *MockPaymentProvider) Name() string {
 	return "mock"
+}
+
+func (m *MockPaymentProvider) Capabilities() ProviderCapabilities {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return ProviderCapabilities{CorrelatesInitiation: m.SupportsCorrelation}
 }
 
 func (m *MockPaymentProvider) RequestPayment(ctx context.Context, req PaymentRequest) (*PaymentResponse, error) {
@@ -54,6 +67,15 @@ func (m *MockPaymentProvider) RequestPayment(ctx context.Context, req PaymentReq
 		return nil, ErrGatewayRejected
 	}
 
+	if m.SupportsCorrelation && req.ClientReference != "" {
+		if existing, ok := m.correlatedResponses[req.ClientReference]; ok {
+			if m.SimulatePostSendTimeout {
+				return nil, ErrGatewayTimeout
+			}
+			return existing, nil
+		}
+	}
+
 	authority := m.FixedAuthority
 	if authority == "" {
 		bytes := make([]byte, 16)
@@ -61,13 +83,45 @@ func (m *MockPaymentProvider) RequestPayment(ctx context.Context, req PaymentReq
 		authority = "mock_auth_" + hex.EncodeToString(bytes)
 	}
 
-	paymentURL := "https://test-pay.example.com/mock-gateway?authority=" + authority
-
-	return &PaymentResponse{
+	resp := &PaymentResponse{
 		Authority:  authority,
-		PaymentURL: paymentURL,
+		PaymentURL: "https://test-pay.example.com/mock-gateway?authority=" + authority,
 		FeeRials:   0,
-	}, nil
+	}
+	if req.ClientReference != "" {
+		if m.correlatedResponses == nil {
+			m.correlatedResponses = make(map[string]*PaymentResponse)
+		}
+		m.correlatedResponses[req.ClientReference] = resp
+	}
+	if m.SimulatePostSendTimeout {
+		return nil, ErrGatewayTimeout
+	}
+
+	return resp, nil
+}
+
+func (m *MockPaymentProvider) CorrelateInitiation(ctx context.Context, clientReference string, amountRials int64) (*PaymentResponse, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	m.CorrelateCalls = append(m.CorrelateCalls, clientReference)
+	if m.CustomCorrelateHandler != nil {
+		return m.CustomCorrelateHandler(ctx, clientReference, amountRials)
+	}
+	if !m.SupportsCorrelation {
+		return nil, ErrGatewayAttemptNotCreated
+	}
+	if m.SimulateTimeout || m.SimulatePostSendTimeout {
+		return nil, ErrGatewayTimeout
+	}
+	if m.SimulateNetworkError {
+		return nil, ErrGatewayUnavailable
+	}
+	if resp, ok := m.correlatedResponses[clientReference]; ok {
+		return resp, nil
+	}
+	return nil, ErrGatewayAttemptNotCreated
 }
 
 func (m *MockPaymentProvider) VerifyPayment(ctx context.Context, req VerifyRequest) (*VerifyResponse, error) {

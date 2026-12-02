@@ -28,6 +28,7 @@ type Handler struct {
 	domainResolver *domain.Resolver
 	authService    *auth.Service
 	paymentService CoursePaymentService
+	cookieSecure   bool
 }
 
 func NewHandler(buyerSvc *BuyerService, adminSvc *AdminCourseService, dr *domain.Resolver, as *auth.Service, ps ...CoursePaymentService) *Handler {
@@ -36,6 +37,7 @@ func NewHandler(buyerSvc *BuyerService, adminSvc *AdminCourseService, dr *domain
 		adminService:   adminSvc,
 		domainResolver: dr,
 		authService:    as,
+		cookieSecure:   auth.SessionCookieSecure(),
 	}
 	if len(ps) > 0 {
 		h.paymentService = ps[0]
@@ -62,35 +64,58 @@ func writeJSON(w http.ResponseWriter, status int, data any) {
 	_ = json.NewEncoder(w).Encode(data)
 }
 
+func privateCourseResponse(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "private, no-cache, no-store, must-revalidate")
+		w.Header().Set("Pragma", "no-cache")
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (h *Handler) requireCourseCheckout(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if h.paymentService == nil {
+			writeJSONError(w, http.StatusServiceUnavailable, "PAYMENT_UNAVAILABLE", "خرید دوره در این نسخه در دسترس نیست.")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 func (h *Handler) MountRoutes(r chi.Router) {
 	// Public Courses
 	r.Get("/public/courses", h.handleListPublicCourses)
 	r.Get("/public/courses/{slug}", h.handleGetPublicCourse)
-	r.Get("/public/courses/{slug}/lessons/{lessonId}/preview-stream", h.handleGetPublicLessonPreviewStream)
+	r.With(privateCourseResponse).Get("/public/courses/{slug}/lessons/{lessonId}/preview-stream", h.handleGetPublicLessonPreviewStream)
 
 	// Single-course checkout (authenticated buyer only)
 	r.Group(func(chk chi.Router) {
+		chk.Use(privateCourseResponse)
+		chk.Use(h.requireCourseCheckout)
 		chk.Use(RequireBuyerAuth(h.buyerService, h.domainResolver))
 		chk.Post("/public/courses/{slug}/checkout", h.handleCourseCheckout)
 	})
 
 	// Account buyer authentication
-	r.Post("/account/auth/otp/send", h.handleSendBuyerOTP)
-	r.Post("/account/auth/otp/verify", h.handleVerifyBuyerOTP)
+	r.With(privateCourseResponse).Post("/account/auth/otp/send", h.handleSendBuyerOTP)
+	r.With(privateCourseResponse, auth.CSRFProtection()).Post("/account/auth/otp/verify", h.handleVerifyBuyerOTP)
 
 	// Protected buyer routes
 	r.Group(func(buyer chi.Router) {
+		buyer.Use(privateCourseResponse)
 		buyer.Use(RequireBuyerAuth(h.buyerService, h.domainResolver))
 
-		buyer.Post("/account/auth/logout", h.handleBuyerLogout)
+		buyer.With(protectBuyerCookieLogout).Post("/account/auth/logout", h.handleBuyerLogout)
 		buyer.Get("/account/auth/me", h.handleBuyerMe)
 		buyer.Get("/account/courses", h.handleListMyCourses)
 		buyer.Get("/account/courses/my", h.handleListMyCourses)
+		buyer.Get("/account/courses/{courseId}", h.handleGetMyCourseDetail)
 		buyer.Get("/account/courses/{courseId}/lessons/{lessonId}/stream", h.handleGetPrivateLessonStream)
 	})
 
 	// Admin Courses & Lessons routes
 	r.Group(func(admin chi.Router) {
+		admin.Use(privateCourseResponse)
 		if h.authService != nil {
 			admin.Use(auth.Authenticate(h.authService))
 			admin.Use(auth.RequireTenantMembership(h.authService))
@@ -165,6 +190,10 @@ func (h *Handler) handleGetPublicCourse(w http.ResponseWriter, r *http.Request) 
 }
 
 func (h *Handler) handleGetPublicLessonPreviewStream(w http.ResponseWriter, r *http.Request) {
+	if h.buyerService.mediaSigner == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "STORAGE_UNAVAILABLE", "پخش رسانه در حال حاضر در دسترس نیست.")
+		return
+	}
 	tenantID, err := resolveTenantID(r, h.domainResolver)
 	if err != nil {
 		writeJSONError(w, http.StatusNotFound, "TENANT_NOT_FOUND", "دامنه کلینیک یافت نشد.")
@@ -179,7 +208,7 @@ func (h *Handler) handleGetPublicLessonPreviewStream(w http.ResponseWriter, r *h
 		return
 	}
 
-	out, err := h.buyerService.GetPublicLessonPreviewStreamURL(r.Context(), tenantID, slug, lessonID)
+	out, err := h.buyerService.GetPublicLessonPreviewStreamURL(tenantctx.With(r.Context(), tenantID), tenantID, slug, lessonID)
 	if err != nil {
 		if errors.Is(err, ErrLessonNotFreePreview) {
 			writeJSONError(w, http.StatusForbidden, "PREVIEW_FORBIDDEN", err.Error())
@@ -204,6 +233,7 @@ type CourseCheckoutRequest struct {
 }
 
 func (h *Handler) handleCourseCheckout(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "private, no-store")
 	tenantID, err := resolveTenantID(r, h.domainResolver)
 	if err != nil {
 		writeJSONError(w, http.StatusNotFound, "TENANT_NOT_FOUND", "دامنه کلینیک یافت نشد.")
@@ -248,7 +278,7 @@ func (h *Handler) handleCourseCheckout(w http.ResponseWriter, r *http.Request) {
 		callbackURL = "https://" + r.Host + "/callbacks/payments/zarinpal"
 	}
 
-	initRes, err := h.paymentService.InitiateCoursePayment(r.Context(), payments.InitiateCoursePaymentParams{
+	initRes, err := h.paymentService.InitiateCoursePayment(tenantctx.With(r.Context(), tenantID), payments.InitiateCoursePaymentParams{
 		TenantID:       tenantID,
 		BuyerID:        buyer.ID,
 		CourseID:       course.ID,
@@ -257,8 +287,40 @@ func (h *Handler) handleCourseCheckout(w http.ResponseWriter, r *http.Request) {
 		Now:            time.Now(),
 	})
 	if err != nil {
+		if errors.Is(err, payments.ErrMerchantUnavailable) {
+			writeJSONError(w, http.StatusServiceUnavailable, "PAYMENT_UNAVAILABLE", "درگاه پرداخت برای این مطب پیکربندی نشده است.")
+			return
+		}
 		if errors.Is(err, payments.ErrCourseAlreadyEntitled) {
 			writeJSONError(w, http.StatusConflict, "ALREADY_ENTITLED", err.Error())
+			return
+		}
+		if errors.Is(err, payments.ErrCheckoutKeyConflict) {
+			writeJSONError(w, http.StatusConflict, "IDEMPOTENCY_KEY_CONFLICT", "این کلید پرداخت متعلق به خرید دیگری است.")
+			return
+		}
+		if errors.Is(err, payments.ErrActiveAttemptInProgress) {
+			writeJSONError(w, http.StatusConflict, "PAYMENT_IN_PROGRESS", "یک درخواست پرداخت فعال برای این خرید در جریان است.")
+			return
+		}
+		if errors.Is(err, payments.ErrPreviousAttemptFailed) {
+			writeJSONError(w, http.StatusConflict, "ATTEMPT_FAILED", "تلاش قبلی پرداخت ناموفق بوده است؛ لطفاً کلید جدید بسازید.")
+			return
+		}
+		if errors.Is(err, payments.ErrInitiationUncertain) {
+			if errors.Is(err, payments.ErrGatewayTimeout) {
+				writeJSONError(w, http.StatusGatewayTimeout, "INITIATION_UNCERTAIN", "پاسخ درگاه پرداخت در زمان مقرر دریافت نشد؛ پیش از تلاش مجدد نیاز به بررسی وجود دارد.")
+				return
+			}
+			if errors.Is(err, payments.ErrGatewayUnavailable) {
+				writeJSONError(w, http.StatusBadGateway, "INITIATION_UNCERTAIN", "وضعیت اتصال به درگاه پرداخت نامشخص ماند؛ پیش از تلاش مجدد نیاز به بررسی وجود دارد.")
+				return
+			}
+			writeJSONError(w, http.StatusConflict, "INITIATION_UNCERTAIN", "تلاش پرداخت قبلی در وضعیت نامشخص است و نیاز به بررسی یا تطبیق دارد.")
+			return
+		}
+		if errors.Is(err, payments.ErrGatewayRejected) {
+			writeJSONError(w, http.StatusBadGateway, "GATEWAY_REJECTED", "درگاه پرداخت درخواست را رد کرد.")
 			return
 		}
 		writeJSONError(w, http.StatusBadRequest, "CHECKOUT_FAILED", err.Error())
@@ -283,6 +345,10 @@ type VerifyOTPRequestBody struct {
 }
 
 func (h *Handler) handleSendBuyerOTP(w http.ResponseWriter, r *http.Request) {
+	if h.buyerService.otpSender == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "BUYER_OTP_UNAVAILABLE", "ورود با کد یک‌بارمصرف و خرید دوره در این نسخه در دسترس نیست.")
+		return
+	}
 	tenantID, err := resolveTenantID(r, h.domainResolver)
 	if err != nil {
 		writeJSONError(w, http.StatusNotFound, "TENANT_NOT_FOUND", "دامنه کلینیک یافت نشد.")
@@ -295,7 +361,7 @@ func (h *Handler) handleSendBuyerOTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	res, err := h.buyerService.SendOTP(r.Context(), tenantID, req.Phone)
+	res, err := h.buyerService.SendOTP(tenantctx.With(r.Context(), tenantID), tenantID, req.Phone)
 	if err != nil {
 		if err == ErrInvalidPhone {
 			writeJSONError(w, http.StatusBadRequest, "INVALID_PHONE", err.Error())
@@ -309,6 +375,10 @@ func (h *Handler) handleSendBuyerOTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleVerifyBuyerOTP(w http.ResponseWriter, r *http.Request) {
+	if h.buyerService.otpSender == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "BUYER_OTP_UNAVAILABLE", "ورود با کد یک‌بارمصرف و خرید دوره در این نسخه در دسترس نیست.")
+		return
+	}
 	tenantID, err := resolveTenantID(r, h.domainResolver)
 	if err != nil {
 		writeJSONError(w, http.StatusNotFound, "TENANT_NOT_FOUND", "دامنه کلینیک یافت نشد.")
@@ -321,7 +391,7 @@ func (h *Handler) handleVerifyBuyerOTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	res, err := h.buyerService.VerifyOTP(r.Context(), tenantID, req.Phone, req.Code, req.FullName)
+	res, err := h.buyerService.VerifyOTP(tenantctx.With(r.Context(), tenantID), tenantID, req.Phone, req.Code, req.FullName)
 	if err != nil {
 		switch err {
 		case ErrInvalidPhone, ErrOTPInvalid:
@@ -339,32 +409,47 @@ func (h *Handler) handleVerifyBuyerOTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	http.SetCookie(w, &http.Cookie{
-		Name:     "buyer_session_token",
+		Name:     buyerSessionCookie,
 		Value:    res.SessionToken,
 		Path:     "/",
 		Expires:  res.ExpiresAt,
 		HttpOnly: true,
+		Secure:   h.cookieSecure,
 		SameSite: http.SameSiteLaxMode,
 	})
 
 	writeJSON(w, http.StatusOK, res)
 }
 
-func (h *Handler) handleBuyerLogout(w http.ResponseWriter, r *http.Request) {
-	tenantID, _ := tenantctx.ID(r.Context())
-	token := ExtractBearerToken(r)
-
-	_ = h.buyerService.Logout(r.Context(), tenantID, token)
-
-	http.SetCookie(w, &http.Cookie{
-		Name:     "buyer_session_token",
-		Value:    "",
-		Path:     "/",
-		Expires:  time.Unix(0, 0),
-		HttpOnly: true,
-		MaxAge:   -1,
+func protectBuyerCookieLogout(next http.Handler) http.Handler {
+	protected := auth.CSRFProtection()(next)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		credential, _ := r.Context().Value(buyerCredentialKey{}).(buyerCredential)
+		if credential.cookie {
+			protected.ServeHTTP(w, r)
+			return
+		}
+		next.ServeHTTP(w, r)
 	})
+}
 
+func (h *Handler) handleBuyerLogout(w http.ResponseWriter, r *http.Request) {
+	tenantID, ok := tenantctx.ID(r.Context())
+	credential, authenticated := r.Context().Value(buyerCredentialKey{}).(buyerCredential)
+	if !ok || !authenticated {
+		writeJSONError(w, http.StatusUnauthorized, "UNAUTHORIZED", "نشست کاربری یافت نشد.")
+		return
+	}
+	if err := h.buyerService.Logout(r.Context(), tenantID, credential.token); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "LOGOUT_FAILED", "خروج انجام نشد. دوباره تلاش کنید.")
+		return
+	}
+	if credential.cookie {
+		http.SetCookie(w, &http.Cookie{
+			Name: buyerSessionCookie, Path: "/", Expires: time.Unix(0, 0), MaxAge: -1,
+			HttpOnly: true, Secure: h.cookieSecure, SameSite: http.SameSiteLaxMode,
+		})
+	}
 	writeJSON(w, http.StatusOK, map[string]string{
 		"message": "خروج با موفقیت انجام شد.",
 	})
@@ -403,7 +488,61 @@ func (h *Handler) handleListMyCourses(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, myList)
 }
 
+func (h *Handler) handleGetMyCourseDetail(w http.ResponseWriter, r *http.Request) {
+	tenantID, err := resolveTenantID(r, h.domainResolver)
+	if err != nil {
+		writeJSONError(w, http.StatusNotFound, "TENANT_NOT_FOUND", "دامنه کلینیک یافت نشد.")
+		return
+	}
+
+	buyer, ok := BuyerFromContext(r.Context())
+	if !ok || buyer == nil {
+		writeJSONError(w, http.StatusUnauthorized, "UNAUTHORIZED", "لطفاً ابتدا وارد حساب کاربری خود شوید.")
+		return
+	}
+
+	courseID, err := uuid.Parse(chi.URLParam(r, "courseId"))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "INVALID_COURSE_ID", "شناسه دوره نامعتبر است.")
+		return
+	}
+
+	detail, err := h.buyerService.GetMyCourseDetail(r.Context(), tenantID, buyer.ID, courseID)
+	if err != nil {
+		writeCourseAccessError(w, err, "خطا در دریافت جزئیات دوره.")
+		return
+	}
+
+	w.Header().Set("Cache-Control", "private, no-cache, no-store, must-revalidate")
+	w.Header().Set("Pragma", "no-cache")
+	writeJSON(w, http.StatusOK, detail)
+}
+
+func writeCourseAccessError(w http.ResponseWriter, err error, internalMsg string) {
+	if errors.Is(err, ErrNotPurchased) {
+		writeJSONError(w, http.StatusForbidden, "FORBIDDEN", err.Error())
+		return
+	}
+	if errors.Is(err, ErrEntitlementRevoked) {
+		writeJSONError(w, http.StatusForbidden, "ENTITLEMENT_REVOKED", err.Error())
+		return
+	}
+	if errors.Is(err, ErrCourseNotPublished) {
+		writeJSONError(w, http.StatusForbidden, "COURSE_NOT_PUBLISHED", err.Error())
+		return
+	}
+	if errors.Is(err, ErrCourseNotFound) || errors.Is(err, ErrLessonNotFound) {
+		writeJSONError(w, http.StatusNotFound, "NOT_FOUND", "دوره یا جلسه آموزشی یافت نشد.")
+		return
+	}
+	writeJSONError(w, http.StatusInternalServerError, "INTERNAL_ERROR", internalMsg)
+}
+
 func (h *Handler) handleGetPrivateLessonStream(w http.ResponseWriter, r *http.Request) {
+	if h.buyerService.mediaSigner == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "STORAGE_UNAVAILABLE", "پخش رسانه در حال حاضر در دسترس نیست.")
+		return
+	}
 	tenantID, err := resolveTenantID(r, h.domainResolver)
 	if err != nil {
 		writeJSONError(w, http.StatusNotFound, "TENANT_NOT_FOUND", "دامنه کلینیک یافت نشد.")
@@ -432,23 +571,7 @@ func (h *Handler) handleGetPrivateLessonStream(w http.ResponseWriter, r *http.Re
 
 	out, err := h.buyerService.GetPrivateLessonStreamURL(r.Context(), tenantID, buyer.ID, courseID, lessonID)
 	if err != nil {
-		if errors.Is(err, ErrNotPurchased) {
-			writeJSONError(w, http.StatusForbidden, "FORBIDDEN", err.Error())
-			return
-		}
-		if errors.Is(err, ErrEntitlementRevoked) {
-			writeJSONError(w, http.StatusForbidden, "ENTITLEMENT_REVOKED", err.Error())
-			return
-		}
-		if errors.Is(err, ErrCourseNotPublished) {
-			writeJSONError(w, http.StatusForbidden, "COURSE_NOT_PUBLISHED", err.Error())
-			return
-		}
-		if errors.Is(err, ErrCourseNotFound) || errors.Is(err, ErrLessonNotFound) {
-			writeJSONError(w, http.StatusNotFound, "NOT_FOUND", "دوره یا جلسه آموزشی یافت نشد.")
-			return
-		}
-		writeJSONError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "خطا در صدور مجوز پخش جلسه.")
+		writeCourseAccessError(w, err, "خطا در صدور مجوز پخش جلسه.")
 		return
 	}
 
@@ -770,7 +893,7 @@ func (h *Handler) handleUpdateAdminCourseLesson(w http.ResponseWriter, r *http.R
 	l, err := h.adminService.UpdateLesson(r.Context(), tenantID, courseID, lessonID, in)
 	if err != nil {
 		switch {
-		case errors.Is(err, ErrLessonNotFound):
+		case errors.Is(err, ErrLessonNotFound), errors.Is(err, ErrCourseNotFound):
 			writeJSONError(w, http.StatusNotFound, "LESSON_NOT_FOUND", err.Error())
 		case errors.Is(err, ErrDisallowedMediaAccessClass):
 			writeJSONError(w, http.StatusBadRequest, "DISALLOWED_MEDIA_ACCESS_CLASS", err.Error())

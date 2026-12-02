@@ -10,6 +10,7 @@ import (
 
 	"psychology/api/internal/blog/blogdb"
 	"psychology/api/internal/platform/db"
+	"psychology/api/internal/platform/tenantctx"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -87,6 +88,11 @@ type Service struct {
 
 func NewService(q Querier) *Service {
 	return &Service{queries: q}
+}
+
+// NewServiceWithStore binds runtime queries to the resolved clinic transaction.
+func NewServiceWithStore(store *db.Store) *Service {
+	return &Service{store: store}
 }
 
 func toPgUUID(u uuid.UUID) pgtype.UUID {
@@ -211,11 +217,6 @@ func mapDBToBlogPost(row blogdb.BlogPost) (*BlogPost, error) {
 }
 
 // ---------------- Public Methods ----------------
-
-func (s *Service) WithStore(store *db.Store) *Service {
-	s.store = store
-	return s
-}
 
 // ListPublishedPosts lists published blog posts for a tenant (Drafts are strictly excluded).
 func (s *Service) ListPublishedPosts(ctx context.Context, tenantID uuid.UUID) ([]PublicBlogPostItem, error) {
@@ -528,6 +529,9 @@ func (s *Service) GetAdminPost(ctx context.Context, tenantID, id uuid.UUID) (*Bl
 		return nil, errors.New("blog: tenant_id and post id cannot be nil")
 	}
 	if s.store != nil {
+		if id, ok := tenantctx.ID(ctx); !ok || id != tenantID {
+			return nil, db.ErrNoTenant
+		}
 		return db.ReadTenant(ctx, s.store, tenantID, s.queries,
 			func(tx pgx.Tx) Querier { return blogdb.New(tx) },
 			func(q Querier) (*BlogPost, error) { return NewService(q).GetAdminPost(ctx, tenantID, id) },
@@ -553,6 +557,9 @@ func (s *Service) ListAdminPosts(ctx context.Context, tenantID uuid.UUID, status
 		return nil, errors.New("blog: tenant_id cannot be nil")
 	}
 	if s.store != nil {
+		if id, ok := tenantctx.ID(ctx); !ok || id != tenantID {
+			return nil, db.ErrNoTenant
+		}
 		return db.ReadTenant(ctx, s.store, tenantID, s.queries,
 			func(tx pgx.Tx) Querier { return blogdb.New(tx) },
 			func(q Querier) ([]BlogPost, error) { return NewService(q).ListAdminPosts(ctx, tenantID, statusFilter) },

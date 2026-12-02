@@ -15,6 +15,8 @@ import (
 
 	"psychology/api/internal/courses/coursesdb"
 	"psychology/api/internal/media"
+	"psychology/api/internal/platform/db"
+	"psychology/api/internal/platform/tenantctx"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -119,7 +121,7 @@ type BuyerAccount struct {
 }
 
 type BuyerSessionInfo struct {
-	SessionToken string       `json:"session_token"`
+	SessionToken string       `json:"-"`
 	ExpiresAt    time.Time    `json:"expires_at"`
 	Account      BuyerAccount `json:"account"`
 }
@@ -143,6 +145,24 @@ type BuyerCourseEntitlementItem struct {
 	CourseStatus        string     `json:"course_status"`
 }
 
+// BuyerCourseDetail is the entitlement-scoped course and syllabus read model
+// for an authenticated buyer with an active entitlement.
+type BuyerCourseDetail struct {
+	Topic             string             `json:"topic,omitempty"`
+	ID                uuid.UUID          `json:"id"`
+	Title             string             `json:"title"`
+	Slug              string             `json:"slug"`
+	Description       string             `json:"description"`
+	InstructorName    string             `json:"instructor_name"`
+	PriceRials        int64              `json:"price_rials"`
+	CoverMediaID      *uuid.UUID         `json:"cover_media_id,omitempty"`
+	Status            string             `json:"status"`
+	PublishedAt       *time.Time         `json:"published_at,omitempty"`
+	EntitlementStatus string             `json:"entitlement_status"`
+	GrantedAt         time.Time          `json:"granted_at"`
+	Lessons           []PublicLessonItem `json:"lessons"`
+}
+
 func toPgUUID(u uuid.UUID) pgtype.UUID {
 	return pgtype.UUID{Bytes: u, Valid: true}
 }
@@ -155,7 +175,7 @@ func fromPgUUID(p pgtype.UUID) uuid.UUID {
 
 type Querier interface {
 	ActivateCourseEntitlement(ctx context.Context, arg coursesdb.ActivateCourseEntitlementParams) (coursesdb.CourseEntitlement, error)
-	ConsumeBuyerOTP(ctx context.Context, arg coursesdb.ConsumeBuyerOTPParams) error
+	ConsumeBuyerOTP(ctx context.Context, arg coursesdb.ConsumeBuyerOTPParams) (int64, error)
 	CreateBuyerAccount(ctx context.Context, arg coursesdb.CreateBuyerAccountParams) (coursesdb.BuyerAccount, error)
 	CreateBuyerOTPCode(ctx context.Context, arg coursesdb.CreateBuyerOTPCodeParams) (coursesdb.BuyerOtpCode, error)
 	CreateBuyerSession(ctx context.Context, arg coursesdb.CreateBuyerSessionParams) (coursesdb.BuyerSession, error)
@@ -175,7 +195,8 @@ type Querier interface {
 	GetCourseEntitlementByPurchaseID(ctx context.Context, arg coursesdb.GetCourseEntitlementByPurchaseIDParams) (coursesdb.CourseEntitlement, error)
 	GetCourseLessonByID(ctx context.Context, arg coursesdb.GetCourseLessonByIDParams) (coursesdb.CourseLesson, error)
 	GetLatestActiveBuyerOTP(ctx context.Context, arg coursesdb.GetLatestActiveBuyerOTPParams) (coursesdb.BuyerOtpCode, error)
-	IncrementBuyerOTPAttempts(ctx context.Context, id pgtype.UUID) error
+	IncrementBuyerOTPAttempts(ctx context.Context, arg coursesdb.IncrementBuyerOTPAttemptsParams) (int64, error)
+	LockBuyerOTPIssuance(ctx context.Context, arg coursesdb.LockBuyerOTPIssuanceParams) error
 	InvalidateExistingBuyerOTPs(ctx context.Context, arg coursesdb.InvalidateExistingBuyerOTPsParams) error
 	ListAdminCourses(ctx context.Context, tenantID pgtype.UUID) ([]coursesdb.Course, error)
 	ListBuyerCourseEntitlements(ctx context.Context, arg coursesdb.ListBuyerCourseEntitlementsParams) ([]coursesdb.ListBuyerCourseEntitlementsRow, error)
@@ -205,6 +226,7 @@ type MediaStreamSigner interface {
 }
 
 type BuyerService struct {
+	store       *db.Store
 	queries     Querier
 	otpSender   OTPSender
 	mediaSigner MediaStreamSigner
@@ -212,9 +234,6 @@ type BuyerService struct {
 }
 
 func NewBuyerService(q Querier, sender OTPSender, ms ...MediaStreamSigner) *BuyerService {
-	if sender == nil {
-		sender = NewMockOTPSender()
-	}
 	s := &BuyerService{
 		queries:   q,
 		otpSender: sender,
@@ -226,6 +245,44 @@ func NewBuyerService(q Querier, sender OTPSender, ms ...MediaStreamSigner) *Buye
 	return s
 }
 
+func NewBuyerServiceWithStore(store *db.Store, sender OTPSender, signer MediaStreamSigner) *BuyerService {
+	s := NewBuyerService(nil, sender, signer)
+	s.store = store
+	return s
+}
+
+func withBuyerTx[T any](ctx context.Context, s *BuyerService, tenantID uuid.UUID,
+	run func(Querier) (T, error)) (T, error) {
+	if s.store == nil {
+		return run(s.queries)
+	}
+	var result T
+	if id, ok := tenantctx.ID(ctx); !ok || id != tenantID {
+		return result, db.ErrNoTenant
+	}
+	err := s.store.WithTenantTx(ctx, func(tx pgx.Tx, _ uuid.UUID) error {
+		var err error
+		result, err = run(coursesdb.New(tx))
+		return err
+	})
+	if err != nil {
+		var empty T
+		return empty, err
+	}
+	return result, nil
+}
+
+func (s *BuyerService) checkBuyerPrincipal(ctx context.Context, tenantID, buyerID uuid.UUID) error {
+	if s.store == nil {
+		return nil
+	}
+	buyer, ok := BuyerFromContext(ctx)
+	if !ok || buyer.ID != buyerID || buyer.TenantID != tenantID {
+		return ErrInvalidBuyerSession
+	}
+	return nil
+}
+
 func (s *BuyerService) SetMediaSigner(ms MediaStreamSigner) {
 	s.mediaSigner = ms
 }
@@ -234,33 +291,41 @@ func (s *BuyerService) SetNowFunc(f func() time.Time) {
 	s.nowFunc = f
 }
 
+const maxBuyerOTPAttempts = 5
+
 func (s *BuyerService) SendOTP(ctx context.Context, tenantID uuid.UUID, rawPhone string) (*SendOTPResult, error) {
+	if s.otpSender == nil {
+		return nil, errors.New("courses: OTP delivery unavailable")
+	}
 	phone, err := NormalizePhone(rawPhone)
 	if err != nil {
 		return nil, err
 	}
 
-	now := s.nowFunc()
-	// Invalidate any unconsumed codes for this phone & tenant
-	_ = s.queries.InvalidateExistingBuyerOTPs(ctx, coursesdb.InvalidateExistingBuyerOTPsParams{
-		TenantID:   toPgUUID(tenantID),
-		Phone:      phone,
-		ConsumedAt: pgtype.Timestamptz{Time: now, Valid: true},
-	})
-
 	code, err := GenerateRandomOTPCode()
 	if err != nil {
 		return nil, fmt.Errorf("generate otp code: %w", err)
 	}
-
-	codeHash := HashToken(code)
-	expiresAt := now.Add(120 * time.Second)
-
-	_, err = s.queries.CreateBuyerOTPCode(ctx, coursesdb.CreateBuyerOTPCodeParams{
-		TenantID:  toPgUUID(tenantID),
-		Phone:     phone,
-		CodeHash:  codeHash,
-		ExpiresAt: pgtype.Timestamptz{Time: expiresAt, Valid: true},
+	_, err = withBuyerTx(ctx, s, tenantID, func(q Querier) (coursesdb.BuyerOtpCode, error) {
+		// A phone may have no OTP row to lock yet. Serialize issuance for that
+		// clinic and phone before invalidating the old code and inserting its replacement.
+		if err := q.LockBuyerOTPIssuance(ctx, coursesdb.LockBuyerOTPIssuanceParams{
+			TenantID: toPgUUID(tenantID), Phone: phone,
+		}); err != nil {
+			return coursesdb.BuyerOtpCode{}, fmt.Errorf("lock buyer otp issuance: %w", err)
+		}
+		now := s.nowFunc()
+		if err := q.InvalidateExistingBuyerOTPs(ctx, coursesdb.InvalidateExistingBuyerOTPsParams{
+			TenantID:   toPgUUID(tenantID),
+			Phone:      phone,
+			ConsumedAt: pgtype.Timestamptz{Time: now, Valid: true},
+		}); err != nil {
+			return coursesdb.BuyerOtpCode{}, fmt.Errorf("invalidate buyer codes: %w", err)
+		}
+		return q.CreateBuyerOTPCode(ctx, coursesdb.CreateBuyerOTPCodeParams{
+			TenantID: toPgUUID(tenantID), Phone: phone, CodeHash: HashToken(code),
+			ExpiresAt: pgtype.Timestamptz{Time: now.Add(120 * time.Second), Valid: true},
+		})
 	})
 	if err != nil {
 		return nil, fmt.Errorf("create otp record: %w", err)
@@ -288,8 +353,25 @@ func (s *BuyerService) VerifyOTP(ctx context.Context, tenantID uuid.UUID, rawPho
 		return nil, ErrOTPInvalid
 	}
 
+	var rejected error
+	session, err := withBuyerTx(ctx, s, tenantID, func(q Querier) (*BuyerSessionInfo, error) {
+		result, err := s.verifyOTP(ctx, q, tenantID, phone, code, fullName)
+		if errors.Is(err, ErrOTPInvalid) || errors.Is(err, ErrBuyerBlocked) {
+			// A rejected attempt still records its attempt or consumption.
+			rejected = err
+			return nil, nil
+		}
+		return result, err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return session, rejected
+}
+
+func (s *BuyerService) verifyOTP(ctx context.Context, q Querier, tenantID uuid.UUID, phone, code, fullName string) (*BuyerSessionInfo, error) {
 	now := s.nowFunc()
-	otp, err := s.queries.GetLatestActiveBuyerOTP(ctx, coursesdb.GetLatestActiveBuyerOTPParams{
+	otp, err := q.GetLatestActiveBuyerOTP(ctx, coursesdb.GetLatestActiveBuyerOTPParams{
 		TenantID:  toPgUUID(tenantID),
 		Phone:     phone,
 		ExpiresAt: pgtype.Timestamptz{Time: now, Valid: true},
@@ -301,26 +383,42 @@ func (s *BuyerService) VerifyOTP(ctx context.Context, tenantID uuid.UUID, rawPho
 		return nil, fmt.Errorf("get active otp: %w", err)
 	}
 
-	if otp.Attempts >= 5 {
+	if otp.Attempts >= maxBuyerOTPAttempts {
 		return nil, ErrOTPExceededAttempts
 	}
 
+	// The lookup can wait on another verifier or a replacement transaction.
+	now = s.nowFunc()
+	checkedAt := pgtype.Timestamptz{Time: now, Valid: true}
 	providedHash := HashToken(code)
 	if providedHash != otp.CodeHash {
-		_ = s.queries.IncrementBuyerOTPAttempts(ctx, otp.ID)
+		updated, err := q.IncrementBuyerOTPAttempts(ctx, coursesdb.IncrementBuyerOTPAttemptsParams{
+			TenantID: toPgUUID(tenantID), ID: otp.ID, AttemptedAt: checkedAt, MaxAttempts: maxBuyerOTPAttempts,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("record invalid otp attempt: %w", err)
+		}
+		if updated != 1 {
+			return nil, ErrOTPNotFoundOrExpired
+		}
 		return nil, ErrOTPInvalid
 	}
 
-	// Consume OTP immediately to prevent replay
-	if err := s.queries.ConsumeBuyerOTP(ctx, coursesdb.ConsumeBuyerOTPParams{
-		ID:         otp.ID,
-		ConsumedAt: pgtype.Timestamptz{Time: now, Valid: true},
-	}); err != nil {
+	consumed, err := q.ConsumeBuyerOTP(ctx, coursesdb.ConsumeBuyerOTPParams{
+		ID:          otp.ID,
+		TenantID:    toPgUUID(tenantID),
+		ConsumedAt:  checkedAt,
+		MaxAttempts: maxBuyerOTPAttempts,
+	})
+	if err != nil {
 		return nil, fmt.Errorf("consume otp: %w", err)
+	}
+	if consumed != 1 {
+		return nil, ErrOTPNotFoundOrExpired
 	}
 
 	// Find or create buyer account
-	account, err := s.queries.GetBuyerAccountByPhone(ctx, coursesdb.GetBuyerAccountByPhoneParams{
+	account, err := q.GetBuyerAccountByPhone(ctx, coursesdb.GetBuyerAccountByPhoneParams{
 		TenantID: toPgUUID(tenantID),
 		Phone:    phone,
 	})
@@ -328,7 +426,7 @@ func (s *BuyerService) VerifyOTP(ctx context.Context, tenantID uuid.UUID, rawPho
 		if errors.Is(err, pgx.ErrNoRows) {
 			// Register new buyer account
 			name := strings.TrimSpace(fullName)
-			account, err = s.queries.CreateBuyerAccount(ctx, coursesdb.CreateBuyerAccountParams{
+			account, err = q.CreateBuyerAccount(ctx, coursesdb.CreateBuyerAccountParams{
 				TenantID: toPgUUID(tenantID),
 				Phone:    phone,
 				FullName: name,
@@ -347,7 +445,7 @@ func (s *BuyerService) VerifyOTP(ctx context.Context, tenantID uuid.UUID, rawPho
 		}
 		// Update full name if not set and provided
 		if strings.TrimSpace(fullName) != "" && strings.TrimSpace(account.FullName) == "" {
-			account, err = s.queries.UpdateBuyerAccount(ctx, coursesdb.UpdateBuyerAccountParams{
+			account, err = q.UpdateBuyerAccount(ctx, coursesdb.UpdateBuyerAccountParams{
 				TenantID: toPgUUID(tenantID),
 				ID:       account.ID,
 				FullName: strings.TrimSpace(fullName),
@@ -368,7 +466,7 @@ func (s *BuyerService) VerifyOTP(ctx context.Context, tenantID uuid.UUID, rawPho
 	tokenHash := HashToken(rawSessionToken)
 	sessionExpiresAt := now.Add(30 * 24 * time.Hour) // 30-day session
 
-	_, err = s.queries.CreateBuyerSession(ctx, coursesdb.CreateBuyerSessionParams{
+	_, err = q.CreateBuyerSession(ctx, coursesdb.CreateBuyerSessionParams{
 		TenantID:  toPgUUID(tenantID),
 		BuyerID:   account.ID,
 		TokenHash: tokenHash,
@@ -400,9 +498,11 @@ func (s *BuyerService) AuthenticateSession(ctx context.Context, tenantID uuid.UU
 	}
 
 	tokenHash := HashToken(rawToken)
-	sess, err := s.queries.GetBuyerSessionByTokenHash(ctx, coursesdb.GetBuyerSessionByTokenHashParams{
-		TenantID:  toPgUUID(tenantID),
-		TokenHash: tokenHash,
+	sess, err := withBuyerTx(ctx, s, tenantID, func(q Querier) (coursesdb.GetBuyerSessionByTokenHashRow, error) {
+		return q.GetBuyerSessionByTokenHash(ctx, coursesdb.GetBuyerSessionByTokenHashParams{
+			TenantID:  toPgUUID(tenantID),
+			TokenHash: tokenHash,
+		})
 	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -433,16 +533,24 @@ func (s *BuyerService) Logout(ctx context.Context, tenantID uuid.UUID, rawToken 
 	}
 
 	tokenHash := HashToken(rawToken)
-	return s.queries.DeleteBuyerSession(ctx, coursesdb.DeleteBuyerSessionParams{
-		TenantID:  toPgUUID(tenantID),
-		TokenHash: tokenHash,
+	_, err := withBuyerTx(ctx, s, tenantID, func(q Querier) (struct{}, error) {
+		return struct{}{}, q.DeleteBuyerSession(ctx, coursesdb.DeleteBuyerSessionParams{
+			TenantID:  toPgUUID(tenantID),
+			TokenHash: tokenHash,
+		})
 	})
+	return err
 }
 
 func (s *BuyerService) GetMyCourses(ctx context.Context, tenantID, buyerID uuid.UUID) ([]BuyerCourseEntitlementItem, error) {
-	rows, err := s.queries.ListBuyerCourseEntitlements(ctx, coursesdb.ListBuyerCourseEntitlementsParams{
-		TenantID: toPgUUID(tenantID),
-		BuyerID:  toPgUUID(buyerID),
+	if err := s.checkBuyerPrincipal(ctx, tenantID, buyerID); err != nil {
+		return nil, err
+	}
+	rows, err := withBuyerTx(ctx, s, tenantID, func(q Querier) ([]coursesdb.ListBuyerCourseEntitlementsRow, error) {
+		return q.ListBuyerCourseEntitlements(ctx, coursesdb.ListBuyerCourseEntitlementsParams{
+			TenantID: toPgUUID(tenantID),
+			BuyerID:  toPgUUID(buyerID),
+		})
 	})
 	if err != nil {
 		return nil, fmt.Errorf("list buyer entitlements: %w", err)
@@ -483,20 +591,92 @@ func (s *BuyerService) GrantCourseEntitlement(
 		pid = toPgUUID(*purchaseID)
 	}
 
-	ent, err := s.queries.CreateCourseEntitlement(ctx, coursesdb.CreateCourseEntitlementParams{
-		TenantID:            toPgUUID(tenantID),
-		BuyerID:             toPgUUID(buyerID),
-		CourseID:            toPgUUID(courseID),
-		PurchaseID:          pid,
-		Status:              "active",
-		CourseTitleSnapshot: courseTitleSnapshot,
-		PriceRialsSnapshot:  priceRialsSnapshot,
-		GrantedAt:           pgtype.Timestamptz{Time: now, Valid: true},
+	ent, err := withBuyerTx(ctx, s, tenantID, func(q Querier) (coursesdb.CourseEntitlement, error) {
+		return q.CreateCourseEntitlement(ctx, coursesdb.CreateCourseEntitlementParams{
+			TenantID:            toPgUUID(tenantID),
+			BuyerID:             toPgUUID(buyerID),
+			CourseID:            toPgUUID(courseID),
+			PurchaseID:          pid,
+			Status:              "active",
+			CourseTitleSnapshot: courseTitleSnapshot,
+			PriceRialsSnapshot:  priceRialsSnapshot,
+			GrantedAt:           pgtype.Timestamptz{Time: now, Valid: true},
+		})
 	})
 	if err != nil {
 		return nil, fmt.Errorf("create course entitlement: %w", err)
 	}
 	return &ent, nil
+}
+
+// GetMyCourseDetail returns the entitled buyer's course metadata and syllabus
+// (ordered public lesson metadata without private media asset identifiers).
+// Unlike the public catalog endpoint, this permits archived courses as long as
+// the buyer still holds an active entitlement for courseID in tenantID.
+func (s *BuyerService) GetMyCourseDetail(ctx context.Context, tenantID, buyerID, courseID uuid.UUID) (*BuyerCourseDetail, error) {
+	if tenantID == uuid.Nil {
+		return nil, errors.New("courses: tenant_id cannot be nil")
+	}
+	if buyerID == uuid.Nil {
+		return nil, errors.New("courses: buyer_id cannot be nil")
+	}
+	if courseID == uuid.Nil {
+		return nil, errors.New("courses: course_id cannot be nil")
+	}
+
+	if err := s.checkBuyerPrincipal(ctx, tenantID, buyerID); err != nil {
+		return nil, err
+	}
+
+	return withBuyerTx(ctx, s, tenantID, func(q Querier) (*BuyerCourseDetail, error) {
+		ent, course, err := authorizeCourseAccess(ctx, q, tenantID, buyerID, courseID)
+		if err != nil {
+			return nil, err
+		}
+
+		lessonRows, err := q.ListCourseLessons(ctx, coursesdb.ListCourseLessonsParams{
+			TenantID: toPgUUID(tenantID),
+			CourseID: toPgUUID(courseID),
+		})
+		if err != nil {
+			return nil, fmt.Errorf("list course lessons: %w", err)
+		}
+
+		lessons := make([]PublicLessonItem, 0, len(lessonRows))
+		for _, l := range lessonRows {
+			lessons = append(lessons, PublicLessonItem{
+				ID:              fromPgUUID(l.ID),
+				Title:           l.Title,
+				Description:     l.Description,
+				DisplayOrder:    l.DisplayOrder,
+				DurationSeconds: l.DurationSeconds,
+				IsFreePreview:   l.IsFreePreview,
+			})
+		}
+
+		detail := &BuyerCourseDetail{
+			Topic:             strings.TrimSpace(course.Topic),
+			ID:                fromPgUUID(course.ID),
+			Title:             course.Title,
+			Slug:              course.Slug,
+			Description:       course.Description,
+			InstructorName:    course.InstructorName,
+			PriceRials:        course.PriceRials,
+			Status:            course.Status,
+			EntitlementStatus: ent.Status,
+			GrantedAt:         ent.GrantedAt.Time,
+			Lessons:           lessons,
+		}
+		if course.CoverMediaID.Valid {
+			cid := fromPgUUID(course.CoverMediaID)
+			detail.CoverMediaID = &cid
+		}
+		if course.PublishedAt.Valid {
+			pt := course.PublishedAt.Time
+			detail.PublishedAt = &pt
+		}
+		return detail, nil
+	})
 }
 
 // GetPrivateLessonStreamURL verifies buyer entitlement, course lifecycle, and lesson relations,
@@ -516,81 +696,85 @@ func (s *BuyerService) GetPrivateLessonStreamURL(ctx context.Context, tenantID, 
 		return nil, errors.New("courses: lesson_id cannot be nil")
 	}
 
-	// 1. Check active entitlement for this buyer and course in this tenant
-	_, err := s.queries.GetActiveCourseEntitlement(ctx, coursesdb.GetActiveCourseEntitlementParams{
+	if err := s.checkBuyerPrincipal(ctx, tenantID, buyerID); err != nil {
+		return nil, err
+	}
+	lesson, err := withBuyerTx(ctx, s, tenantID, func(q Querier) (coursesdb.CourseLesson, error) {
+		return loadPrivateLesson(ctx, q, tenantID, buyerID, courseID, lessonID)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return s.signLesson(ctx, tenantID, lesson)
+}
+
+// authorizeCourseAccess enforces active buyer entitlement for (tenantID, buyerID, courseID)
+// and verifies the course exists and is not draft. Archived courses remain accessible to entitled buyers.
+func authorizeCourseAccess(ctx context.Context, q Querier, tenantID, buyerID, courseID uuid.UUID) (coursesdb.CourseEntitlement, coursesdb.Course, error) {
+	// 1. Check active entitlement keyed strictly by course_id (never entitlement id).
+	ent, err := q.GetActiveCourseEntitlement(ctx, coursesdb.GetActiveCourseEntitlementParams{
 		TenantID: toPgUUID(tenantID),
 		BuyerID:  toPgUUID(buyerID),
 		CourseID: toPgUUID(courseID),
 	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			// Check if user had an entitlement that was revoked
-			anyEnt, errEnt := s.queries.GetCourseEntitlementByBuyerAndCourse(ctx, coursesdb.GetCourseEntitlementByBuyerAndCourseParams{
+			anyEnt, errEnt := q.GetCourseEntitlementByBuyerAndCourse(ctx, coursesdb.GetCourseEntitlementByBuyerAndCourseParams{
 				TenantID: toPgUUID(tenantID),
 				BuyerID:  toPgUUID(buyerID),
 				CourseID: toPgUUID(courseID),
 			})
-			if errEnt == nil && anyEnt.Status == "revoked" {
-				return nil, ErrEntitlementRevoked
+			if errEnt != nil && !errors.Is(errEnt, pgx.ErrNoRows) {
+				return coursesdb.CourseEntitlement{}, coursesdb.Course{}, errEnt
 			}
-			return nil, ErrNotPurchased
+			if errEnt == nil && anyEnt.Status == "revoked" {
+				return coursesdb.CourseEntitlement{}, coursesdb.Course{}, ErrEntitlementRevoked
+			}
+			return coursesdb.CourseEntitlement{}, coursesdb.Course{}, ErrNotPurchased
 		}
-		return nil, err
+		return coursesdb.CourseEntitlement{}, coursesdb.Course{}, err
 	}
 
 	// 2. Check course
-	course, err := s.queries.GetCourseByID(ctx, coursesdb.GetCourseByIDParams{
+	course, err := q.GetCourseByID(ctx, coursesdb.GetCourseByIDParams{
 		TenantID: toPgUUID(tenantID),
 		ID:       toPgUUID(courseID),
 	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, ErrCourseNotFound
+			return coursesdb.CourseEntitlement{}, coursesdb.Course{}, ErrCourseNotFound
 		}
-		return nil, err
+		return coursesdb.CourseEntitlement{}, coursesdb.Course{}, err
 	}
 	if course.Status == "draft" {
-		return nil, ErrCourseNotPublished
+		return coursesdb.CourseEntitlement{}, coursesdb.Course{}, ErrCourseNotPublished
 	}
-	// Note: "آرشیو دوره خرید تازه را می‌بندد و خریدار قبلی به جلسات موجود دسترسی دارد."
-	// Therefore both "published" and "archived" allow streaming for existing entitled buyers.
+	// Archived courses close new public sales while preserving access for previously entitled buyers.
+	return ent, course, nil
+}
 
-	// 3. Check lesson
-	lesson, err := s.queries.GetCourseLessonByID(ctx, coursesdb.GetCourseLessonByIDParams{
+func loadPrivateLesson(ctx context.Context, q Querier, tenantID, buyerID, courseID, lessonID uuid.UUID) (coursesdb.CourseLesson, error) {
+	if _, _, err := authorizeCourseAccess(ctx, q, tenantID, buyerID, courseID); err != nil {
+		return coursesdb.CourseLesson{}, err
+	}
+
+	// Check lesson belongs to this course in this tenant.
+	lesson, err := q.GetCourseLessonByID(ctx, coursesdb.GetCourseLessonByIDParams{
 		TenantID: toPgUUID(tenantID),
 		CourseID: toPgUUID(courseID),
 		ID:       toPgUUID(lessonID),
 	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, ErrLessonNotFound
+			return coursesdb.CourseLesson{}, ErrLessonNotFound
 		}
-		return nil, err
+		return coursesdb.CourseLesson{}, err
 	}
 	if fromPgUUID(lesson.CourseID) != courseID {
-		return nil, ErrLessonNotFound
+		return coursesdb.CourseLesson{}, ErrLessonNotFound
 	}
 
-	// 4. Generate signed private stream URL
-	if s.mediaSigner == nil {
-		return nil, errors.New("courses: media stream signer not configured")
-	}
-	streamOut, err := s.mediaSigner.GetCoursePrivateStreamURL(ctx, tenantID, fromPgUUID(lesson.MediaAssetID))
-	if err != nil {
-		return nil, fmt.Errorf("generate private stream url: %w", err)
-	}
-
-	now := s.nowFunc()
-	expiresAt := now.Add(time.Duration(streamOut.ExpiresInSeconds) * time.Second)
-
-	return &LessonStreamOutput{
-		StreamURL:        streamOut.StreamURL,
-		ExpiresAt:        expiresAt,
-		ExpiresInSeconds: streamOut.ExpiresInSeconds,
-		DurationSeconds:  lesson.DurationSeconds,
-		MimeType:         streamOut.MimeType,
-		SizeBytes:        streamOut.SizeBytes,
-	}, nil
+	return lesson, nil
 }
 
 // GetPublicLessonPreviewStreamURL issues a signed streaming URL for a lesson marked as is_free_preview=true.
@@ -606,47 +790,61 @@ func (s *BuyerService) GetPublicLessonPreviewStreamURL(ctx context.Context, tena
 		return nil, errors.New("courses: lesson_id cannot be nil")
 	}
 
+	lesson, err := withBuyerTx(ctx, s, tenantID, func(q Querier) (coursesdb.CourseLesson, error) {
+		return loadPreviewLesson(ctx, q, tenantID, trimmedSlug, lessonID)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return s.signLesson(ctx, tenantID, lesson)
+}
+
+func loadPreviewLesson(ctx context.Context, q Querier, tenantID uuid.UUID, slug string, lessonID uuid.UUID) (coursesdb.CourseLesson, error) {
 	// 1. Resolve course by slug
-	course, err := s.queries.GetCourseBySlug(ctx, coursesdb.GetCourseBySlugParams{
+	course, err := q.GetCourseBySlug(ctx, coursesdb.GetCourseBySlugParams{
 		TenantID: toPgUUID(tenantID),
-		Slug:     trimmedSlug,
+		Slug:     slug,
 	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, ErrCourseNotFound
+			return coursesdb.CourseLesson{}, ErrCourseNotFound
 		}
-		return nil, err
+		return coursesdb.CourseLesson{}, err
 	}
 	if course.Status != "published" {
-		return nil, ErrCourseNotFound
+		return coursesdb.CourseLesson{}, ErrCourseNotFound
 	}
 
 	// 2. Resolve lesson
-	lesson, err := s.queries.GetCourseLessonByID(ctx, coursesdb.GetCourseLessonByIDParams{
+	lesson, err := q.GetCourseLessonByID(ctx, coursesdb.GetCourseLessonByIDParams{
 		TenantID: toPgUUID(tenantID),
 		CourseID: course.ID,
 		ID:       toPgUUID(lessonID),
 	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, ErrLessonNotFound
+			return coursesdb.CourseLesson{}, ErrLessonNotFound
 		}
-		return nil, err
+		return coursesdb.CourseLesson{}, err
 	}
 	if fromPgUUID(lesson.CourseID) != fromPgUUID(course.ID) {
-		return nil, ErrLessonNotFound
+		return coursesdb.CourseLesson{}, ErrLessonNotFound
 	}
 	if !lesson.IsFreePreview {
-		return nil, ErrLessonNotFreePreview
+		return coursesdb.CourseLesson{}, ErrLessonNotFreePreview
 	}
 
+	return lesson, nil
+}
+
+func (s *BuyerService) signLesson(ctx context.Context, tenantID uuid.UUID, lesson coursesdb.CourseLesson) (*LessonStreamOutput, error) {
 	// 3. Generate signed streaming URL
 	if s.mediaSigner == nil {
 		return nil, errors.New("courses: media stream signer not configured")
 	}
 	streamOut, err := s.mediaSigner.GetCoursePrivateStreamURL(ctx, tenantID, fromPgUUID(lesson.MediaAssetID))
 	if err != nil {
-		return nil, fmt.Errorf("generate preview stream url: %w", err)
+		return nil, fmt.Errorf("generate lesson stream url: %w", err)
 	}
 
 	now := s.nowFunc()

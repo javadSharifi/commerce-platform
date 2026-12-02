@@ -1,53 +1,62 @@
 import type { APIRoute } from 'astro';
 import { readBlogIndex } from '../lib/blog.js';
+import { readEducation } from '../lib/education.js';
+import { fetchPublicSiteResult, getApiBaseUrl, publicRequestHost, publicSiteClient } from '../lib/site.js';
+
+const SITEMAP_DEADLINE_MS = 2000;
+
+function escapeXml(value: string): string {
+  return value
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&apos;');
+}
 
 export const GET: APIRoute = async ({ request }) => {
-  const host = request.headers.get('host') || 'localhost:3000';
-  const protocol = host.includes('localhost') ? 'http' : 'https';
-  const baseUrl = `${protocol}://${host}`;
-  const apiBase =
-    process.env.INTERNAL_API_URL ||
-    import.meta.env.INTERNAL_API_URL ||
-    import.meta.env.PUBLIC_API_URL ||
-    'http://localhost:8080';
-
-  let courses: Array<{ slug: string; published_at?: string }> = [];
-  let workshops: Array<{ id: string }> = [];
-  const blogIndex = readBlogIndex(request);
-
-  // 1. Fetch published courses
-  try {
-    const coursesRes = await fetch(`${apiBase}/v1/public/courses`, {
-      headers: { Host: host },
-      signal: AbortSignal.timeout(1200),
+  const host = publicRequestHost(request);
+  const deadline = AbortSignal.timeout(SITEMAP_DEADLINE_MS);
+  const profile = await fetchPublicSiteResult(request, { signal: deadline });
+  if (!profile.ok || !host) {
+    return new Response(null, {
+      status: profile.ok ? 404 : profile.status,
+      headers: { 'Cache-Control': 'private, no-store' },
     });
-    if (coursesRes.ok) {
-      const data = await coursesRes.json();
-      if (Array.isArray(data)) {
-        courses = data;
-      }
-    }
-  } catch {
-    // API offline in dev/preview
   }
 
-  // 2. Fetch active workshops
-  try {
-    const workshopRes = await fetch(`${apiBase}/v1/public/workshops`, {
-      headers: { Host: host },
-      signal: AbortSignal.timeout(1200),
+  const local = host === 'localhost' || host === '127.0.0.1';
+  const baseUrl = local ? `http://${request.headers.get('host')}` : `https://${host}`;
+  const api = publicSiteClient(request, { signal: deadline });
+  const offlineFixture = !getApiBaseUrl() && (process.env.HOST === '127.0.0.1' || import.meta.env.DEV);
+  if ((!api && !offlineFixture) || deadline.aborted) {
+    return new Response(null, {
+      status: 503,
+      headers: { 'Cache-Control': 'private, no-store' },
     });
-    if (workshopRes.ok) {
-      const data = await workshopRes.json();
-      if (Array.isArray(data)) {
-        workshops = data;
-      }
-    }
-  } catch {
-    // API offline in dev/preview
   }
 
-  const { posts: blogPosts, unavailable: blogUnavailable } = await blogIndex;
+  const [courseList, workshopList, blog] = api
+    ? await Promise.all([
+        readEducation('sitemap courses', () => api.listPublicCourses()),
+        readEducation('sitemap workshops', () => api.listPublicWorkshops()),
+        readBlogIndex(request, { signal: deadline }),
+      ])
+    : [
+        { status: 404 as const, data: undefined },
+        { status: 404 as const, data: undefined },
+        { posts: [], unavailable: false },
+      ];
+  if (api && (deadline.aborted || courseList.status === 503 || workshopList.status === 503 || blog.unavailable)) {
+    return new Response(null, {
+      status: 503,
+      headers: { 'Cache-Control': 'private, no-store' },
+    });
+  }
+
+  const courses = (courseList.data ?? []).filter((course) => !('status' in course) || course.status === 'published');
+  const workshops = workshopList.data ?? [];
+  const partial = !Array.isArray(courseList.data) || !Array.isArray(workshopList.data);
 
   interface SitemapUrl {
     loc: string;
@@ -58,6 +67,8 @@ export const GET: APIRoute = async ({ request }) => {
 
   const staticUrls: SitemapUrl[] = [
     { loc: `${baseUrl}/`, priority: '1.0', changefreq: 'daily' },
+    { loc: `${baseUrl}/about`, priority: '0.8', changefreq: 'weekly' },
+    { loc: `${baseUrl}/therapists`, priority: '0.9', changefreq: 'daily' },
     { loc: `${baseUrl}/courses`, priority: '0.9', changefreq: 'daily' },
     { loc: `${baseUrl}/workshops`, priority: '0.9', changefreq: 'daily' },
     { loc: `${baseUrl}/blog`, priority: '0.9', changefreq: 'daily' },
@@ -77,7 +88,7 @@ export const GET: APIRoute = async ({ request }) => {
     changefreq: 'weekly',
   }));
 
-  const blogUrls: SitemapUrl[] = blogPosts.map((post) => ({
+  const blogUrls: SitemapUrl[] = blog.posts.map((post) => ({
     loc: `${baseUrl}/blog/${encodeURIComponent(post.slug)}`,
     lastmod: post.published_at ? new Date(post.published_at).toISOString().split('T')[0] : undefined,
     priority: '0.8',
@@ -96,7 +107,7 @@ export const GET: APIRoute = async ({ request }) => {
 ${allUrls
   .map(
     (u) => `  <url>
-    <loc>${u.loc}</loc>
+    <loc>${escapeXml(u.loc)}</loc>
     <changefreq>${u.changefreq}</changefreq>
     <priority>${u.priority}</priority>${u.lastmod ? `\n    <lastmod>${u.lastmod}</lastmod>` : ''}
   </url>`
@@ -108,7 +119,7 @@ ${allUrls
     status: 200,
     headers: {
       'Content-Type': 'application/xml; charset=utf-8',
-      'Cache-Control': blogUnavailable ? 'private, no-store' : 'public, max-age=3600',
+      'Cache-Control': partial ? 'private, no-store' : 'public, max-age=3600',
     },
   });
 };

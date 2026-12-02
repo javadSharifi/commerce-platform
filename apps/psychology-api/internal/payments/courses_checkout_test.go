@@ -2,6 +2,7 @@ package payments_test
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"testing"
 	"time"
@@ -99,6 +100,13 @@ func (m *mockCoursePaymentQuerier) GetCourseEntitlementByPurchaseID(ctx context.
 	return coursesdb.CourseEntitlement{}, pgx.ErrNoRows
 }
 
+func (m *mockCoursePaymentQuerier) GetCourseEntitlementByPurchaseIDForUpdate(ctx context.Context, arg coursesdb.GetCourseEntitlementByPurchaseIDForUpdateParams) (coursesdb.CourseEntitlement, error) {
+	return m.GetCourseEntitlementByPurchaseID(ctx, coursesdb.GetCourseEntitlementByPurchaseIDParams{
+		TenantID:   arg.TenantID,
+		PurchaseID: arg.PurchaseID,
+	})
+}
+
 func (m *mockCoursePaymentQuerier) CreateCourseEntitlement(ctx context.Context, arg coursesdb.CreateCourseEntitlementParams) (coursesdb.CourseEntitlement, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -127,8 +135,17 @@ func (m *mockCoursePaymentQuerier) ActivateCourseEntitlement(ctx context.Context
 
 	idStr := fromPgUUID(arg.ID).String()
 	ent, ok := m.entitlements[idStr]
-	if !ok || fromPgUUID(ent.TenantID) != fromPgUUID(arg.TenantID) {
+	if !ok || fromPgUUID(ent.TenantID) != fromPgUUID(arg.TenantID) || ent.Status != "pending" {
 		return coursesdb.CourseEntitlement{}, pgx.ErrNoRows
+	}
+	// Mirror course_entitlements_active_uq unique constraint.
+	for _, other := range m.entitlements {
+		if fromPgUUID(other.TenantID) == fromPgUUID(ent.TenantID) &&
+			fromPgUUID(other.BuyerID) == fromPgUUID(ent.BuyerID) &&
+			fromPgUUID(other.CourseID) == fromPgUUID(ent.CourseID) &&
+			other.Status == "active" {
+			return coursesdb.CourseEntitlement{}, errors.New("duplicate active entitlement violates course_entitlements_active_uq")
+		}
 	}
 	ent.Status = "active"
 	ent.GrantedAt = arg.GrantedAt
@@ -144,7 +161,7 @@ func (m *mockCoursePaymentQuerier) RevokeCourseEntitlementByPurchaseID(ctx conte
 	for idStr, ent := range m.entitlements {
 		if fromPgUUID(ent.TenantID) == fromPgUUID(arg.TenantID) &&
 			fromPgUUID(ent.PurchaseID) == fromPgUUID(arg.PurchaseID) &&
-			ent.Status == "active" {
+			(ent.Status == "active" || ent.Status == "pending") {
 			ent.Status = "revoked"
 			ent.RevokedAt = arg.RevokedAt
 			ent.RevocationReason = arg.RevocationReason
@@ -228,8 +245,8 @@ func TestCoursePayment_Initiate_SnapshotAndIdempotency(t *testing.T) {
 	if purchase.TitleSnapshot != "دوره جامع مدیریت اضطراب" {
 		t.Errorf("expected snapshot title 'دوره جامع مدیریت اضطراب', got: %s", purchase.TitleSnapshot)
 	}
-	if purchase.Status != "initiated" {
-		t.Errorf("expected purchase status 'initiated', got: %s", purchase.Status)
+	if purchase.Status != "pending" {
+		t.Errorf("expected purchase status 'pending', got: %s", purchase.Status)
 	}
 
 	// Verify pending entitlement record
@@ -587,5 +604,176 @@ func TestCoursePayment_Refund_RevokesEntitlement(t *testing.T) {
 	}
 	if idempRefund.RefundID != refundRes.RefundID {
 		t.Errorf("idempotent refund returned mismatching refund ID: got %s, want %s", idempRefund.RefundID, refundRes.RefundID)
+	}
+
+	// 5. Repeated callback AFTER refund returns 'refunded' and keeps entitlement revoked
+	postRefundCB, err := svc.HandleCallbackAndVerify(ctx, tenantID, initRes.Authority, "OK", now.Add(time.Minute))
+	if err != nil {
+		t.Fatalf("post-refund course callback failed: %v", err)
+	}
+	if postRefundCB.Status != "refunded" {
+		t.Fatalf("expected post-refund callback status 'refunded', got %q", postRefundCB.Status)
+	}
+	entPost, _ := cq.GetCourseEntitlementByPurchaseID(ctx, coursesdb.GetCourseEntitlementByPurchaseIDParams{
+		TenantID: toPgUUID(tenantID), PurchaseID: toPgUUID(initRes.PurchaseID),
+	})
+	if entPost.Status != "revoked" {
+		t.Fatalf("expected entitlement to remain 'revoked' after replay, got %q", entPost.Status)
+	}
+}
+
+func TestCoursePayment_Callback_ArchiveDuringSettlementAndFaultAfterActivation(t *testing.T) {
+	tenantID := uuid.New()
+	buyerID := uuid.New()
+	course1 := uuid.New()
+	course2 := uuid.New()
+	ctx := context.Background()
+	now := time.Now()
+
+	pq := newMockPaymentsQuerier()
+	cq := newMockCoursePaymentQuerier()
+	provider := payments.NewMockPaymentProvider()
+	svc := payments.NewService(pq, provider, nil, cq)
+
+	cq.buyers[buyerID.String()] = coursesdb.BuyerAccount{
+		ID: toPgUUID(buyerID), TenantID: toPgUUID(tenantID), Phone: "09120005566", FullName: "سهراب", Status: "active",
+	}
+	cq.courses[course1.String()] = coursesdb.Course{
+		ID: toPgUUID(course1), TenantID: toPgUUID(tenantID), Title: "دوره آرشیوی حین پرداخت", Slug: "c-arch-settle", PriceRials: 500000, Status: "published",
+	}
+	cq.courses[course2.String()] = coursesdb.Course{
+		ID: toPgUUID(course2), TenantID: toPgUUID(tenantID), Title: "دوره خطای فعال‌سازی", Slug: "c-fault-settle", PriceRials: 600000, Status: "published",
+	}
+
+	// 1. Archive course BETWEEN initiate and callback settlement -> refund_required, entitlement stays pending.
+	init1, err := svc.InitiateCoursePayment(ctx, payments.InitiateCoursePaymentParams{
+		TenantID: tenantID, BuyerID: buyerID, CourseID: course1, IdempotencyKey: "k-arch-1", CallbackURL: "https://clinic.ir/cb", Now: now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cMod := cq.courses[course1.String()]
+	cMod.Status = "archived"
+	cq.courses[course1.String()] = cMod
+
+	cbArch, err := svc.HandleCallbackAndVerify(ctx, tenantID, init1.Authority, "OK", now.Add(time.Minute))
+	if err != nil || cbArch.Status != "refund_required" {
+		t.Fatalf("expected refund_required when archived during settlement, got res=%+v err=%v", cbArch, err)
+	}
+	entArch, _ := cq.GetCourseEntitlementByPurchaseID(ctx, coursesdb.GetCourseEntitlementByPurchaseIDParams{
+		TenantID: toPgUUID(tenantID), PurchaseID: toPgUUID(init1.PurchaseID),
+	})
+	if entArch.Status != "pending" {
+		t.Fatalf("archived settlement must not activate entitlement, got %q", entArch.Status)
+	}
+	// Replay must keep returning stored refund_required state.
+	cbArchReplay, err := svc.HandleCallbackAndVerify(ctx, tenantID, init1.Authority, "OK", now.Add(2*time.Minute))
+	if err != nil || cbArchReplay.Status != "refund_required" {
+		t.Fatalf("expected stored refund_required on replay, got res=%+v err=%v", cbArchReplay, err)
+	}
+
+	// 2. Write fault after entitlement activation propagates error; retrying converges cleanly.
+	init2, err := svc.InitiateCoursePayment(ctx, payments.InitiateCoursePaymentParams{
+		TenantID: tenantID, BuyerID: buyerID, CourseID: course2, IdempotencyKey: "k-fault-2", CallbackURL: "https://clinic.ir/cb", Now: now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc.SetCallbackCommitHook(func(stage string) error {
+		if stage == "after_entitlement" {
+			return errors.New("simulated failure after entitlement activation")
+		}
+		return nil
+	})
+	if _, err := svc.HandleCallbackAndVerify(ctx, tenantID, init2.Authority, "OK", now.Add(time.Minute)); err == nil {
+		t.Fatal("expected error when write fails after entitlement activation")
+	}
+	// Clear simulated partial write (live Postgres TX rolls this back automatically; verify clean retry converges).
+	svc.SetCallbackCommitHook(nil)
+	entFault, _ := cq.GetCourseEntitlementByPurchaseID(ctx, coursesdb.GetCourseEntitlementByPurchaseIDParams{
+		TenantID: toPgUUID(tenantID), PurchaseID: toPgUUID(init2.PurchaseID),
+	})
+	entFault.Status = "pending"
+	cq.entitlements[fromPgUUID(entFault.ID).String()] = entFault
+
+	cb2, err := svc.HandleCallbackAndVerify(ctx, tenantID, init2.Authority, "OK", now.Add(2*time.Minute))
+	if err != nil || cb2.Status != "confirmed" {
+		t.Fatalf("expected clean confirmation after retry, got res=%+v err=%v", cb2, err)
+	}
+}
+
+func TestCoursePayment_Refund_PreservesOtherPurchasesAndPropagatesRevokeError(t *testing.T) {
+	tenantA := uuid.New()
+	tenantB := uuid.New()
+	buyer1 := uuid.New()
+	buyer2 := uuid.New()
+	courseID := uuid.New()
+	ownerID := uuid.New()
+	ctx := context.Background()
+	now := time.Now()
+
+	pq := newMockPaymentsQuerier()
+	cq := newMockCoursePaymentQuerier()
+	provider := payments.NewMockPaymentProvider()
+	svc := payments.NewService(pq, provider, nil, cq)
+
+	cq.buyers[buyer1.String()] = coursesdb.BuyerAccount{ID: toPgUUID(buyer1), TenantID: toPgUUID(tenantA), Phone: "09121110001", Status: "active"}
+	cq.buyers[buyer2.String()] = coursesdb.BuyerAccount{ID: toPgUUID(buyer2), TenantID: toPgUUID(tenantA), Phone: "09121110002", Status: "active"}
+	cq.courses[courseID.String()] = coursesdb.Course{
+		ID: toPgUUID(courseID), TenantID: toPgUUID(tenantA), Title: "دوره همگانی", Slug: "c-shared", PriceRials: 900000, Status: "published",
+	}
+
+	init1, _ := svc.InitiateCoursePayment(ctx, payments.InitiateCoursePaymentParams{
+		TenantID: tenantA, BuyerID: buyer1, CourseID: courseID, IdempotencyKey: "k-b1", CallbackURL: "https://clinic.ir/cb", Now: now,
+	})
+	init2, _ := svc.InitiateCoursePayment(ctx, payments.InitiateCoursePaymentParams{
+		TenantID: tenantA, BuyerID: buyer2, CourseID: courseID, IdempotencyKey: "k-b2", CallbackURL: "https://clinic.ir/cb", Now: now,
+	})
+	_, _ = svc.HandleCallbackAndVerify(ctx, tenantA, init1.Authority, "OK", now)
+	_, _ = svc.HandleCallbackAndVerify(ctx, tenantA, init2.Authority, "OK", now)
+
+	// Wrong tenant & wrong amount fail cleanly.
+	if _, err := svc.RecordRefund(ctx, payments.RecordRefundParams{
+		TenantID: tenantB, PurchaseID: init1.PurchaseID, ReferenceNumber: "REF-WT-1",
+		Reason: "wrong tenant", AmountRials: 900000, RegisteredBy: ownerID, Now: now,
+	}); !errors.Is(err, payments.ErrPurchaseNotFound) {
+		t.Fatalf("expected ErrPurchaseNotFound for wrong tenant, got %v", err)
+	}
+	if _, err := svc.RecordRefund(ctx, payments.RecordRefundParams{
+		TenantID: tenantA, PurchaseID: init1.PurchaseID, ReferenceNumber: "REF-WA-1",
+		Reason: "wrong amount", AmountRials: 100000, RegisteredBy: ownerID, Now: now,
+	}); !errors.Is(err, payments.ErrAmountMismatch) {
+		t.Fatalf("expected ErrAmountMismatch, got %v", err)
+	}
+
+	// Revocation hook failure must propagate error cleanly.
+	svc.SetCallbackCommitHook(func(stage string) error {
+		if stage == "after_refund_revoke" {
+			return errors.New("simulated revoke failure")
+		}
+		return nil
+	})
+	if _, err := svc.RecordRefund(ctx, payments.RecordRefundParams{
+		TenantID: tenantA, PurchaseID: init1.PurchaseID, ReferenceNumber: "REF-ERR-1",
+		Reason: "revoke failure check", AmountRials: 900000, RegisteredBy: ownerID, Now: now,
+	}); err == nil {
+		t.Fatal("expected error when revocation fails")
+	}
+	svc.SetCallbackCommitHook(nil)
+
+	// Re-refund on already-refunded purchase with mismatched amount must return ErrAmountMismatch.
+	if _, err := svc.RecordRefund(ctx, payments.RecordRefundParams{
+		TenantID: tenantA, PurchaseID: init1.PurchaseID, ReferenceNumber: "REF-ERR-1",
+		Reason: "retry wrong amount", AmountRials: 500000, RegisteredBy: ownerID, Now: now,
+	}); !errors.Is(err, payments.ErrAmountMismatch) {
+		t.Fatalf("expected ErrAmountMismatch on idempotent retry with mismatched amount, got %v", err)
+	}
+
+	// Buyer 2's entitlement for the SAME course MUST remain active!
+	ent2, _ := cq.GetCourseEntitlementByPurchaseID(ctx, coursesdb.GetCourseEntitlementByPurchaseIDParams{
+		TenantID: toPgUUID(tenantA), PurchaseID: toPgUUID(init2.PurchaseID),
+	})
+	if ent2.Status != "active" {
+		t.Fatalf("other purchase active entitlement must remain unaffected, got %q", ent2.Status)
 	}
 }

@@ -1,4 +1,5 @@
 ---
+import '../shell.css';
 import type { SiteShellVM } from '../view-models.js';
 import Header from './Header.astro';
 import Footer from './Footer.astro';
@@ -17,7 +18,7 @@ const isAccountActive = currentPath.startsWith('/account');
 const isMoreActive = isBlogActive || isAccountActive;
 ---
 
-<div class="template-shell mobile-app-shell flex flex-col min-h-screen pb-20 md:pb-0" style="scroll-padding-bottom: 5rem;">
+<div class="template-shell mobile-app-shell flex flex-col min-h-screen pb-20 md:pb-0" style="scroll-padding-bottom: 5rem;" data-shell-spacing-owner="template-shell">
   {!hideHeaderFooter && <Header {...headerVM} />}
   <main class="flex-1 w-full">
     <slot />

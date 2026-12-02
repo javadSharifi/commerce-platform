@@ -1,0 +1,18 @@
+---
+import '../shell.css';
+import type { SiteShellVM } from '../view-models.js';
+import Header from './Header.astro';
+import Footer from './Footer.astro';
+
+interface Props extends SiteShellVM {}
+
+const { headerVM, footerVM, hideHeaderFooter = false } = Astro.props;
+---
+
+<div class="template-shell family-clinic-shell flex flex-col min-h-screen bg-base-100 text-base-content antialiased" data-shell-spacing-owner="template-shell">
+  {!hideHeaderFooter && <Header {...headerVM} />}
+  <main class="flex-1 w-full">
+    <slot />
+  </main>
+  {!hideHeaderFooter && <Footer {...footerVM} />}
+</div>
