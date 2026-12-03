@@ -2,7 +2,8 @@
 import BaseLayout from '../../layouts/BaseLayout.astro';
 import { publicSiteClient } from '../../lib/site.js';
 import { publicEducationCache, readEducation } from '../../lib/education.js';
-import { formatPrice } from '../../lib/home.js';
+import { formatPrice, publicImagePath, readTherapistsIndex } from '../../lib/home.js';
+import type { TherapistCardVM } from '../../templates/view-models.js';
 
 const { id } = Astro.params;
 const site = Astro.locals.site!;
@@ -12,17 +13,32 @@ const workshop = result.data;
 if (!workshop) {
   const unavailable = result.status === 503;
   return new Response(unavailable ? 'نمایش کارگاه موقتاً در دسترس نیست.' : 'کارگاه مورد نظر یافت نشد.', {
-    status: unavailable ? 503 : 404, headers: { 'Cache-Control': 'private, no-store', 'Content-Type': 'text/plain; charset=utf-8' },
+    status: unavailable ? 503 : 404,
+    headers: { 'Cache-Control': 'private, no-store', 'Content-Type': 'text/plain; charset=utf-8' },
   });
 }
 Astro.response.headers.set('Cache-Control', publicEducationCache);
 
-const remainingCapacity = workshop.remaining_capacity;
+const remainingCapacity = Number.isFinite(workshop.remaining_capacity) ? workshop.remaining_capacity : 0;
 const isFull = remainingCapacity <= 0;
 const isFree = workshop.price_rials === 0;
 const registrationOpen = workshop.is_registration_open && !isFull;
+const instructorName = workshop.instructor_name || site.title;
+const coverUrl = publicImagePath((workshop as { cover_media_id?: string }).cover_media_id) || '/assets/images/course-parenting.jpg';
 
-function formatDateTehran(dateStr: string) {
+let matchedTherapist: TherapistCardVM | undefined;
+try {
+  const { therapists } = await readTherapistsIndex(Astro.request);
+  const normalizedInstructor = instructorName.trim();
+  if (normalizedInstructor) {
+    matchedTherapist = therapists.find((t) => t.name.trim() === normalizedInstructor);
+  }
+} catch {
+  matchedTherapist = undefined;
+}
+
+function formatDateTehran(dateStr?: string) {
+  if (!dateStr) return '';
   try {
     return new Intl.DateTimeFormat('fa-IR', {
       timeZone: 'Asia/Tehran',
@@ -34,6 +50,26 @@ function formatDateTehran(dateStr: string) {
   }
 }
 
+function formatDurationLabel(startsAt?: string, endsAt?: string) {
+  if (!startsAt || !endsAt) return '';
+  const startMs = Date.parse(startsAt);
+  const endMs = Date.parse(endsAt);
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) return '';
+  const totalMinutes = Math.round((endMs - startMs) / 60000);
+  const hours = Math.floor(totalMinutes / 60);
+  const minutes = totalMinutes % 60;
+  const nf = new Intl.NumberFormat('fa-IR');
+  if (hours > 0 && minutes > 0) return `${nf.format(hours)} ساعت و ${nf.format(minutes)} دقیقه`;
+  if (hours > 0) return `${nf.format(hours)} ساعت`;
+  return `${nf.format(totalMinutes)} دقیقه`;
+}
+
+const startsAtFormatted = formatDateTehran(workshop.starts_at);
+const deadlineFormatted = formatDateTehran(workshop.registration_deadline);
+const durationLabel = formatDurationLabel(workshop.starts_at, workshop.ends_at);
+const submitLabel = isFree
+  ? 'ثبت و تایید نهایی ثبت‌نام رایگان'
+  : `رزرو صندلی و پرداخت (${formatPrice(workshop.price_rials)})`;
 ---
 
 <BaseLayout
@@ -41,167 +77,326 @@ function formatDateTehran(dateStr: string) {
   description={workshop.description}
   paletteId={site.palette_id}
   templateId={site.template_id}
+  templateVersion={site.template_version}
   themeRadius={site.theme_radius}
   themeScale={site.theme_scale}
 >
-  <div class="site-container py-8 sm:py-12">
-    <div class="mx-auto max-w-4xl">
-    <!-- Breadcrumb Navigation -->
-    <nav aria-label="مسیر راهنما" class="mb-6 text-sm text-base-content/70">
-      <a href="/workshops" class="hover:text-primary transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary rounded-sm">
-        کارگاه‌ها
-      </a>
-      <span class="mx-2 text-base-content/40">/</span>
-      <span class="text-base-content font-medium">{workshop.title}</span>
-    </nav>
+  <!-- Split Editorial Hero Banner -->
+  <section class="bg-base-200/60 border-b border-base-300/45 py-6 sm:py-10">
+    <div class="site-container flex flex-col gap-5 sm:gap-6">
+      <nav aria-label="مسیر راهنما" class="flex flex-wrap items-center gap-1.5 text-xs sm:text-sm text-base-content/75">
+        <a href="/" class="hover:text-primary transition-colors">خانه</a>
+        <span aria-hidden="true">‹</span>
+        <a href="/workshops" class="hover:text-primary transition-colors">کارگاه‌های آموزشی</a>
+        <span aria-hidden="true">‹</span>
+        <span class="text-primary font-semibold">{workshop.title}</span>
+      </nav>
 
-    <article class="card bg-base-100 border border-base-200 rounded-2xl p-6 sm:p-10 shadow-xs mb-8">
-      <!-- Header Block -->
-      <div class="flex flex-col sm:flex-row justify-between items-start gap-4 mb-6 pb-6 border-b border-base-200">
-        <div>
-          <span class={`badge badge-sm font-semibold mb-3 ${
-            workshop.is_registration_open && !isFull
-              ? 'badge-success'
-              : 'badge-error'
-          }`}>
-            {workshop.is_registration_open && !isFull ? 'ثبت‌نام فعال' : isFull ? 'ظرفیت تکمیل است' : 'پایان مهلت ثبت‌نام'}
-          </span>
-          <h1 class="text-2xl sm:text-3xl font-extrabold text-base-content leading-tight">
+      <div class="grid grid-cols-1 lg:grid-cols-12 gap-6 lg:gap-10 items-center">
+        <!-- Hero Cover Visual (Top on mobile, Left/End 5 cols on RTL desktop) -->
+        <div class="order-1 lg:order-2 lg:col-span-5">
+          <div class="relative rounded-2xl lg:rounded-3xl overflow-hidden bg-base-100 border border-base-300/50 shadow-xs">
+            <img
+              src={coverUrl}
+              alt={workshop.title}
+              class="w-full h-48 sm:h-64 lg:h-72 object-cover"
+              decoding="async"
+            />
+          </div>
+        </div>
+
+        <!-- Hero Text (7 cols on RTL desktop) -->
+        <div class="order-2 lg:order-1 lg:col-span-7 flex flex-col gap-3.5 sm:gap-4">
+          <div class="flex flex-wrap items-center gap-2">
+            <span class:list={[
+              'badge badge-sm sm:badge-md rounded-full font-semibold gap-1.5',
+              registrationOpen ? 'badge-success' : 'badge-error',
+            ]}>
+              <svg xmlns="http://www.w3.org/2000/svg" class="w-3.5 h-3.5 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true">
+                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 7V3m8 4V3m-9 8h10M5 21h14a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2Z" />
+              </svg>
+              <span>{registrationOpen ? 'ثبت‌نام فعال' : isFull ? 'ظرفیت تکمیل است' : 'پایان مهلت ثبت‌نام'}</span>
+            </span>
+
+            <span class="inline-flex items-center px-3 py-1 rounded-full bg-base-100 border border-base-300/50 text-xs font-medium text-base-content/85 tabular-nums">
+              {isFull
+                ? 'ظرفیت تکمیل شده (۰ صندلی)'
+                : `ظرفیت باقیمانده: ${remainingCapacity.toLocaleString('fa-IR')} صندلی خالی`}
+            </span>
+
+            {workshop.topic && (
+              <span class="inline-flex items-center px-3 py-1 rounded-full bg-primary/10 text-primary text-xs font-semibold">
+                {workshop.topic}
+              </span>
+            )}
+          </div>
+
+          <h1 class="text-[24px] leading-[34px] sm:text-3xl lg:text-[40px] lg:leading-[54px] font-extrabold text-base-content text-balance">
             {workshop.title}
           </h1>
-        </div>
-        <div class="sm:text-end shrink-0">
-          <div class="text-xs text-base-content/60 mb-0.5">شهریه کارگاه:</div>
-          <div class="text-2xl sm:text-3xl font-black text-primary tracking-tight">
-            {formatPrice(workshop.price_rials)}
+
+          <p class="text-sm sm:text-base text-base-content/75 fc-muted max-w-prose leading-relaxed text-pretty">
+            کارگاه تخصصی و کاربردی با تدریس <strong class="font-semibold text-base-content">{instructorName}</strong>
+            {workshop.topic ? ` در حوزه ${workshop.topic}` : ''}
+          </p>
+
+          <!-- Key Logistics Strip -->
+          <div class="flex flex-wrap items-center gap-x-5 gap-y-2.5 pt-2 text-xs sm:text-sm font-medium text-base-content/85">
+            {startsAtFormatted && (
+              <div class="inline-flex items-center gap-1.5">
+                <svg xmlns="http://www.w3.org/2000/svg" class="w-4 h-4 text-primary shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true">
+                  <rect width="18" height="18" x="3" y="4" rx="2" ry="2" stroke-width="2" />
+                  <line x1="16" x2="16" y1="2" y2="6" stroke-width="2" />
+                  <line x1="8" x2="8" y1="2" y2="6" stroke-width="2" />
+                  <line x1="3" x2="21" y1="10" y2="10" stroke-width="2" />
+                </svg>
+                <span class="tabular-nums">{startsAtFormatted}</span>
+              </div>
+            )}
+
+            {workshop.location && (
+              <div class="inline-flex items-center gap-1.5">
+                <svg xmlns="http://www.w3.org/2000/svg" class="w-4 h-4 text-primary shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true">
+                  <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 10.5a3 3 0 1 1-6 0 3 3 0 0 1 6 0Z" />
+                  <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19.5 10.5c0 7.142-7.5 11.25-7.5 11.25S4.5 17.642 4.5 10.5a7.5 7.5 0 1 1 15 0Z" />
+                </svg>
+                <span>{workshop.location}</span>
+              </div>
+            )}
+
+            {durationLabel && (
+              <div class="inline-flex items-center gap-1.5">
+                <svg xmlns="http://www.w3.org/2000/svg" class="w-4 h-4 text-primary shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true">
+                  <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 6v6h4.5m4.5 0a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z" />
+                </svg>
+                <span class="tabular-nums">{durationLabel}</span>
+              </div>
+            )}
           </div>
-          {workshop.price_rials > 0 && (
-            <div class="text-xs text-base-content/50 mt-0.5">
-              {workshop.price_rials.toLocaleString('fa-IR')} ریال
-            </div>
-          )}
         </div>
       </div>
+    </div>
+  </section>
 
-      <!-- Key Details Strip -->
-      <div class="bg-base-200/50 border border-base-200 rounded-xl p-5 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 mb-8 text-sm">
-        <div>
-          <span class="text-base-content/60 block text-xs mb-0.5">مدرس کارگاه:</span>
-          <strong class="text-base-content">{workshop.instructor_name || site.title}</strong>
-        </div>
-        <div>
-          <span class="text-base-content/60 block text-xs mb-0.5">زمان برگزاری:</span>
-          <strong class="text-base-content">{formatDateTehran(workshop.starts_at)}</strong>
-        </div>
-        <div>
-          <span class="text-base-content/60 block text-xs mb-0.5">محل برگزاری:</span>
-          <strong class="text-base-content">{workshop.location}</strong>
-        </div>
-        <div>
-          <span class="text-base-content/60 block text-xs mb-0.5">ظرفیت باقیمانده:</span>
-          <strong class={isFull ? 'text-error font-bold' : 'text-base-content'}>
-            {isFull ? 'تکمیل شده (۰ صندلی)' : `${remainingCapacity.toLocaleString('fa-IR')} صندلی خالی`}
-          </strong>
-        </div>
-      </div>
+  <!-- Main Content: Syllabus + Sticky Registration Card + Instructor & Perks -->
+  <section class="site-container py-8 sm:py-12">
+    <div class="grid grid-cols-1 lg:grid-cols-12 gap-6 lg:gap-8 items-start">
 
-      <!-- Workshop Syllabus & Description -->
-      <div class="text-base-content/85 text-sm sm:text-base leading-relaxed mb-8">
-        <h2 class="text-lg font-bold text-base-content mb-3 flex items-center gap-2">
-          <span class="w-2.5 h-2.5 rounded-full bg-secondary" aria-hidden="true"></span>
-          درباره این دوره و سرفصل‌ها
-        </h2>
-        <p class="whitespace-pre-line leading-relaxed bg-base-200/25 p-5 rounded-xl border border-base-200/70">
+      <!-- About & Syllabus Card (First on mobile, top-right 8 cols on RTL desktop) -->
+      <article class="lg:col-span-8 lg:col-start-1 card bg-base-100 fc-surface-card border border-base-300/55 rounded-2xl lg:rounded-3xl p-5 sm:p-8 shadow-xs flex flex-col gap-5">
+        <div class="flex items-center gap-2.5">
+          <span class="w-1 h-6 rounded-full bg-secondary" aria-hidden="true"></span>
+          <h2 class="text-lg sm:text-2xl font-bold text-base-content">درباره این کارگاه و سرفصل‌ها</h2>
+        </div>
+
+        <p class="whitespace-pre-line text-sm sm:text-base text-base-content/80 fc-muted leading-relaxed text-pretty">
           {workshop.description}
         </p>
+
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-base-200">
+          <div class="p-4 rounded-xl bg-base-200/70 flex flex-col gap-1">
+            <span class="text-xs font-semibold text-primary">زمان برگزاری</span>
+            <strong class="text-sm text-base-content tabular-nums">{startsAtFormatted || 'متعاقباً اعلام می‌شود'}</strong>
+          </div>
+
+          <div class="p-4 rounded-xl bg-base-200/70 flex flex-col gap-1">
+            <span class="text-xs font-semibold text-primary">مهلت ثبت‌نام</span>
+            <strong class="text-sm text-base-content tabular-nums">{deadlineFormatted || 'تا زمان تکمیل ظرفیت'}</strong>
+          </div>
+
+          <div class="p-4 rounded-xl bg-base-200/70 flex flex-col gap-1">
+            <span class="text-xs font-semibold text-primary">محل برگزاری</span>
+            <strong class="text-sm text-base-content">{workshop.location || site.address || 'کلینیک تخصصی'}</strong>
+          </div>
+
+          <div class="p-4 rounded-xl bg-base-200/70 flex flex-col gap-1">
+            <span class="text-xs font-semibold text-primary">وضعیت ظرفیت</span>
+            <strong class:list={['text-sm tabular-nums', isFull ? 'text-error font-bold' : 'text-base-content']}>
+              {isFull ? 'تکمیل شده (۰ صندلی)' : `${remainingCapacity.toLocaleString('fa-IR')} صندلی خالی`}
+            </strong>
+          </div>
+        </div>
+      </article>
+
+      <!-- Sticky Registration Card (Second on mobile, left 4 cols spanning rows on RTL desktop) -->
+      <aside class="lg:col-span-4 lg:col-start-9 lg:row-start-1 lg:row-span-2 lg:sticky lg:top-24">
+        <div id="registration-section" class="card bg-base-100 fc-surface-card border border-base-300/65 rounded-2xl lg:rounded-3xl p-5 sm:p-7 shadow-xs flex flex-col gap-5">
+
+          <!-- Price & Seats Header -->
+          <div class="flex items-start justify-between gap-4 pb-4 border-b border-base-200">
+            <div class="flex flex-col gap-1">
+              <span class="text-xs sm:text-sm fc-muted">شهریه کارگاه (هر نفر)</span>
+              <div class="text-2xl sm:text-3xl font-extrabold text-primary tabular-nums">
+                {formatPrice(workshop.price_rials)}
+              </div>
+            </div>
+
+            <span class:list={[
+              'badge badge-sm sm:badge-md rounded-full font-semibold shrink-0 tabular-nums',
+              isFull ? 'badge-error' : 'fc-badge-tint border-0',
+            ]}>
+              {isFull ? 'تکمیل ظرفیت' : `${remainingCapacity.toLocaleString('fa-IR')} صندلی خالی`}
+            </span>
+          </div>
+
+          <div class="flex flex-col gap-1">
+            <h2 class="text-base sm:text-lg font-bold text-base-content">
+              {registrationOpen ? 'فرم ثبت‌نام آنلاین در کارگاه' : 'وضعیت ثبت‌نام'}
+            </h2>
+            {registrationOpen && (
+              <p class="text-xs sm:text-sm text-base-content/75 fc-muted text-pretty leading-relaxed">
+                {isFree
+                  ? 'این کارگاه به صورت رایگان برگزار می‌شود و پس از تکمیل فرم، صندلی شما فوراً قطعی می‌گردد.'
+                  : 'پس از ثبت فرم، صندلی شما به مدت ۱۵ دقیقه رزرو موقت شده و جهت پرداخت به درگاه امن بانکی هدایت می‌شوید.'}
+              </p>
+            )}
+          </div>
+
+          {isFull ? (
+            <div class="flex flex-col gap-3">
+              <div class="alert alert-error text-xs font-semibold leading-relaxed">
+                ظرفیت این کارگاه تکمیل شده است.
+              </div>
+              <button type="button" disabled class="btn btn-disabled w-full text-sm font-bold rounded-full">
+                تکمیل ظرفیت
+              </button>
+              <a href="/workshops" class="btn btn-outline btn-sm rounded-full text-xs text-center mt-1">
+                مشاهده سایر کارگاه‌های دارای ظرفیت
+              </a>
+            </div>
+          ) : !workshop.is_registration_open ? (
+            <div class="flex flex-col gap-3">
+              <div class="alert alert-error text-xs font-semibold leading-relaxed">
+                مهلت ثبت‌نام در این کارگاه به پایان رسیده است.
+              </div>
+              <button type="button" disabled class="btn btn-disabled w-full text-sm font-bold rounded-full">
+                پایان مهلت ثبت‌نام
+              </button>
+              <a href="/workshops" class="btn btn-outline btn-sm rounded-full text-xs text-center mt-1">
+                مشاهده سایر کارگاه‌های دارای ظرفیت
+              </a>
+            </div>
+          ) : (
+            <form id="register-form" class="flex flex-col gap-4">
+              <div id="form-error" class="alert alert-error text-xs hidden" role="alert"></div>
+
+              <label for="guest_name" class="flex flex-col gap-1.5">
+                <span class="text-xs sm:text-sm font-semibold text-base-content">
+                  نام و نام خانوادگی <span class="text-error">*</span>
+                </span>
+                <input
+                  id="guest_name"
+                  name="guest_name"
+                  type="text"
+                  required
+                  placeholder="مثلاً سارا محمدی"
+                  class="input input-bordered w-full rounded-xl bg-base-200/70 text-base-content text-sm"
+                />
+              </label>
+
+              <label for="guest_phone" class="flex flex-col gap-1.5">
+                <span class="text-xs sm:text-sm font-semibold text-base-content">
+                  شماره تلفن همراه <span class="text-error">*</span>
+                </span>
+                <div class="relative flex items-center">
+                  <svg xmlns="http://www.w3.org/2000/svg" class="w-4 h-4 absolute right-3.5 text-base-content/50 pointer-events-none" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true">
+                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10.5 1.5H8.25A2.25 2.25 0 0 0 6 3.75v16.5a2.25 2.25 0 0 0 2.25 2.25h7.5A2.25 2.25 0 0 0 18 20.25V3.75a2.25 2.25 0 0 0-2.25-2.25H13.5m-3 0V3h3V1.5m-3 0h3m-3 18.75h3" />
+                  </svg>
+                  <input
+                    id="guest_phone"
+                    name="guest_phone"
+                    type="tel"
+                    dir="ltr"
+                    inputmode="numeric"
+                    required
+                    placeholder="09123456789"
+                    class="input input-bordered w-full pr-10 rounded-xl bg-base-200/70 text-base-content text-sm text-end tabular-nums"
+                  />
+                </div>
+                <span class="text-xs fc-muted">
+                  پیامک تأیید و کد پیگیری ثبت‌نام به این شماره ارسال خواهد شد.
+                </span>
+              </label>
+
+              <button
+                id="submit-btn"
+                type="submit"
+                class="btn btn-primary w-full rounded-full text-sm font-bold mt-1 tabular-nums"
+              >
+                {submitLabel}
+              </button>
+            </form>
+          )}
+        </div>
+      </aside>
+
+      <!-- Instructor & Workshop Perks (Third on mobile, bottom-right 8 cols on RTL desktop) -->
+      <div class="lg:col-span-8 lg:col-start-1 flex flex-col gap-6 lg:gap-8">
+        <!-- Instructor Card -->
+        <div class="bg-base-100 fc-surface-card border border-base-300/55 rounded-2xl lg:rounded-3xl p-5 sm:p-7 shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div class="flex items-center gap-4 min-w-0">
+            <img
+              src={matchedTherapist?.avatarUrl || '/assets/images/therapist-avatar.svg'}
+              alt={instructorName}
+              class="w-16 h-16 sm:w-20 sm:h-20 rounded-xl object-cover object-top shrink-0 border border-base-300/50 bg-base-200"
+              decoding="async"
+            />
+            <div class="flex flex-col gap-1 min-w-0">
+              <span class="text-xs font-semibold text-primary">مدرس کارگاه</span>
+              <h2 class="text-base sm:text-lg font-bold text-base-content truncate">{instructorName}</h2>
+              <p class="text-xs sm:text-sm fc-muted leading-relaxed">
+                {matchedTherapist?.title || `مدرس تخصصی در ${site.name}`}
+              </p>
+            </div>
+          </div>
+
+          <a
+            href={matchedTherapist ? matchedTherapist.profileHref : '/therapists'}
+            class="inline-flex items-center justify-center gap-1.5 px-5 py-2.5 rounded-full bg-base-200 text-primary hover:bg-base-300 text-xs sm:text-sm font-semibold transition-colors shrink-0 w-full sm:w-auto"
+          >
+            <span>{matchedTherapist ? 'مشاهده رزومه مدرس' : 'مشاهده درمانگران کلینیک'}</span>
+            <span aria-hidden="true">←</span>
+          </a>
+        </div>
+
+        <!-- 3 Workshop Perks -->
+        <div class="grid grid-cols-1 md:grid-cols-3 gap-4 items-stretch">
+          <div class="h-full rounded-2xl bg-base-100 fc-surface-card border border-base-300/55 p-5 flex items-start gap-3">
+            <svg xmlns="http://www.w3.org/2000/svg" class="w-5 h-5 text-secondary shrink-0 mt-0.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true">
+              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 6.042A8.967 8.967 0 0 0 6 3.75c-1.052 0-2.062.18-3 .512v14.25A8.987 8.987 0 0 1 6 18c2.305 0 4.408.867 6 2.292m0-14.25a8.966 8.966 0 0 1 6-2.292c1.052 0 2.062.18 3 .512v14.25A8.987 8.987 0 0 0 18 18a8.967 8.967 0 0 0-6 2.292m0-14.25v14.25" />
+            </svg>
+            <div class="flex flex-col gap-1">
+              <h3 class="text-sm sm:text-base font-bold text-base-content">محتوای کاربردی</h3>
+              <p class="text-xs sm:text-sm fc-muted leading-relaxed">ارائه نکات عملی و راهکارهای قابل اجرا پس از جلسه.</p>
+            </div>
+          </div>
+
+          <div class="h-full rounded-2xl bg-base-100 fc-surface-card border border-base-300/55 p-5 flex items-start gap-3">
+            <svg xmlns="http://www.w3.org/2000/svg" class="w-5 h-5 text-secondary shrink-0 mt-0.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true">
+              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M20.25 8.511c.884.284 1.5 1.128 1.5 2.097v4.286c0 1.136-.847 2.1-1.98 2.193-.34.027-.68.052-1.02.072v3.091l-3-3c-1.354 0-2.694-.055-4.02-.163a2.115 2.115 0 0 1-.825-.242m9.345-8.334a2.126 2.126 0 0 0-.476-.095 48.64 48.64 0 0 0-8.048 0c-1.131.094-1.976 1.057-1.976 2.192v4.286c0 .837.46 1.58 1.155 1.951m9.345-8.334V6.637c0-1.621-1.152-3.026-2.76-3.235A48.455 48.455 0 0 0 11.25 3c-2.115 0-4.198.137-6.24.402-1.608.209-2.76 1.614-2.76 3.235v6.226c0 1.621 1.152 3.026 2.76 3.235.577.075 1.157.14 1.74.194V21l4.155-4.155" />
+            </svg>
+            <div class="flex flex-col gap-1">
+              <h3 class="text-sm sm:text-base font-bold text-base-content">پرسش و پاسخ مستقیم</h3>
+              <p class="text-xs sm:text-sm fc-muted leading-relaxed">امکان طرح پرسش‌ها و چالش‌های مرتبط در جلسه.</p>
+            </div>
+          </div>
+
+          <div class="h-full rounded-2xl bg-base-100 fc-surface-card border border-base-300/55 p-5 flex items-start gap-3">
+            <svg xmlns="http://www.w3.org/2000/svg" class="w-5 h-5 text-secondary shrink-0 mt-0.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true">
+              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12.75 11.25 15 15 9.75M21 12c0 1.268-.63 2.39-1.593 3.068a3.745 3.745 0 0 1-1.043 3.296 3.745 3.745 0 0 1-3.296 1.043A3.745 3.745 0 0 1 12 21c-1.268 0-2.39-.63-3.068-1.593a3.746 3.746 0 0 1-3.296-1.043 3.745 3.745 0 0 1-1.043-3.296A3.745 3.745 0 0 1 3 12c0-1.268.63-2.39 1.593-3.068a3.745 3.745 0 0 1 1.043-3.296 3.746 3.746 0 0 1 3.296-1.043A3.746 3.746 0 0 1 12 3c1.268 0 2.39.63 3.068 1.593a3.746 3.746 0 0 1 3.296 1.043 3.746 3.746 0 0 1 1.043 3.296A3.745 3.745 0 0 1 21 12Z" />
+            </svg>
+            <div class="flex flex-col gap-1">
+              <h3 class="text-sm sm:text-base font-bold text-base-content">پیگیری آنلاین ثبت‌نام</h3>
+              <p class="text-xs sm:text-sm fc-muted leading-relaxed">دریافت کد پیگیری و مشاهده وضعیت ثبت‌نام به صورت آنی.</p>
+            </div>
+          </div>
+        </div>
       </div>
 
-      <!-- Registration Box -->
-      <div id="registration-section" class="border-t border-base-200 pt-6">
-        <h2 class="text-lg font-bold text-base-content mb-1">
-          {registrationOpen ? 'فرم ثبت‌نام آنلاین در کارگاه' : 'وضعیت ثبت‌نام'}
-        </h2>
-        {registrationOpen && <p class="text-xs text-base-content/70 mb-5">
-          {isFree
-            ? 'این کارگاه به صورت رایگان برگزار می‌شود و پس از تکمیل فرم، صندلی شما فوراً قطعی می‌گردد.'
-            : 'پس از ثبت فرم، صندلی شما به مدت ۱۵ دقیقه رزرو موقت شده و جهت پرداخت به درگاه امن بانکی هدایت می‌شوید.'}
-        </p>}
-
-        {isFull ? (
-          <div class="flex flex-col gap-3 max-w-md">
-            <div class="alert alert-error text-xs font-semibold leading-relaxed">
-              ظرفیت این کارگاه تکمیل شده است.
-            </div>
-            <button disabled class="btn btn-disabled w-full text-sm font-bold rounded-full">
-              تکمیل ظرفیت
-            </button>
-            <a href="/workshops" class="btn btn-outline btn-sm rounded-full text-xs text-center mt-1">
-              مشاهده سایر کارگاه‌های دارای ظرفیت
-            </a>
-          </div>
-        ) : !workshop.is_registration_open ? (
-          <div class="flex flex-col gap-3 max-w-md">
-            <div class="alert alert-error text-xs font-semibold leading-relaxed">
-              مهلت ثبت‌نام در این کارگاه به پایان رسیده است.
-            </div>
-            <button disabled class="btn btn-disabled w-full text-sm font-bold rounded-full">
-              پایان مهلت ثبت‌نام
-            </button>
-            <a href="/workshops" class="btn btn-outline btn-sm rounded-full text-xs text-center mt-1">
-              مشاهده سایر کارگاه‌های دارای ظرفیت
-            </a>
-          </div>
-        ) : (
-          <form id="register-form" class="flex flex-col gap-4 max-w-md">
-            <div id="form-error" class="alert alert-error text-xs hidden"></div>
-
-            <div>
-              <label for="guest_name" class="label-text text-xs font-semibold text-base-content block mb-1">
-                نام و نام خانوادگی <span class="text-error">*</span>
-              </label>
-              <input
-                id="guest_name"
-                name="guest_name"
-                type="text"
-                required
-                placeholder="مثال: سارا محمدی"
-                class="input input-bordered w-full text-base-content bg-base-100 text-sm rounded-xl"
-              />
-            </div>
-
-            <div>
-              <label for="guest_phone" class="label-text text-xs font-semibold text-base-content block mb-1">
-                شماره تلفن همراه <span class="text-error">*</span>
-              </label>
-              <input
-                id="guest_phone"
-                name="guest_phone"
-                type="tel"
-                dir="ltr"
-                required
-                placeholder="09123456789"
-                class="input input-bordered w-full text-base-content bg-base-100 text-sm text-end rounded-xl"
-              />
-              <span class="block text-[11px] text-base-content/60 mt-1">
-                پیامک تأیید و پیگیری ثبت‌نام به این شماره ارسال خواهد شد.
-              </span>
-            </div>
-
-            <button
-              id="submit-btn"
-              type="submit"
-              class="btn btn-primary w-full text-sm font-bold mt-2 rounded-full"
-            >
-              {isFree ? 'ثبت و تایید نهایی ثبت‌نام رایگان' : `رزرو صندلی و پرداخت (${formatPrice(workshop.price_rials)})`}
-            </button>
-          </form>
-        )}
-      </div>
-    </article>
     </div>
-  </div>
+  </section>
 
-  <script define:vars={{ workshopId: workshop.id, isFree }}>
+  <script define:vars={{ workshopId: workshop.id, isFree, submitLabel }}>
     const form = document.getElementById('register-form');
     const errorBox = document.getElementById('form-error');
     const submitBtn = document.getElementById('submit-btn');
@@ -209,18 +404,21 @@ function formatDateTehran(dateStr: string) {
     if (form) {
       form.addEventListener('submit', async (e) => {
         e.preventDefault();
-        errorBox.classList.add('hidden');
-        errorBox.textContent = '';
+        if (errorBox) {
+          errorBox.classList.add('hidden');
+          errorBox.textContent = '';
+        }
 
         const nameInput = document.getElementById('guest_name');
         const phoneInput = document.getElementById('guest_phone');
 
-        const guestName = nameInput.value.trim();
-        let guestPhone = phoneInput.value.trim();
+        const guestName = nameInput ? nameInput.value.trim() : '';
+        let guestPhone = phoneInput ? phoneInput.value.trim() : '';
 
-        // Convert Persian/Arabic digits to English
-        const p2e = s => s.replace(/[۰-۹]/g, d => '0123456789'['۰۱۲۳۴۵۶۷۸۹'.indexOf(d)])
-                          .replace(/[٠-٩]/g, d => '0123456789'['٠١٢٣٤٥٦٧٨٩'.indexOf(d)]);
+        const p2e = (s) =>
+          s
+            .replace(/[۰-۹]/g, (d) => '0123456789'['۰۱۲۳۴۵۶۷۸۹'.indexOf(d)])
+            .replace(/[٠-٩]/g, (d) => '0123456789'['٠١٢٣٤٥٦٧٨٩'.indexOf(d)]);
         guestPhone = p2e(guestPhone).replace(/[\s-]/g, '');
 
         if (!guestName) {
@@ -233,8 +431,10 @@ function formatDateTehran(dateStr: string) {
           return;
         }
 
-        submitBtn.disabled = true;
-        submitBtn.textContent = 'در حال ثبت اطلاعات...';
+        if (submitBtn) {
+          submitBtn.disabled = true;
+          submitBtn.textContent = 'در حال ثبت اطلاعات...';
+        }
 
         try {
           const res = await fetch(`/v1/public/workshops/${encodeURIComponent(workshopId)}/register`, {
@@ -260,12 +460,13 @@ function formatDateTehran(dateStr: string) {
               msg = 'مهلت ثبت‌نام در این کارگاه به پایان رسیده است.';
             }
             showError(msg);
-            submitBtn.disabled = false;
-            submitBtn.textContent = isFree ? 'ثبت و تایید نهایی ثبت‌نام رایگان' : 'رزرو صندلی و پرداخت';
+            if (submitBtn) {
+              submitBtn.disabled = false;
+              submitBtn.textContent = submitLabel;
+            }
             return;
           }
 
-          // Registration succeeded!
           if (data.lookup_token) {
             try {
               localStorage.setItem(`reg_${data.registration_id}`, data.lookup_token);
@@ -283,10 +484,12 @@ function formatDateTehran(dateStr: string) {
           } else {
             window.location.href = `/workshops/registrations/${data.registration_id}`;
           }
-        } catch (err) {
+        } catch {
           showError('خطا در برقراری ارتباط با سرور.');
-          submitBtn.disabled = false;
-          submitBtn.textContent = isFree ? 'ثبت و تایید نهایی ثبت‌نام رایگان' : 'رزرو صندلی و پرداخت';
+          if (submitBtn) {
+            submitBtn.disabled = false;
+            submitBtn.textContent = submitLabel;
+          }
         }
       });
     }

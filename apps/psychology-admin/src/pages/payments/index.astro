@@ -168,9 +168,6 @@ function canRecordRefund(p: AdminPurchaseItem): boolean {
                       <div class="font-bold text-warning text-sm">
                         {formatPriceToman(p.amount_rials)}
                       </div>
-                      <span class="text-[11px] text-base-content/60 block">
-                        ({p.amount_rials.toLocaleString('fa-IR')} ریال)
-                      </span>
                     </td>
                     <td class="font-mono text-base-content/70" dir="ltr">
                       {p.tracking_code || '—'}
@@ -235,11 +232,11 @@ function canRecordRefund(p: AdminPurchaseItem): boolean {
 
             <div>
               <label for="ref-amount" class="block text-xs font-semibold text-base-content/80 mb-1">
-                مبلغ بازپرداخت‌شده (ریال) <span class="text-error">*</span>
+                مبلغ بازپرداخت‌شده (تومان) <span class="text-error">*</span>
               </label>
               <input
                 id="ref-amount"
-                type="number"
+                type="text"
                 readonly
                 class="input input-bordered input-sm w-full bg-base-200/50 text-xs font-bold"
               />
@@ -280,6 +277,7 @@ function canRecordRefund(p: AdminPurchaseItem): boolean {
 
       <script>
         let activePurchaseId = '';
+        let activeAmountRials = 0;
         let submitting = false;
         const modal = document.getElementById('refund-modal');
         const modalDesc = document.getElementById('modal-desc');
@@ -309,10 +307,14 @@ function canRecordRefund(p: AdminPurchaseItem): boolean {
             if (submitting) return;
             activePurchaseId = btn.getAttribute('data-purchase-id') || '';
             const title = btn.getAttribute('data-title') || '';
-            const amount = btn.getAttribute('data-amount') || '0';
+            const amount = Number.parseInt(btn.getAttribute('data-amount') || '0', 10);
+            activeAmountRials = Number.isSafeInteger(amount) ? amount : 0;
 
             if (modalDesc) modalDesc.textContent = `خرید: ${title}`;
-            if (refAmountInput) refAmountInput.value = amount;
+            if (refAmountInput) {
+              const toman = Math.floor(activeAmountRials / 10);
+              refAmountInput.value = activeAmountRials === 0 ? 'رایگان' : `${toman.toLocaleString('fa-IR')} تومان`;
+            }
             if (refNumInput) refNumInput.value = '';
             if (refReasonInput) refReasonInput.value = '';
             if (modalError) modalError.classList.add('hidden');
@@ -341,7 +343,7 @@ function canRecordRefund(p: AdminPurchaseItem): boolean {
             if (modalError) modalError.classList.add('hidden');
 
             const refNum = refNumInput?.value.trim() || '';
-            const amount = Number.parseInt(refAmountInput?.value || '0', 10);
+            const amount = activeAmountRials;
             const reason = refReasonInput?.value.trim() || '';
 
             if (refNum.length < 3) {

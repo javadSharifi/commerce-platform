@@ -15,5 +15,8 @@ export default defineConfig({
   integrations: [react()],
   vite: {
     plugins: [tailwindcss()],
+    ...(process.env.INTERNAL_API_URL
+      ? { server: { proxy: { '/v1': process.env.INTERNAL_API_URL } } }
+      : {}),
   },
 });

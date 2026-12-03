@@ -59,10 +59,11 @@ const safeScale = themeScale && isValidScale(themeScale) ? themeScale : DEFAULT_
 
 const isEditorial = activeTemplate.meta.id === 'editorial';
 const isFamilyClinic = activeTemplate.meta.id === 'family-clinic';
-const richShellSite = (isEditorial || isFamilyClinic) ? Astro.locals.site : undefined;
+const isSoloTherapist = activeTemplate.meta.id === 'solo-therapist';
+const richShellSite = (isEditorial || isFamilyClinic || isSoloTherapist) ? Astro.locals.site : undefined;
 const clinicName = richShellSite?.name || title;
 const path = Astro.url.pathname;
-const currentPath = (isEditorial || isFamilyClinic) && path === '/preview' ? '/' : path;
+const currentPath = (isEditorial || isFamilyClinic || isSoloTherapist) && path === '/preview' ? '/' : path;
 const headerVM: SiteHeaderVM = {
   clinicTitle: clinicName,
   navItems: isFamilyClinic
@@ -85,7 +86,7 @@ const headerVM: SiteHeaderVM = {
         { label: 'حساب کاربری', href: '/account/courses', isActive: currentPath.startsWith('/account') },
       ],
   primaryAction: {
-    label: isEditorial ? 'درخواست نوبت' : isFamilyClinic ? 'رزرو آنلاین نوبت' : 'دریافت نوبت',
+    label: isEditorial ? 'درخواست نوبت' : (isFamilyClinic || isSoloTherapist) ? 'رزرو آنلاین نوبت' : 'دریافت نوبت',
     href: '/booking',
   },
 };

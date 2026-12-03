@@ -60,7 +60,15 @@ function formatTotalDuration(items: { duration_seconds?: number }[]): string {
 
     <div class="grid grid-cols-1 lg:grid-cols-12 gap-8 lg:gap-12 items-start">
       <!-- Main Content (8 cols) -->
-      <div class="lg:col-span-7 xl:col-span-8 flex flex-col gap-8">
+      <div class="lg:col-span-7 xl:col-span-8 flex flex-col gap-6 sm:gap-8">
+        {cover && (
+          <img
+            src={cover}
+            alt={course.title}
+            class="lg:hidden aspect-video w-full rounded-2xl bg-base-200 object-cover"
+          />
+        )}
+
         <!-- Hero Information Block -->
         <section class="card bg-base-100 border border-base-200 p-6 sm:p-8 rounded-2xl shadow-xs">
           {course.topic && <span class="badge badge-primary badge-outline mb-4">{course.topic}</span>}
@@ -145,9 +153,9 @@ function formatTotalDuration(items: { duration_seconds?: number }[]): string {
       <!-- Sticky Checkout Sidebar (4 cols) -->
       <aside class="lg:col-span-5 xl:col-span-4 lg:sticky lg:top-24">
         {cover ? (
-          <img src={cover} alt="" class="mb-5 aspect-video w-full rounded-2xl bg-base-200 object-cover" />
+          <img src={cover} alt={course.title} class="hidden lg:block mb-5 aspect-video w-full rounded-2xl bg-base-200 object-cover" />
         ) : (
-          <div aria-hidden="true" class="mb-5 aspect-video w-full rounded-2xl bg-base-200"></div>
+          <div aria-hidden="true" class="hidden lg:block mb-5 aspect-video w-full rounded-2xl bg-base-200"></div>
         )}
         <div class="card bg-base-100 border border-base-300 rounded-2xl p-6 sm:p-7 shadow-sm">
           <div class="mb-5 pb-5 border-b border-base-200">
@@ -157,9 +165,6 @@ function formatTotalDuration(items: { duration_seconds?: number }[]): string {
             <div class="text-3xl font-black text-primary tracking-tight">
               {formatPrice(course.price_rials)}
             </div>
-            <span class="text-xs text-base-content/60 block mt-1">
-              مبلغ بر حسب ریال: {course.price_rials.toLocaleString('fa-IR')} ریال
-            </span>
           </div>
 
           <div id="checkout-root" data-slug={course.slug}>

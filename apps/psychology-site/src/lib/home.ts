@@ -507,6 +507,7 @@ export async function getHomeContent(request: Request) {
       priceLabel: formatPrice(item.price_rials), dateLabel: formatDate(item.starts_at),
       registrationOpen: item.is_registration_open,
       capacityLabel: item.is_registration_open ? `${numberFormatter.format(item.remaining_capacity)} جای خالی` : 'ثبت‌نام بسته است',
+      coverUrl: publicImagePath((item as { cover_media_id?: string }).cover_media_id),
     };
   });
   const articleCards: BlogCardVM[] = articles.items
